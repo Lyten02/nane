@@ -1,0 +1,29 @@
+#pragma once
+#include "frame_plugin.hpp"
+@includes@
+namespace nane {
+class FramePlugins final {
+public:
+    explicit FramePlugins(FramePluginServices services) : services_(services) {}
+    FramePlugins(const FramePlugins&) = delete;
+    FramePlugins& operator=(const FramePlugins&) = delete;
+
+    void before_update([[maybe_unused]] float seconds) {
+@updates@    }
+
+    void after_render([[maybe_unused]] const PluginFrame& frame) {
+@callbacks@    }
+
+private:
+    template<class T>
+    static void update(T& plugin, float seconds) {
+        if constexpr (requires { plugin.before_update(seconds); }) plugin.before_update(seconds);
+    }
+    template<class T>
+    static void render(T& plugin, const PluginFrame& frame) {
+        if constexpr (requires { plugin.after_render(frame); }) plugin.after_render(frame);
+    }
+
+    FramePluginServices services_;
+@members@};
+} // namespace nane

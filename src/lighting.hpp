@@ -1,0 +1,161 @@
+#pragma once
+#include "runtime_scene.hpp"
+#include "lighting_settings.hpp"
+#include "punctual_light.hpp"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <glm/mat4x4.hpp>
+#include <glm/vec4.hpp>
+
+namespace nane {
+inline constexpr float sun_direction_x = 0.447F;
+inline constexpr float sun_direction_y = 0.707F;
+inline constexpr float sun_direction_z = -0.548F;
+
+struct SunState {
+    glm::vec4 direction_intensity{};
+    glm::vec4 color{};
+    // RGB: visible sky radiance; w: sky illumination multiplier.
+    glm::vec4 sky_zenith{};
+    glm::vec4 sky_horizon{};
+};
+[[nodiscard]] double wrap_day_hour(double hour) noexcept;
+[[nodiscard]] SunState evaluate_sun(double hour) noexcept;
+void advance_lighting_clock(LightingSettings &settings, double seconds, bool paused) noexcept;
+inline constexpr unsigned gi_resolution = 64, gi_brick_size = 8;
+inline constexpr unsigned gi_geometry_resolution = 128, gi_radiance_resolution = 96, gi_radiance_mips = 3;
+inline constexpr unsigned gi_bricks_axis = gi_geometry_resolution / gi_brick_size;
+inline constexpr unsigned gi_brick_count = gi_bricks_axis * gi_bricks_axis * gi_bricks_axis;
+inline constexpr unsigned gi_probe_resolution = gi_resolution / 2;
+inline constexpr unsigned gi_probe_lobes = 7; // Six diffuse hemispheres and filtered leaf transmission.
+inline constexpr unsigned gi_max_triangles = 1'000'000;
+inline constexpr unsigned gi_triangle_cache_limit = 16'000'000;
+struct alignas(16) GiTriangle {
+    glm::vec4 a{}, b{}, c{};
+};
+// Cold asset publication grows the cache; steady-state frames never resize it.
+// Zero means the requested geometry exceeds the bounded cache/device range.
+[[nodiscard]] constexpr std::uint32_t gi_cache_capacity(
+    std::uint32_t current, std::uint64_t required, std::uint64_t storage_range) noexcept {
+    const auto device_limit = storage_range / sizeof(GiTriangle);
+    const auto limit = device_limit < gi_triangle_cache_limit
+        ? device_limit : gi_triangle_cache_limit;
+    if (required > limit || current > limit) return 0;
+    std::uint64_t capacity = current;
+    if (capacity == 0) capacity = limit < gi_max_triangles ? limit : gi_max_triangles;
+    while (capacity < required) capacity = capacity > limit / 2 ? limit : capacity * 2;
+    return static_cast<std::uint32_t>(capacity);
+}
+struct alignas(16) LightingUniforms {
+    std::array<glm::mat4, 4> shadow_matrices{};
+    glm::mat4 camera_view{1.0F};
+    glm::vec4 shadow_splits{12, 32, 80, 192};
+    glm::vec4 shadow_texel_depth{};
+    glm::vec4 sun_direction_intensity{};
+    glm::vec4 sun_color{};
+    glm::vec4 sky_zenith{};
+    glm::vec4 sky_horizon{};
+    glm::vec4 volume_origin_cell{};
+    // dynamic, GI enabled/ready, strength, exposure
+    glm::vec4 options{};
+    glm::vec4 volume_parameters{}; // world extent, voxel resolution, bank 0, fully published
+    // x: active point/spot light count. Remaining lanes are reserved for the
+    // clustered-lighting backend without changing the scene light ABI.
+    glm::uvec4 local_light_counts{};
+    // x/y: signed projection scales, z/w: near/far view distances.
+    glm::vec4 cluster_projection{};
+    // xy: output extent, zw: inverse output extent.
+    glm::vec4 cluster_viewport{};
+    // xyz: cluster dimensions, w: fixed per-cluster list capacity.
+    glm::uvec4 cluster_dimensions{};
+    glm::vec4 cloud_layer{}; // base, thickness, coverage, density
+    glm::vec4 cloud_wind_shadow{}; // advected world X/Z, shadow strength
+    glm::vec4 cloud_variation{}; // affected fraction, signed deviation range, vertical bounds in metres (min/max)
+    glm::vec4 cloud_storm{}; // rain buildup, inverse square of glow radius, cloud-front edge blending
+    glm::vec4 cloud_flash{}; // world-space discharge center, radiant strength
+    glm::vec4 rain{}; // intensity, accumulated wetness, splash gain, seconds
+    glm::vec4 rain_motion{}; // displacement in the wrapping local volume, shelter count
+    glm::vec4 rain_velocity{};
+    std::array<TransformRows, 8> rain_shelters{}; // world to unit box
+    glm::vec4 cloud_cache{}; // world X/Z center, tile width, reference height for shadows
+    glm::vec4 cloud_gradient{}; // normal / width, front offset / width in wind space, strength
+    glm::vec4 gi_focus{}; // Continuous world-space center of the receiver falloff.
+};
+static_assert(offsetof(LightingUniforms, gi_focus) == 1072);
+static_assert(sizeof(LightingUniforms) == 1088);
+static_assert(sizeof(GiTriangle) == 48);
+struct LightingStatistics {
+    std::uint64_t shadow_passes = 0, shadow_tiles = 0;
+    std::uint32_t last_shadow_mask = 0;
+    std::uint64_t geometry_updates = 0, radiance_updates = 0;
+    std::uint64_t cloud_density_bakes = 0, cloud_shadow_bakes = 0;
+    std::uint32_t pending_bricks = 0, processed_triangles = 0;
+    double oldest_geometry_ms = 0.0;
+    std::uint64_t mesh_bytes = 0;
+};
+class DirtyVoxelBricks {
+  public:
+    void reset(glm::vec3 origin, float cell) noexcept;
+    void scroll(glm::vec3 brick_aligned_origin) noexcept;
+    [[nodiscard]] std::uint32_t storage_offset() const noexcept {
+        return offset_.x | (offset_.y << 7U) | (offset_.z << 14U);
+    }
+    void mark(const Bounds &bounds) noexcept;
+    [[nodiscard]] bool intersects_dirty(const Bounds &bounds) const noexcept;
+    void mark_all() noexcept { rows_.fill(0xffffU); count_ = gi_brick_count; }
+    [[nodiscard]] std::array<std::uint32_t, gi_brick_count> take() noexcept;
+    [[nodiscard]] std::size_t count() const noexcept { return count_; }
+    [[nodiscard]] glm::vec3 origin() const noexcept { return origin_; }
+    [[nodiscard]] float cell() const noexcept { return cell_; }
+
+  private:
+    glm::vec3 origin_{};
+    glm::uvec3 offset_{}; // Physical voxel holding logical cell (0,0,0).
+    float cell_ = 1.0F;
+    static_assert(gi_bricks_axis == 16);
+    std::array<std::uint16_t, gi_bricks_axis * gi_bricks_axis> rows_{};
+    std::size_t count_ = 0;
+};
+// Stable source identity includes generation and mesh range, never visible draw order.
+struct VoxelSurface {
+    SceneNodeId id{};
+    std::uint32_t first = 0, count = 0;
+    TransformRows transform{};
+    Bounds local_bounds{};
+    glm::vec4 color{1};
+    [[nodiscard]] Bounds world_bounds() const noexcept {
+        return transform_bounds(local_bounds, transform.x, transform.y, transform.z);
+    }
+};
+class VoxelSceneTracker {
+  public:
+    void reserve();
+    void begin_snapshot() noexcept { next_.clear(); }
+    void append(VoxelSurface surface);
+    void finish_snapshot(DirtyVoxelBricks &dirty);
+    void set_transform(SceneNodeId id, TransformRows transform, DirtyVoxelBricks &dirty) noexcept;
+    [[nodiscard]] std::span<const VoxelSurface> surfaces() const noexcept { return current_; }
+    [[nodiscard]] std::span<const Bounds> world_bounds() const noexcept { return world_bounds_; }
+    [[nodiscard]] glm::vec3 grid_center(glm::vec3 eye, float cell) const noexcept;
+    void clear() noexcept {
+        current_.clear();
+        next_.clear();
+        world_bounds_.clear();
+        coverage_min_ = coverage_max_ = {};
+    }
+
+  private:
+    std::vector<VoxelSurface> current_{}, next_{};
+    // The candidate scan reads only these contiguous bounds, not full surface records.
+    std::vector<Bounds> world_bounds_{};
+    glm::vec3 coverage_min_{}, coverage_max_{};
+};
+[[nodiscard]] std::array<glm::mat4, 4> shadow_cascades(const glm::mat4 &view, float aspect,
+                                                       glm::vec3 light_direction,
+                                                       unsigned tile_resolution = 1024) noexcept;
+[[nodiscard]] std::array<glm::mat4, 4> shadow_cascades(const glm::mat4 &view, float aspect,
+                                                       glm::vec3 light_direction,
+                                                       unsigned tile_resolution,
+                                                       float vertical_fov_degrees) noexcept;
+} // namespace nane

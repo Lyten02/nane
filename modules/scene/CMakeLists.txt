@@ -1,0 +1,22 @@
+target_sources(nane_engine PRIVATE
+    bounds_hierarchy.cpp
+    cinematic_camera.cpp
+    cli_options.cpp
+    fly_camera.cpp
+    lighting.cpp
+    performance_metrics.cpp
+    prefab_io.cpp
+    project_system.cpp
+    punctual_light.cpp
+    render_fixture_scene.cpp
+    runtime_assets.cpp
+    runtime_scene.cpp
+    scene_transform.cpp
+    scene_document.cpp
+    scene_history.cpp
+    scene_io.cpp
+    scene_uuid.cpp
+    scene_visibility.cpp
+    sublevel_streaming.cpp
+    vegetation_layer.cpp
+)

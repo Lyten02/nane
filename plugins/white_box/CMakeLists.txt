@@ -1,0 +1,5 @@
+add_library(nane_white_box STATIC white_box.cpp)
+target_include_directories(nane_white_box PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(nane_white_box INTERFACE NANE_EDITOR_WHITEBOX=1)
+target_link_libraries(nane_white_box PUBLIC nane::studio)
+nane_apply_cxx_warning_flags(nane_white_box)

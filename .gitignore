@@ -1,0 +1,67 @@
+# CMake and native build output
+/build/
+/out/
+/cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+DartConfiguration.tcl
+Makefile
+build.ninja
+.ninja_deps
+.ninja_log
+compile_commands.json
+
+# Locally downloaded build tools
+/.tools/
+
+# Local game content. Only renderer resources and validation fixtures are versioned.
+/assets/*
+!/assets/sky_clouds.png
+!/assets/smaa/
+!/assets/validation/
+/projects/*
+/projects/*/build/
+/art/
+/scripts/blender/*freight*.py
+/scripts/import_freight_yard.ps1
+/scripts/package_freight_yard.py
+/scripts/run_freight_yard.cmd
+
+# Runtime-generated renderer data
+/benchmark.json
+/pipeline_cache.bin
+/imgui.ini
+
+# Compiler and linker artifacts outside build directories
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.idb
+*.exp
+
+# IDE and operating-system metadata
+/.vs/
+/.vscode/
+/.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*~
+
+/.codex/
+__pycache__/

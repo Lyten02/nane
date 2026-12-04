@@ -1,0 +1,488 @@
+#include "lighting.hpp"
+#include "ocean_spectrum.hpp"
+#include "thunderstorm.hpp"
+#include "camera_projection.hpp"
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <glm/gtc/matrix_transform.hpp>
+#include <limits>
+namespace {
+void expect(bool ok, const char *message) {
+    if (!ok) {
+        std::fprintf(stderr, "FAILED: %s\n", message);
+        std::exit(1);
+    }
+}
+} // namespace
+int main() {
+    using namespace nane;
+    {
+        constexpr std::uint64_t large_range = 4ULL * 1024 * 1024 * 1024 - 1;
+        expect(gi_cache_capacity(gi_max_triangles, gi_max_triangles, large_range) == gi_max_triangles,
+               "small scenes keep the initial GI allocation");
+        expect(gi_cache_capacity(gi_max_triangles, 9'123'381, large_range) == gi_triangle_cache_limit,
+               "full source forest fits the bounded GI cache");
+        const auto limited_range = 2'500'000ULL * sizeof(GiTriangle) + 17;
+        expect(gi_cache_capacity(2'000'000, 2'400'000, limited_range) == 2'500'000 &&
+                   gi_cache_capacity(2'000'000, 2'500'001, limited_range) == 0,
+               "GI growth clamps to whole triangles within the device storage range");
+        expect(gi_cache_capacity(gi_max_triangles, UINT64_MAX, large_range) == 0 &&
+                   gi_cache_capacity(gi_max_triangles, gi_triangle_cache_limit + 1ULL, large_range) == 0 &&
+                   gi_cache_capacity(0, 1, sizeof(GiTriangle)-1) == 0,
+               "GI cache rejects overflow, hard-budget exhaustion and undersized buffers");
+    }
+    {
+        // Look along +X from a translated origin. Distances are view-space
+        // depths; point and spot ranges must include their whole spheres.
+        const glm::vec3 eye{10, 2, -5};
+        const glm::mat4 view = glm::lookAtRH(eye, eye + glm::vec3{1, 0, 0}, {0, 1, 0});
+        std::array lights{
+            GpuPunctualLight{.position_range = {110, 0, 0, 10}},
+            GpuPunctualLight{.position_range = {2'010, 0, 0, 20}, .direction_type = {1, 0, 0, 1}},
+            GpuPunctualLight{.position_range = {-200, 0, 0, 10}},
+        };
+        const auto range = clustered_light_depth_range(lights, view);
+        expect(range.x > camera_near && range.x <= 90 && range.y >= 2'020 && range.y < camera_far,
+               "cluster slices cover near and distant lights in front of a rotated camera");
+        lights[0].position_range = {10, 0, 0, 5};
+        lights[1].position_range = {camera_far + 10, 0, 0, 20};
+        const glm::vec2 full_range{camera_near, camera_far};
+        expect(clustered_light_depth_range(lights, view) == full_range,
+               "lights crossing either camera plane retain their visible influence");
+        expect(clustered_light_depth_range({}, view) == full_range &&
+                   clustered_light_depth_range(std::span{lights}.last(1), view) == full_range,
+               "empty and fully clipped light sets keep a valid logarithmic range");
+    }
+    {
+        const PunctualLight point{.color = {1.0F, 0.5F, 0.25F},
+                                  .intensity_candela = 120.0F,
+                                  .range = 4.0F};
+        expect(valid_punctual_light(point, PunctualLightType::point),
+               "finite point-light photometric contract");
+        expect(std::abs(punctual_distance_attenuation(1.0F, 2.0F) - 15.0F / 16.0F) < 1e-6F &&
+                   std::abs(punctual_distance_attenuation(1.0F, 4.0F) - 255.0F / 256.0F) < 1e-6F &&
+                   std::abs(punctual_distance_attenuation(2.0F, 4.0F) - 15.0F / 64.0F) < 1e-6F &&
+                   punctual_distance_attenuation(4.0F, 4.0F) == 0.0F,
+               "punctual cutoff follows the KHR inverse-square reference");
+        expect(std::abs(punctual_distance_attenuation(0.0F, 4.0F) - 100.0F) < 0.001F,
+               "punctual singularity is bounded at the documented source radius");
+
+        PunctualLight spot = point;
+        spot.inner_cone_degrees = 20.0F;
+        spot.outer_cone_degrees = 30.0F;
+        const float inner_cosine = std::cos(glm::radians(spot.inner_cone_degrees));
+        const float outer_cosine = std::cos(glm::radians(spot.outer_cone_degrees));
+        expect(valid_punctual_light(spot, PunctualLightType::spot) &&
+                   punctual_spot_attenuation(inner_cosine, 20.0F, 30.0F) == 1.0F &&
+                   punctual_spot_attenuation(outer_cosine, 20.0F, 30.0F) == 0.0F &&
+                   punctual_spot_attenuation(-1.0F, 20.0F, 30.0F) == 0.0F,
+               "spot cone has finite complementary endpoints");
+
+        glm::mat4 world(1.0F);
+        world[0][0] = 2.0F;
+        world[1][1] = 3.0F;
+        world[2][2] = 4.0F;
+        world[3] = glm::vec4(3.0F, 2.0F, -7.0F, 1.0F);
+        GpuPunctualLight gpu{};
+        expect(make_gpu_punctual_light(spot, PunctualLightType::spot, world, gpu) &&
+                   glm::vec3(gpu.position_range) == glm::vec3(3.0F, 2.0F, -7.0F) &&
+                   gpu.position_range.w == 4.0F &&
+                   glm::vec3(gpu.direction_type) == glm::vec3(0.0F, 0.0F, -1.0F) &&
+                   gpu.direction_type.w == 1.0F && gpu.color_intensity.w == 120.0F,
+               "GPU local light ignores node scale for direction and range");
+
+        const auto photometry = gpu.color_intensity;
+        const auto cone = gpu.spot_scale_offset;
+        expect(set_punctual_light_pose(gpu, {1, 3, 4}, {-2, 0, 0}) &&
+               gpu.position_range == glm::vec4(1, 3, 4, 4) && gpu.direction_type == glm::vec4(-1, 0, 0, 1) &&
+               gpu.color_intensity == photometry && gpu.spot_scale_offset == cone,
+               "moving a gameplay light retains its authored photometry and cone");
+        expect(!set_punctual_light_pose(gpu, {9, 8, 7}, {0, 0, 0}) && gpu.position_range.x == 1,
+               "a degenerate light pose preserves the last valid light");
+        spot.outer_cone_degrees = spot.inner_cone_degrees;
+        expect(!valid_punctual_light(spot, PunctualLightType::spot) &&
+                   !make_gpu_punctual_light(spot, PunctualLightType::spot, world, gpu),
+               "invalid spot cone is rejected before GPU packing");
+    }
+    expect(wrap_day_hour(-1) == 23 && wrap_day_hour(48) == 0, "day wraps both directions");
+    expect(std::isfinite(wrap_day_hour(std::numeric_limits<double>::infinity())),
+           "nonfinite hours stay safe");
+    expect(evaluate_sun(12).direction_intensity.w > 1 && evaluate_sun(0).direction_intensity.w == 0,
+           "no solar energy at midnight");
+    expect(glm::length(evaluate_sun(0).sky_zenith - evaluate_sun(24).sky_zenith) < 1e-6F,
+           "midnight sky is periodic");
+    for (int minute = 0; minute < 1440; ++minute) {
+        const auto sun = evaluate_sun(minute / 60.0);
+        expect(std::abs(glm::length(glm::vec3(sun.direction_intensity)) - 1) < 1e-5F,
+               "normalized finite sun direction");
+        expect(glm::length(sun.sky_zenith - evaluate_sun((minute + 1) / 60.0).sky_zenith) < 0.04F,
+               "continuous day/night sky");
+    }
+    LightingSettings settings;
+    expect(valid_lighting_settings(settings), "defaults valid");
+    settings.sky_intensity = std::numeric_limits<float>::quiet_NaN();
+    expect(!valid_lighting_settings(settings), "nonfinite sky intensity rejected");
+    settings.sky_intensity = -1.0F;
+    expect(!valid_lighting_settings(settings), "negative sky intensity rejected");
+    settings.sky_intensity = 1.0F;
+    expect(settings.shadow_resolution == 2048, "default atlas size preserves existing rendering");
+    for (const auto resolution : shadow_resolutions) {
+        settings.shadow_resolution = resolution;
+        expect(valid_lighting_settings(settings), "all shadow presets accepted");
+    }
+    for (const auto invalid : {0U, 512U, 2049U, 16384U, 0xffffffffU}) {
+        settings.shadow_resolution = invalid;
+        expect(!valid_lighting_settings(settings), "invalid shadow sizes rejected");
+    }
+    settings.shadow_resolution = 2048;
+    const double initial_hour = settings.hour;
+    for (bool gi : {false, true}) {
+        settings.voxel_gi = gi;
+        settings.hour = initial_hour;
+        advance_lighting_clock(settings, 10.0, true);
+        expect(settings.hour == initial_hour && settings.cycle,
+               "pause freezes time without disabling cycle, with GI on and off");
+        advance_lighting_clock(settings, 10.0, false);
+        expect(settings.hour > initial_hour, "resume advances the same lighting clock");
+        settings.cycle = false;
+        const auto stopped_hour = settings.hour;
+        advance_lighting_clock(settings, 10.0, false);
+        expect(settings.hour == stopped_hour, "Advance time off stays stopped after resume");
+        settings.cycle = true;
+    }
+    settings.hour = initial_hour;
+    settings.dynamic = false;
+    expect(!valid_lighting_settings(settings), "voxel GI requires dynamic lighting");
+    settings.voxel_gi = false;
+    expect(valid_lighting_settings(settings), "legacy fallback valid");
+    settings.gi_extent = 0;
+    expect(!valid_lighting_settings(settings), "reject zero volume");
+    settings.gi_extent = 64;
+    settings.gi_update_hz = std::numeric_limits<float>::quiet_NaN();
+    expect(!valid_lighting_settings(settings), "reject nonfinite update rate");
+    {
+        DirtyVoxelBricks grid;
+        grid.reset({0, 0, 0}, 0.5F);
+        static_cast<void>(grid.take());
+        grid.mark({{10, 6, 2}, {0, 0, 0}});
+        grid.scroll({4, -4, 0});
+        expect(!grid.intersects_dirty({{28, 28, 28}, {1, 1, 1}}) &&
+               grid.intersects_dirty({{66, 28, 28}, {1, 1, 1}}) &&
+               grid.intersects_dirty({{28, -2, 28}, {1, 1, 1}}) &&
+               grid.intersects_dirty({{10, 6, 2}, {0, 0, 0}}),
+               "diagonal prefetch budgets only exposed slabs and actual edits");
+        const auto mask = grid.take();
+        for (unsigned i = 0; i < mask.size(); ++i) {
+            const unsigned x = i % 16, y = (i / 16) % 16, z = i / 256;
+            expect(mask[i] == (x == 15 || y == 0 || (x == 1 && y == 2 && z == 0)),
+                   "scroll preserves pending edits and exposes only the incoming slabs");
+        }
+        expect(grid.storage_offset() == (8U | (120U << 7)), "overlap addresses wrap in both directions");
+        grid.scroll({0, 0, 0});
+        expect(grid.storage_offset() == 0 && grid.count() == 496, "reverse scroll restores addressing");
+        grid.scroll({0, 0, 64});
+        expect(grid.storage_offset() == 0 && grid.count() == gi_brick_count, "disjoint teleport rebuilds every brick");
+
+    }
+    DirtyVoxelBricks dirty;
+    dirty.reset({0, 0, 0}, 1);
+    expect(dirty.count() == gi_brick_count, "new volume requires complete initialization");
+    static_cast<void>(dirty.take());
+    dirty.mark({{-20, -20, -20}, {1, 1, 1}});
+    expect(dirty.count() == 0, "outside changes do not dirty volume");
+    dirty.mark({{8, 4, 4}, {0, 1, 1}});
+    expect(dirty.count() == 2, "conservative voxelization at brick seam clears both sides");
+    static_cast<void>(dirty.take());
+    VoxelSceneTracker tracker;
+    tracker.reserve();
+    VoxelSurface box{{3, 1}, 0, 12, {}, {{0, 0, 0}, {1, 1, 1}}, glm::vec4(1)};
+    box.transform.x.w = 4;
+    box.transform.y.w = 4;
+    box.transform.z.w = 4;
+    tracker.begin_snapshot();
+    tracker.append(box);
+    tracker.finish_snapshot(dirty);
+    expect(dirty.count() == 1, "one new cube dirties one brick");
+    expect(tracker.grid_center({-100, 0, 0}, 1) == glm::vec3(4) &&
+           tracker.grid_center({200, 50, 0}, 1) == glm::vec3(4),
+           "a compact scene keeps the same indirect light when viewed from either side");
+    static_cast<void>(dirty.take());
+    tracker.begin_snapshot();
+    tracker.append(box);
+    tracker.finish_snapshot(dirty);
+    expect(dirty.count() == 0, "unchanged snapshot reuses voxel geometry");
+    auto moved = box.transform;
+    moved.x.w = 20;
+    tracker.set_transform(box.id, moved, dirty);
+    expect(dirty.count() == 2, "movement dirties old and new positions");
+    static_cast<void>(dirty.take());
+    tracker.begin_snapshot();
+    tracker.finish_snapshot(dirty);
+    auto mask = dirty.take();
+    expect(mask[2] == 1 && mask[0] == 0,
+           "deletion uses latest runtime position, not authored snapshot");
+    box.id.generation = 2;
+    tracker.begin_snapshot();
+    tracker.append(box);
+    tracker.finish_snapshot(dirty);
+    static_cast<void>(dirty.take());
+    tracker.set_transform({3, 1}, moved, dirty);
+    expect(dirty.count() == 0, "stale generation cannot move reused node");
+    box.color.x = 0;
+    tracker.begin_snapshot();
+    tracker.append(box);
+    tracker.finish_snapshot(dirty);
+    expect(dirty.count() == 1, "material change rebuilds surface albedo");
+    static_cast<void>(dirty.take());
+    // A submesh outside the first submesh's AABB must also be invalidated.
+    auto second = box;
+    second.first = 12;
+    second.local_bounds.center.x = 16;
+    tracker.begin_snapshot();
+    tracker.append(second);
+    tracker.append(box);
+    tracker.finish_snapshot(dirty);
+    static_cast<void>(dirty.take());
+    moved.x.w = 36;
+    tracker.set_transform(box.id, moved, dirty);
+    expect(dirty.count() == 4, "all submeshes participate in runtime invalidation");
+    expect(tracker.world_bounds().size() == tracker.surfaces().size(),
+           "SoA candidate bounds cover all surfaces");
+    for (std::size_t i = 0; i < tracker.surfaces().size(); ++i) {
+        expect(tracker.world_bounds()[i].center == tracker.surfaces()[i].world_bounds().center,
+               "candidate bounds follow moved submeshes");
+    }
+    const auto view = glm::lookAt(glm::vec3(13, 7, 21), glm::vec3(3, 2, -5), glm::vec3(0, 1, 0));
+    const auto inverse = glm::inverse(view);
+    constexpr float depths[]{0.1F, 12, 32, 80, 192};
+    for (const auto resolution : shadow_resolutions) {
+        const auto tile = resolution / 2;
+        for (float aspect : {0.5F, 16.0F / 9, 4.0F})
+            for (auto direction : {glm::vec3(0, 1, 0), glm::vec3(0, -1, 0),
+                                   glm::normalize(glm::vec3(1, .01F, -.35F))}) {
+                const auto matrices = shadow_cascades(view, aspect, direction, tile);
+                for (int cascade = 0; cascade < 4; ++cascade)
+                    for (float z :
+                         {cascade == 0 ? depths[0] : depths[cascade] * 0.9F, depths[cascade + 1]})
+                        for (float x : {-1.0F, 1.0F})
+                            for (float y : {-1.0F, 1.0F}) {
+                                const float tangent = std::tan(glm::radians(65.0F) * .5F);
+                                auto clip =
+                                    matrices[cascade] * inverse *
+                                    glm::vec4(x * z * tangent * aspect, y * z * tangent, -z, 1);
+                                clip /= clip.w;
+                                expect(
+                                    std::isfinite(clip.x) &&
+                                        std::abs(clip.x) <= 1.0F - 4.0F / tile &&
+                                        std::abs(clip.y) <= 1.0F - 4.0F / tile && clip.z >= 0 &&
+                                        clip.z <= 1,
+                                    "cascade covers receiver frustum even at vertical sun/extreme "
+                                    "aspect");
+                            }
+            }
+        const auto direction = glm::normalize(glm::vec3(1, 2, -1));
+        const auto reference = shadow_cascades(view, 16.0F / 9, direction, tile);
+        for (unsigned pose = 0; pose < 100; ++pose) {
+            const auto position =
+                glm::vec3(static_cast<float>(pose) * 2.17F, 7, -static_cast<float>(pose));
+            const auto moved_view = glm::lookAt(
+                position, position + glm::vec3(0.1F * pose, -1, -10), glm::vec3(0, 1, 0));
+            const auto shifted = shadow_cascades(moved_view, 16.0F / 9, direction, tile);
+            for (unsigned cascade = 0; cascade < 4; ++cascade) {
+                for (unsigned column = 0; column < 3; ++column)
+                    expect(glm::length(shifted[cascade][column] - reference[cascade][column]) < 1e-7F,
+                           "camera pose cannot change shadow scale or light basis");
+                for (unsigned axis = 0; axis < 2; ++axis) {
+                    const float shift =
+                        (shifted[cascade][3][axis] - reference[cascade][3][axis]) * (tile / 2);
+                    expect(std::abs(shift - std::round(shift)) < 0.002F,
+                           "camera moves shadows by integer texels only");
+                }
+            }
+        }
+    }
+    {
+        WeatherSystem water;
+        WeatherSettings calm;
+        calm.sea_state = 0;
+        water.reset(calm);
+        auto storm = calm;
+        storm.sea_state = 1;
+        storm.transition_seconds = 8;
+        water.set(storm);
+        water.advance(4);
+        expect(water.sea_state() == 0.5F && water.water_clock() == 4, "sea state and waves share weather time");
+        water.set_paused(true);
+        water.advance(4);
+        expect(water.sea_state() == 0.5F && water.water_clock() == 4, "paused sea holds its phase");
+        water.set_paused(false);
+        water.advance(4);
+        const auto flat = ocean_at_sea_state({}, 0);
+        const auto high = ocean_at_sea_state({}, water.sea_state());
+        expect(flat.wave_height == 0 && high.wave_height > 6 && high.wave_length > 40,
+               "stock sea state spans flat water to multi-metre swell");
+        expect(flat.wave_variation == 0 && high.wave_variation == 1 &&
+               ocean_at_sea_state({}, 0.7F).wave_variation > ocean_at_sea_state({}, 0.5F).wave_variation,
+               "crossing swells develop progressively as the sea rises");
+        OceanSettings manual{};
+        manual.auto_wave_variation = false;
+        manual.wave_variation = 0.42F;
+        expect(ocean_at_sea_state(manual, 0.1F).wave_variation == 0.42F &&
+               ocean_at_sea_state(manual, 1).wave_variation == 0.42F, "manual spread is independent of sea state");
+        // Compare identical fetches one dominant wavelength apart. A single
+        // train repeats its crests, whereas crossing swells have moving nodes.
+        const auto recurrence_error = [](float variation) {
+            OceanSettings settings;
+            settings.auto_wave_variation = false;
+            settings.wave_variation = variation;
+            settings.wave_direction_degrees = 0;
+            const auto sea = ocean_at_sea_state(settings, 1);
+            const auto spectrum = make_ocean_spectrum(sea, 4.0, 2.5);
+            float error = 0;
+            for (int x = -18; x <= 18; ++x) {
+                for (int z = -14; z <= 14; ++z) {
+                    const glm::vec2 p{0.19F*x*sea.wave_length, 0.23F*z*sea.wave_length};
+                    const float a = ocean_listener_crest(spectrum, p);
+                    const float b = ocean_listener_crest(spectrum, p + glm::vec2{sea.wave_length, 0});
+                    error += (a-b)*(a-b);
+                }
+            }
+            return error;
+        };
+        expect(recurrence_error(1) > 2.0F * recurrence_error(0), "crossing waves break the spatial repetition of the swell");
+        water.reset(calm);
+        expect(water.water_clock() == 0 && water.sea_state() == 0, "Play restarts at the authored sea");
+    }
+    {
+        WeatherSystem system;
+        WeatherSettings weather;
+        expect(!system.clouds().enabled, "old scenes default to clear weather");
+        weather.clouds.enabled = true;
+        weather.clouds.wind_direction = 350;
+        weather.clouds.wind_speed = 20;
+        system.reset(weather);
+        system.advance(1.0);
+        const double x = system.offset_x(), z = system.offset_z();
+        weather.clouds.wind_direction = 10;
+        weather.clouds.coverage = 1;
+        weather.clouds.variation_chance = 0.80F;
+        weather.clouds.variation_amount = 0.95F;
+        weather.clouds.gradient_strength = 1;
+        weather.clouds.gradient_heading = 350;
+        weather.clouds.gradient_offset = -800;
+        weather.clouds.gradient_width = 200;
+        weather.clouds.gradient_blend = 0.25F;
+        weather.transition_seconds = 4;
+        system.set(weather);
+        expect(system.offset_x() == x && system.offset_z() == z, "wind edits preserve position");
+        system.advance(2);
+        expect(std::abs(system.clouds().wind_direction) < 0.001F &&
+               system.clouds().gradient_strength == 0.5F && system.clouds().gradient_heading == 355 &&
+               system.clouds().gradient_offset == -400 && system.clouds().gradient_width == 400 &&
+               system.clouds().gradient_blend == 0.5F &&
+               std::abs(system.clouds().coverage - 0.775F) < 0.001F, "shortest heading and smooth cloud blend");
+        expect(std::abs(system.clouds().variation_chance - 0.40F) < 1e-5F &&
+               std::abs(system.clouds().variation_amount - 0.70F) < 1e-5F, "variation controls blend independently");
+        const auto midway = system.clouds();
+        const double paused_x = system.offset_x(), paused_z = system.offset_z();
+        system.set_paused(true);
+        system.set(weather);
+        system.advance(10);
+        expect(system.clouds() == midway && system.offset_x() == paused_x && system.offset_z() == paused_z,
+               "pausing preserves visible clouds, wind and the in-progress gradient blend");
+        system.set_paused(false);
+        system.advance(2);
+        expect(system.clouds() == weather.clouds, "resuming finishes the existing transition");
+        weather.clouds.enabled = false;
+        system.set(weather);
+        system.advance(2);
+        expect(system.clouds().enabled && system.clouds().coverage == 0.5F, "fade out before disabling");
+        weather.clouds.coverage = std::numeric_limits<float>::quiet_NaN();
+        expect(!valid_weather(weather), "NaN weather rejected");
+        system.set(weather);
+        system.advance(2);
+        expect(!system.clouds().enabled, "invalid target leaves previous transition intact");
+    }
+    {
+        WeatherSystem system;
+        WeatherSettings weather;
+        weather.clouds.enabled = true;
+        weather.clouds.wind_direction = 0;
+        weather.clouds.wind_speed = 1;
+        system.reset(weather);
+        system.advance(4097.0);
+        expect(system.offset_x() == 4097.0, "regional field moves continuously past the old wind period");
+        system.advance(1048576.0);
+        expect(system.offset_x() == 4097.0, "wind wraps at the common period of all fields");
+        expect(system.wrapped_travel_x() == 1048576.0, "a non-repeating front keeps moving across wind wrap");
+        system.set_paused(true);
+        weather.transition_seconds = 5;
+        weather.clouds.gradient_blend = 0.9F;
+        system.set(weather);
+        system.advance(4);
+        expect(system.clouds() == weather.clouds && system.offset_x() == 4097.0 &&
+               system.wrapped_travel_x() == 1048576.0, "paused edits update clouds in place");
+        system.set_paused(false);
+        system.advance(2);
+        expect(system.offset_x() == 4099.0, "clouds continue from their paused position");
+        system.reset(weather);
+        expect(system.offset_x() == 0 && system.wrapped_travel_x() == 0, "new runs restore the authored front");
+    }
+    {
+        WeatherSystem weather;
+        WeatherSettings target;
+        target.storm.rain_buildup = 1;
+        target.transition_seconds = 2;
+        weather.set(target);
+        weather.advance(1);
+        expect(std::abs(weather.storm().rain_buildup - 0.5F) < 0.001F, "rain front blends with the cloud target");
+        target.storm.thunder_duration = 0;
+        expect(!valid_weather(target), "zero duration rejected");
+        Thunderstorm storm;
+        StormSettings s;
+        s.interval_seconds = 12;
+        s.thunder_duration = 6;
+        const glm::vec3 listener{0, 0, 0}, forward{0, 0, -1};
+        storm.set_override(true);
+        storm.advance(0.016, s, listener, forward, 500, 300);
+        expect(storm.running() && storm.light() > 0 && !storm.take_sound(), "discharge precedes thunder");
+        const auto origin = storm.center();
+        storm.advance(glm::length(origin) / 343.0 + 0.01, s, listener, forward, 500, 300);
+        const auto event = storm.take_sound();
+        expect(event && event->position == origin && event->duration == 6 && event->volume == s.thunder_volume,
+               "thunder arrives from its discharge with authored duration and gain");
+        storm.set_override(false);
+        expect(!storm.running() && !storm.light() && storm.take_cancel() && !storm.take_sound(), "stop silences storm");
+        storm.set_override(true);
+        s.interval_seconds = 2;
+        storm.advance(0.016, s, listener, forward, 500, 300);
+        const auto first = storm.sequence();
+        storm.advance(2.41, s, listener, forward, 500, 300);
+        expect(storm.sequence() == first + 1, "short interval schedules the next discharge");
+        storm.reset();
+        expect(!storm.requested(s) && !storm.take_sound(), "reset clears audition and pending thunder");
+    }
+    {
+        nane::WeatherSystem rain;
+        nane::WeatherSettings w;
+        rain.reset(w);
+        w.transition_seconds = 4;
+        w.rain.enabled = true;
+        w.rain.intensity = 1;
+        rain.set(w);
+        rain.advance(2);
+        expect(std::abs(rain.rainfall()-.5F) < 1e-5F && rain.rain_fall() != 0 && rain.wetness() > 0,
+               "rain ramps up and wets surfaces without storm or clouds");
+        w.rain.enabled = false;
+        rain.set(w);
+        rain.advance(2);
+        expect(std::abs(rain.rainfall()-.25F) < 1e-5F, "rain reversal starts from current intensity");
+        rain.advance(2);
+        expect(rain.rainfall() == 0 && rain.wetness() > 0, "surfaces remain wet after drops stop");
+        rain.advance(400);
+        expect(rain.wetness() == 0, "dry surfaces eventually leave the weather shader path");
+    }
+    std::puts("Lighting invariants passed");
+}

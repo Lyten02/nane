@@ -1,0 +1,201 @@
+# Engine Gameplay & Content API Reference
+
+This document describes the reusable C++23 core engine APIs available for game projects without modifying core renderer internals or embedding project-specific gameplay logic into the engine.
+
+See also [CONTENT_PIPELINE_CONTRACT.md](CONTENT_PIPELINE_CONTRACT.md) for the Blender/glTF export JSON schema (`asset_manifest.json`, `scene_layout.json`, `animation_manifest.json`).
+
+---
+
+## 1. Coordinate System & Units
+
+- **Units**: metric meters (`1.0` = 1 meter), radians internally in C++ physics/controllers.
+- **World / Runtime Axes**: right-handed, `+Y` up, `+Z` forward for authored characters and directional assets (`yaw = 0` points along `+Z`).
+- **JSON Quaternions**: serialized as `[x, y, z, w]` arrays in content manifests (converted cleanly to/from `glm::quat(w, x, y, z)`).
+
+---
+
+## 2. Authoritative Runtime Simulation Pipeline (`GameplaySession`)
+
+Headers: [`src/gameplay_session.hpp`](../src/gameplay_session.hpp), [`src/gameplay_framework.hpp`](../src/gameplay_framework.hpp)
+
+`GameplaySession` provides deterministic ordering across 5 per-frame stages (`dt = clamp(delta_seconds, 0.0f, 0.1f)`) and supports opt-in project customization with zero per-frame heap allocations:
+
+1. **Stage 1 — Input & AI** (`on_input_ai`)
+2. **Stage 2 — Movement & Physics** (`AnimatedCharacterController` or `CharacterController`, `on_movement_physics`, `PhysicsWorld::step`, trigger & entity updates)
+3. **Stage 3 — Transforms & Child Attachments** (`RuntimeTransformRegistry::sync_outputs` updating live `CollisionWorld` colliders + `Renderer` transforms, `on_post_transforms`)
+4. **Stage 4 — Animation & IK** (`AnimatorRuntimeSystem::update` reading updated live world matrices, `on_post_animation`)
+5. **Stage 5 — Camera, Spatial Audio & UI Overlay** (`ThirdPersonCamera` or `GameplayUpdateContext::set_camera_pose` / `set_camera_angles` overrides, `GameOverlayCanvas`, `Renderer::set_game_overlay_vertices`, `AudioEngine` spatial sync from `RuntimeTransformRegistry`)
+
+### Project Customization Hooks
+
+- `GameplaySession::set_player_setup(const GameplayPlayerSetup&)`:
+  - `custom_player_node`: bind a scene node instead of spawning the default `"Runtime Player"` cube.
+  - `disable_default_player_cube`: opt out of automatic cube creation.
+  - `use_animated_character` & `animated_character_config`: switch on `AnimatedCharacterController`.
+  - `spawn_position`, `spawn_yaw_radians`, `initial_input_context`.
+- `GameplaySession::relocate_player(feet, facing_yaw)` moves the active unattached player during the input callback. It resets both movement controllers and the listener's velocity history. Angles are in radians. A non-finite spawn or a player attached to another node returns `false` and preserves the current pose. Set the camera direction through the project's usual camera hook.
+- `GameplaySession::set_default_camera_look_enabled(bool)` and `GameplayUpdateContext::suppress_default_camera_look`: allow project modules to suppress built-in `ThirdPersonCamera` mouse/stick orbit during cutscenes, custom cameras, or alternate control modes.
+- `GameplaySession::set_extension_callbacks(const GameplayExtensionCallbacks&)`:
+  - Stateless C function pointers + `void* user_data` for `on_start`, `on_stop`, `on_input_ai`, `on_movement_physics`, `on_post_transforms`, `on_post_animation`, `on_camera_audio_overlay`, `on_save_project_state`, `on_load_project_state`, `on_query_debug_state`.
+- `GameStateSnapshot::custom_project_json`: persisted under `"project_state"` in save files via `save_game_state` / `load_game_state`.
+
+---
+
+## 3. Authoritative Transform Hierarchy & Sockets (`RuntimeTransformRegistry`)
+
+Header: [`src/runtime_transform_registry.hpp`](../src/runtime_transform_registry.hpp)
+
+- Register runtime nodes (`register_node`, `register_node_pose`) and local sockets (`register_socket(owner, name, local_pose)`).
+- Attach rigid children (`attach_child`, `attach_child_to_socket`) for articulated props, attachments, or mounted characters with cycle detection.
+- Query world transforms (`world_matrix`, `world_pose`, `socket_world_matrix`, `socket_world_pose`) or call `sync_outputs(&collision_world, &renderer_sink)` once after transform updates.
+
+A scene node carrying a point or spot light can use the same runtime transform binding as a mesh. Register its scene node ID with the transform registry and update its world transform through the game module. On synchronization the Vulkan backend moves the light to the world translation. A spotlight also follows its local negative Z axis. Colour, luminous intensity, range and cone angles continue to come from the scene. A light on a moving vehicle and a lamp transferred between two rooms can both use this path.
+
+Common socket naming conventions:
+- Character limbs & IK contacts: `hand_l`, `hand_r`, `foot_l`, `foot_r`, plus arbitrary project-defined mount sockets.
+
+---
+
+## 4. Animated Character & Root Motion
+
+Headers: [`src/animated_character.hpp`](../src/animated_character.hpp), [`src/skeletal_animation.hpp`](../src/skeletal_animation.hpp)
+
+- `AnimatedCharacterController`:
+  - Data-driven `CharacterClipBinding` slots for `idle`, `walk`, `run`, `stop`, `turn_left`, `turn_right`, `jump`, `fall`, `land`, plus explicit `root_motion_bone` and `set_override_clip`.
+  - Root-motion deltas are extracted via `extract_root_motion_delta(skeleton, bone_idx, ...)` and resolved against `CollisionWorld::resolve_capsule`.
+- `AnimatorRuntimeSystem::set_root_motion_bone(SceneNodeId, std::string_view)`: specifies the root-motion bone per animator node; root-motion translation is reconciled against `CollisionWorld` capsules during `update`.
+- Renderer skeletal draws lock skinned assets to LOD0 with expanded bounds to prevent bone/LOD popping artifacts.
+
+---
+
+## 5. Physics & Action Input Contexts
+
+Headers: [`src/physics_world.hpp`](../src/physics_world.hpp), [`src/input_actions.hpp`](../src/input_actions.hpp)
+
+- **PhysicsWorld**: rigid-body dynamics and raycasts (`apply_central_force`, `apply_force_at_point`, `apply_torque`, `apply_impulse_at_point`, `point_velocity`, `set_body_enabled`, adaptive CFL substeps, and `ignored_node` raycasts) reusable by arbitrary custom game controllers inside game modules.
+- **InputActionSystem**: context-isolated action/axis mapping (`InputContext::gameplay`, `InputContext::ui`, `InputContext::cutscene`, `InputContext::secondary`) with analog trigger/button values (`action_value(InputAction)`), normalized `move_axis()`, secondary-context 2D `secondary_axis()`, `look_delta()`, rumble motors, conflict detection, and JSON persistence.
+
+---
+
+## 6. Materials & 2D/Projected UI Overlay
+
+- **Glass Materials** ([`src/cooked_model_asset.hpp`](../src/cooked_model_asset.hpp)):
+  - `material_coverage_glass_bit` marks architectural/prop dielectric glass for physical specular reflection/transmission rendering.
+- **UI Overlay Canvas** ([`src/game_overlay.hpp`](../src/game_overlay.hpp)):
+  - `GameOverlayCanvas`: zero steady-state allocation 2D HUD renderer with `512x512` R8 SDF font atlas (`GameUiFontAtlas`, ASCII + Cyrillic + UI glyphs, `.nanefont.json` + PNG I/O), `draw_rect`, `draw_rect_outline`, `draw_rounded_panel`, `draw_line`, `draw_progress_bar`, `draw_arc`, `draw_crosshair`, `draw_text_px`, `draw_text_shadowed`, `draw_text_wrapped`, `measure_text_px`, `measure_text_wrapped`, and `project_world_indicator`.
+  - Submitted automatically at the end of Stage 5 via `Renderer::set_game_overlay_vertices` with `VK_FILTER_LINEAR` and `GameUiPushConstants` SDF antialiasing (`shaders/game_ui.vert`, `shaders/game_ui.frag`).
+
+---
+
+## 7. Content Manifests & Cooker CLI
+
+Headers/Tools: [`src/content_manifest.hpp`](../src/content_manifest.hpp), [`tools/nane_content_cooker.cpp`](../tools/nane_content_cooker.cpp)
+
+```powershell
+build/windows-release/bin/nane_content_cooker.exe `
+  --export-dir <project>/assets/<pack>/export `
+  --cooked-dir <project>/assets/<pack>/cooked `
+  [--dry-run]
+```
+
+Validates `version == 1` schemas (`asset_manifest.json`, `scene_layout.json`, `animation_manifest.json`), imports deduplicated `.glb`/`.gltf` assets into `--cooked-dir`, and writes `cooked_catalog.json` atomically without mutating `--export-dir`.
+
+---
+
+## 8. C++ Game Module ABI v2 & SDK
+
+Headers/CMake: [`src/game_module_api.hpp`](../src/game_module_api.hpp), [`src/game_module_loader.hpp`](../src/game_module_loader.hpp), [`cmake/NaneEngineSdk.cmake`](../cmake/NaneEngineSdk.cmake)
+
+- **ABI v2 Contract**: Game DLLs export `nane_get_game_module_api_v2` with `api_version == NANE_GAME_MODULE_API_VERSION` (`2U`) and `abi_stamp == nane_current_module_abi_stamp()`, verifying pointer size, iterator debug level, and MSVC Debug/Release CRT compatibility across the DLL boundary.
+- **Cross-DLL Error Reporting**: `configure_session(id, host, error_buf, error_buf_size)` writes UTF-8 diagnostics into caller-owned storage instead of returning heap-allocated `std::string` across CRT heaps.
+- **Configuration-Matched SDK Linking**: `nane_engine` uses `DEBUG_POSTFIX "d"` (`nane_engined.dll` / `nane_engined.lib` in Debug, `nane_engine.dll` / `nane_engine.lib` in Release/ASan), and `NaneEngineSdk.cmake` selects the configuration-matched binaries strictly while setting `DEBUG_POSTFIX ""` on game module targets.
+- **Shadow-Copy Hardening**: `LoadedGameModule::load` rejects non-regular files and symlinks on both the source DLL and temporary shadow-copy directories, and binds `bound_session_` cleanup to unload/failure paths before `FreeLibrary`.
+
+---
+
+## 9. Runtime Game UI, Localization & World Markers
+
+Place a project font at `assets/ui/game.nanefont.json` with its referenced atlas PNG. The standalone host and editor Play mode use its metrics for layout and its texture for rendering. Projects without this asset use the built-in atlas.
+
+Standalone games that implement their own pause, save and display controls can set `"project_keyboard_shortcuts": true` in `project.naneproject.json`. While that game module is active, the player delivers the mapped keys to the input action system and skips its global benchmark, fullscreen, Escape and quicksave handlers. Window close remains available. A custom menu can call `game_ui().request_quit()` or `request_restart()`.
+
+For a project-owned save slot, `GameplaySession::load_checked_game_state` accepts a validator for the project JSON. It reads the file once and validates the same snapshot that it restores. Returning false preserves live state, skips the restore callback and returns the validator's error. Pass the current renderer's transform sink when restoring a rendered session.
+
+Headers: [`src/game_overlay.hpp`](../src/game_overlay.hpp), [`src/localization.hpp`](../src/localization.hpp), [`src/game_ui_runtime.hpp`](../src/game_ui_runtime.hpp), [`src/scene_components.hpp`](../src/scene_components.hpp)
+
+- **Resolution Scaling & Anchors (`UiScaler`, `UiAnchorPreset`, `UiScaleMode`)**: Scales UI elements from a `1920x1080` reference across `720p–4K` and ultrawide viewports using `fit`, `match_height`, `match_width`, or `pixel_constant` modes with configurable `safe_area_fraction` and 10 anchor presets (`top_left`..`stretch_fill`).
+- **SDF Font Atlases (`.nanefont.json` + PNG)**: `GameUiFontAtlas::build_default_sdf()` generates a `512x512` signed-distance atlas with ASCII, Cyrillic (`U+0400..U+045F`), and UI glyphs. `save_game_ui_font_atlas_file` / `load_game_ui_font_atlas_file` serialize metrics and companion `.png` textures; `Renderer::set_game_ui_font_atlas` uploads custom atlases.
+- **Localization (`LocalizationSystem`, `.naneloc.json`)**: Provides built-in English UI strings and project-defined locale tables, sorted binary-searched zero-allocation runtime lookups (`get`, `try_get`, `resolve`, `format_into` with `{arg}` placeholders), fallback locale chain, and directory loading from `assets/localization/*.naneloc.json`.
+- **Runtime Menus, HUD & Dialogues (`GameUiRuntime`, `.nanedlg.json`)**: Dear ImGui-free in-game UI integrated into `GameplaySession`, standalone `Application`, and `nane_editor` Play mode:
+  - Screens: `in_game` (HUD, crosshair, interaction prompt, toasts, subtitles, world markers), `main_menu`, `pause_menu`, `settings` (`graphics`, `audio`, `controls` with live keyboard & gamepad rebinding, `interface_loc`), and multi-choice `dialogue` graphs (`*.nanedlg.json`) that can set `GameplayWorld` variables.
+  - CLI options: `--main-menu` starts the session on the main menu; `--locale <code>` selects the initial UI locale.
+  - Custom game module compatibility: when a module attaches `on_input_ai` or `on_camera_audio_overlay` without calling `GameplaySession::configure_game_ui`, default auto-pause and built-in HUD drawing stay disabled so custom HUD/pause logic keeps control.
+- **3D World Markers & Editor / MCP Integration**:
+  - `UiMarkerComponent` (`objective`, `waypoint`, `interact`, `speaker`, `hazard`, `info`) projects 3D entity positions via `project_world_indicator` with off-screen edge clamping, distance fading, optional health bars, subtitles, and `dialogue_id` triggers (`"dialogue"` default gameplay behavior).
+  - Editor tools: `Inspector -> UI Marker` section with undo support, docked `UI & Localization` panel, Play viewport hover/click cursor tracking, shipping validation (`ship_project` for `.naneloc.json`, `.nanedlg.json`, `.nanefont.json` + `.png`), and MCP tools `editor_set_ui_marker`, `editor_remove_ui_marker`, and `editor_configure_ui`.
+
+---
+
+## 10. Cutscene Sequencer, 3D Splines & Cinematic Camera
+
+Headers: [`src/cutscene_sequencer.hpp`](../src/cutscene_sequencer.hpp), [`src/cinematic_camera.hpp`](../src/cinematic_camera.hpp), [`src/scene_components.hpp`](../src/scene_components.hpp), [`src/camera_projection.hpp`](../src/camera_projection.hpp)
+
+- **3D Splines (`SplineComponent`, `evaluate_spline`, `build_spline_arc_table`)**:
+  - `SceneDocument` nodes support optional `SplineComponent` (`Linear`, `Catmull-Rom`, `Cubic Hermite`, optional `closed_loop`, tension, per-control-point `roll_degrees` and `speed_scale`), saved in `.nanescene.json` and overridable on `.naneprefab.json` instances (`PrefabNodeOverride::spline`).
+  - `build_spline_arc_table` and `map_distance_to_spline_u` provide constant-speed distance traversal; `closest_spline_u_to_world_point` projects arbitrary world coordinates onto a spline rail.
+  - Built-in `"spline_mover"` gameplay behavior moves an entity along its referenced spline path with optional orientation alignment.
+- **Cinematic Camera, Shake & Pose Blending**:
+  - `CinematicCameraPose` extends `FlyCamera` (`roll_radians()` / `set_roll_radians()`) with dynamic vertical FOV, exposure offset EV, and `CameraFocusState` (`focus_distance_meters`, `aperture_fstop`).
+  - `CameraShakeSystem` layers decayable trauma and clip-driven `CameraShakeParams` offsets/rotations/FOV pulses without heap allocations.
+  - `blend_camera_poses` interpolates smoothly between gameplay and cutscene camera poses (`cut`, `linear`, `smoothstep`, `ease_in_out_cubic`).
+- **Cutscene Sequences (`.naneseq.json`) & Runtime Playback (`CutsceneRuntimePlayer`)**:
+  - `CutsceneSequence` stores `camera_cuts` (rail spline, look-at target, FOV/roll/exposure/focus/rail-u keyframe curves, blend-in easing), `camera_shakes`, `property_tracks` (transforms, `spline_distance_u`, light intensity scale, material colors/alpha, animator parameters, and `gameplay_float_var`), `animation_clips`, `audio_clips`, localized `subtitles`, and `event_keys` with `Constant`, `Linear`, `Cubic Hermite`, and `Cubic Bezier` curve interpolation.
+  - `GameplaySession` integrates `CutsceneRuntimePlayer` with `--cutscene <id_or_path>`, `play_cutscene` / `stop_cutscene`, the `"cutscene_trigger"` behavior, optional simulation pause, temporary non-destructive scene node overrides restored on completion, letterbox + localized subtitle rendering via `render_cutscene_overlay`, and `InputContext::cutscene` (`cutscene_skip`, `cutscene_advance`).
+- **Editor Sequencer, Viewport Gizmos, Shipping & MCP**:
+  - `nane_editor` adds a docked `Sequencer` panel (multi-track `ImDrawList` timeline with scrubbing, Hermite/Bezier Curve Editor, track/clip/keyframe inspectors, Live Edit-mode preview with baseline scene protection), `Inspector -> 3D Spline` with undo support, and viewport 3D spline/handle/camera-frustum wireframes.
+  - `ship_project` validates `.naneseq.json` files and copies referenced runtime audio clips cleanly.
+  - MCP tools: `editor.scene.set_spline`, `editor.scene.remove_spline`, and `editor.sequencer.control` (total 55 MCP tools, plus `"spline"` node telemetry and `"sequencer"` status in `editor.get_state`).
+
+---
+
+## 11. Navigation, Pathfinding & NPC AI
+
+Headers: [`src/navigation.hpp`](../src/navigation.hpp), [`src/npc_ai.hpp`](../src/npc_ai.hpp), [`src/scene_components.hpp`](../src/scene_components.hpp)
+
+- **NavMesh Baking, `.nanenav.json` & Pathfinding (`bake_navmesh_from_scene`, `NavMeshData`, `NavigationRuntime`)**:
+  - Bakes walkable navigation polygons and portal edges from static scene geometry (`ground`, `cube`, `model`, `ColliderComponent`) and procedural `terrain` heightfields respecting `NavMeshAgentParams` (`agent_radius`, `agent_height`, `max_climb_step`, `max_slope_degrees`, `cell_size`).
+  - Serializes cleanly to atomic `.nanenav.json` assets with sandboxed asset-path validation.
+  - `NavigationRuntime` performs zero-allocation steady-state queries (`find_path` using A* + String-Pulling Funnel smoothing, `project_to_navmesh`, and `compute_local_steering` for obstacle/agent avoidance).
+- **Dynamic Obstacles & Off-Mesh Links (`NavObstacleComponent`, `OffMeshLinkComponent`)**:
+  - `NavObstacleComponent` and enabled dynamic/kinematic `RigidBodyComponent` entities dynamically block affected NavMesh polygons and steer nearby agents around obstacles at runtime.
+  - `OffMeshLinkComponent` connects disconnected navigation regions via directional or bidirectional `jump`, `drop`, `climb`, and `teleport` traversals with configurable cost/speed, persisted in `.nanescene.json` and `.naneprefab.json` (`PrefabNodeOverride`).
+- **NPC AI, Behavior Trees (`.nanebt.json`) & Perception (`NpcAiComponent`, `BehaviorTreeAsset`, `AiPerceptionSystem`, `NpcAiRuntime`)**:
+  - `NpcAiComponent` drives autonomous agents via either the built-in tactical FSM (`Idle`, `Patrol`, `Investigate`, `Chase`, `Attack`, `Search`, `Return`) or cycle-validated `.nanebt.json` Behavior Trees (`BehaviorTreeAsset` with 20 `BtNodeKind` composite/decorator/leaf node types, fixed-capacity `AiBlackboard`, and `make_default_tactical_behavior_tree`).
+  - `AiPerceptionSystem` evaluates FOV vision cones occluded via `CollisionWorld`/`PhysicsWorld` LOS raycasts alongside wall-attenuated hearing from `GameplaySession::emit_ai_noise` and automatic `AudioSource`/impact sound events.
+  - `GameplaySession` saves and restores full NPC AI runtime state (`npc_agents` array) in `.nanesave.json` checkpoints.
+- **Editor Panel, Viewport Debug Overlay, Shipping & MCP**:
+  - `nane_editor` adds a docked `Navigation & AI` panel, Inspector sections (`Nav Obstacle`, `Off-Mesh Link`, `NPC AI`) with undo/redo, and a `"Nav & AI"` viewport debug overlay rendering walkable polygons, portal edges, off-mesh links, dynamic obstacle bounds, active agent paths, and perception cones.
+  - `ship_project` validates and packages referenced `.nanenav.json` and `.nanebt.json` assets alongside startup scene configurations.
+  - MCP tools: `editor.scene.set_nav_obstacle`, `editor.scene.remove_nav_obstacle`, `editor.scene.set_off_mesh_link`, `editor.scene.remove_off_mesh_link`, `editor.scene.set_npc_ai`, `editor.scene.remove_npc_ai`, and `editor.navigation.control` (total 62 MCP tools, plus `"nav_obstacle"`, `"off_mesh_link"`, and `"npc_ai"` node telemetry and `"navigation"` status in `editor.get_state`).
+
+## Silent standalone playtests
+
+Launch the packaged Windows game with `--no-audio` to suppress sound for that process. The runtime skips audio initialization. The game can still advance cinematics, subtitles and objectives on its gameplay clock. For an MCP-driven run, pass `--mcp-stdio --no-audio` and check that `debug.get_state.audio_hardware_output` is false before sending input. Each concurrent process takes its own command-line setting.
+
+
+## Project ocean shaders
+
+A game can override the fragment stage for all of its ocean scene nodes. Set `"ocean_shader": "harbour"` in `project.naneproject.json`. Use letters, digits, hyphens or underscores, up to 64 ASCII characters. Omitting the field selects the built-in ocean.
+
+Keep GLSL in the project's source tree. Compile the four fragment modules into `assets/shaders/harbour/`. The renderer resolves the family once at startup. Exit and restart the game after replacing a module. The game DLL and engine binaries can stay installed.
+
+| Runtime module | Compile definitions |
+| --- | --- |
+| ocean.frag.spv | none |
+| ocean_aa.frag.spv | NANE_SSS_TEMPORAL=1 |
+| ocean_sss.frag.spv | NANE_SSS_OUTPUT=1 |
+| ocean_aa_sss.frag.spv | NANE_SSS_TEMPORAL=1, NANE_SSS_OUTPUT=1 |
+
+Use the built-in `shaders/ocean.frag` as the interface reference. Preserve the fullscreen vertex input, descriptor bindings, std140 frame layout, reverse-Z depth and outputs for each permutation. The stock shader demonstrates water transparency, motion vectors and subsurface attachments. The project override applies to the global ocean. Lakes, rivers and streams use the built-in finite-surface shaders. The weather sea state and the authored ocean sound volume also drive the stock audio mixer. Compile with glslangValidator targeting Vulkan 1.3 and SPIR-V 1.5, then run spirv-val against Vulkan 1.3. Nain Launcher Ship checks all four declared files and copies the binaries to the same relative directory.
+
+Set `"temporal_anti_aliasing": true` to start a project in native-resolution SMAA T2x. An explicit command-line AA selection takes precedence.

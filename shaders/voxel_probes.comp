@@ -1,0 +1,61 @@
+#version 460
+
+layout(local_size_x=4, local_size_y=4, local_size_z=4) in;
+layout(set=0, binding=1) uniform sampler3D radiance;
+layout(set=0, binding=17, rgba16f) uniform writeonly image3D probes;
+
+// RGB accumulates premultiplied bounce radiance. Alpha transmits the sky.
+vec4 traceCone(vec3 start, vec3 direction) {
+    vec3 stepUv = direction / 96.0;
+    vec4 result = vec4(0, 0, 0, 1);
+    float distanceCells = 1.5;
+    float lod = 0.070389328;
+    // The last footprint reaches at most 10 + 5.5 cells (trilinear mip 2).
+    // Every probe has a 16-cell radiance halo, including those on the outer faces.
+    for (int i = 0; i < 6; ++i) {
+        vec3 uv = start + distanceCells * stepUv;
+        vec4 sampleValue = textureLod(radiance, uv, min(lod, 2.0));
+        result.rgb += result.a * sampleValue.rgb;
+        result.a *= 1.0 - clamp(sampleValue.a, 0.0, 1.0);
+        if (result.a <= 0.04) break;
+        distanceCells = min(distanceCells * 1.56, 10.0);
+        lod += 0.641546029;
+    }
+    return result;
+}
+
+// Each diagonal belongs to two hemispheres with the same probe origin.
+void addDiagonals(vec3 uv, vec3 a, vec3 b, inout vec4 posA, inout vec4 negA,
+                  inout vec4 posB, inout vec4 negB) {
+    vec3 sum = (a + b) * 0.70710678;
+    vec3 difference = (a - b) * 0.70710678;
+    vec4 pp = traceCone(uv, sum);
+    vec4 mm = traceCone(uv, -sum);
+    vec4 pm = traceCone(uv, difference);
+    vec4 mp = traceCone(uv, -difference);
+    posA += pp + pm;
+    negA += mm + mp;
+    posB += pp + mp;
+    negB += mm + pm;
+}
+
+void main() {
+    int size = imageSize(probes).y;
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    vec3 uv = (vec3(p) * 2.0 + 17.0) / 96.0;
+    const vec3 x = vec3(1, 0, 0), y = vec3(0, 1, 0), z = vec3(0, 0, 1);
+    vec4 px = traceCone(uv, x), nx = traceCone(uv, -x);
+    vec4 py = traceCone(uv, y), ny = traceCone(uv, -y);
+    vec4 pz = traceCone(uv, z), nz = traceCone(uv, -z);
+    addDiagonals(uv, x, y, px, nx, py, ny);
+    addDiagonals(uv, x, z, px, nx, pz, nz);
+    addDiagonals(uv, y, z, py, ny, pz, nz);
+    ivec3 stride = ivec3(size, 0, 0);
+    imageStore(probes, p,              px * 0.2);
+    imageStore(probes, p + stride,     nx * 0.2);
+    imageStore(probes, p + 2 * stride, py * 0.2);
+    imageStore(probes, p + 3 * stride, ny * 0.2);
+    imageStore(probes, p + 4 * stride, pz * 0.2);
+    imageStore(probes, p + 5 * stride, nz * 0.2);
+    imageStore(probes, p + 6 * stride, textureLod(radiance, uv, 2.0));
+}

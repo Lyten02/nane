@@ -1,0 +1,1227 @@
+#include "image_barrier.hpp"
+#include "vulkan_renderer.hpp"
+#include "camera_projection.hpp"
+#include "cloud_noise.hpp"
+#include "scene_transform.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstring>
+#include <glm/gtc/matrix_transform.hpp>
+#include <limits>
+
+namespace nane {
+namespace {
+constexpr VkFormat radiance_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkExtent3D probe_extent{gi_probe_lobes * gi_probe_resolution, gi_probe_resolution,
+                                  gi_probe_resolution};
+constexpr unsigned radiance_groups = gi_radiance_resolution * gi_radiance_resolution * gi_radiance_resolution / 64;
+constexpr float radiance_padding = 0.5F * (gi_radiance_resolution - gi_resolution);
+constexpr unsigned gi_cluster_triangles = 256;
+constexpr auto radiance_readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+struct VoxelPush {
+    glm::uvec4 batch{};
+    glm::vec4 origin_cell{};
+    glm::uvec2 dirty_bounds{};
+};
+static_assert(offsetof(VoxelPush, dirty_bounds) == 32);
+constexpr VkExtent3D cloud_volume_extent{160, 160, 40};
+constexpr unsigned cloud_shadow_size = 512;
+constexpr VkPipelineStageFlags2 compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+constexpr VkAccessFlags2 storage_rw =
+    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+constexpr VkDeviceSize local_light_buffer_size =
+    sizeof(GpuPunctualLight) * static_cast<VkDeviceSize>(maximum_local_lights);
+constexpr VkDeviceSize local_light_cluster_header_bytes =
+    sizeof(std::uint32_t) * 2ULL * local_light_cluster_count;
+constexpr VkDeviceSize local_light_cluster_index_bytes =
+    sizeof(std::uint32_t) * static_cast<VkDeviceSize>(local_light_cluster_count) *
+    local_light_cluster_capacity;
+constexpr VkDeviceSize local_light_cluster_statistics_offset =
+    local_light_cluster_header_bytes + local_light_cluster_index_bytes;
+constexpr VkDeviceSize local_light_cluster_buffer_size =
+    local_light_cluster_statistics_offset + sizeof(LocalLightStatistics);
+static_assert(sizeof(LocalLightStatistics) == 16U);
+void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 source, VkAccessFlags2 reads,
+                    VkPipelineStageFlags2 destination, VkAccessFlags2 writes) {
+    const VkMemoryBarrier2 barrier{
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, source, reads, destination, writes};
+    const VkDependencyInfo dependency{
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &barrier, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dependency);
+}
+} // namespace
+bool VulkanRenderer::set_lighting_settings(LightingSettings settings) noexcept {
+    if (!valid_lighting_settings(settings) || (settings.voxel_gi && !gi_provisioned_) ||
+        !supports_shadow_resolution(settings.shadow_resolution))
+        return false;
+    // Depth format is a startup pipeline profile. Runtime resolution/cache
+    // controls keep the already-created depth attachment format and pipelines.
+    if (settings.shadow_depth != lighting_settings_.shadow_depth &&
+        shadow_map_format_ != VK_FORMAT_UNDEFINED)
+        return false;
+    settings.hour = wrap_day_hour(settings.hour);
+    if (settings.cascade_cache != lighting_settings_.cascade_cache)
+        shadow_dirty_ = true;
+    if (settings.dynamic != lighting_settings_.dynamic ||
+        settings.hour != lighting_settings_.hour ||
+        settings.sky_intensity != lighting_settings_.sky_intensity) {
+        shadow_dirty_ = true;
+        lighting_shadow_initialized_ = false;
+        invalidate_temporal_history();
+    }
+    if (settings.sun_tint != lighting_settings_.sun_tint || settings.sky_tint != lighting_settings_.sky_tint) {
+        invalidate_temporal_history();
+        exposure_reset_pending_ = true;
+    }
+    if (settings.dynamic != lighting_settings_.dynamic) {
+        exposure_reset_pending_ = true;
+    }
+    if (settings.gi_extent != lighting_settings_.gi_extent)
+        gi_scene_revision_ = 0;
+    if (settings.voxel_gi != lighting_settings_.voxel_gi ||
+        (settings.voxel_gi && settings.gi_strength != lighting_settings_.gi_strength))
+        invalidate_temporal_history();
+    gi_light_elapsed_ = 1000;
+    lighting_settings_ = settings;
+    return true;
+}
+void VulkanRenderer::create_lighting_resources() {
+    const auto &limits = context_->properties().limits;
+    if (limits.maxStorageBufferRange < std::max(
+            local_light_buffer_size, local_light_cluster_buffer_size) ||
+        limits.maxPerStageDescriptorStorageBuffers < 6U ||
+        limits.maxDescriptorSetStorageBuffers < 9U ||
+        limits.maxComputeWorkGroupInvocations < 64U ||
+        limits.maxComputeWorkGroupSize[0] < 64U ||
+        limits.maxComputeWorkGroupCount[0] < maximum_local_lights) {
+        fatal("Local lighting exceeds compute/storage descriptor limits");
+    }
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(context_->physical_device(), radiance_format, &properties);
+    constexpr auto features = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                              VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                              VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    VkImageFormatProperties image_properties{};
+    const auto support = vkGetPhysicalDeviceImageFormatProperties(
+        context_->physical_device(), radiance_format, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        0, &image_properties);
+    if (support != VK_SUCCESS && support != VK_ERROR_FORMAT_NOT_SUPPORTED)
+        VK_CHECK(support);
+    if (support != VK_SUCCESS || (properties.optimalTilingFeatures & features) != features)
+        fatal("Lighting requires filterable RGBA16F 3D storage images");
+    if (image_properties.maxExtent.width < cloud_volume_extent.width ||
+        image_properties.maxExtent.height < cloud_volume_extent.height ||
+        image_properties.maxExtent.depth < cloud_volume_extent.depth ||
+        limits.maxComputeWorkGroupSize[1] < 8)
+        fatal("Cloud cache exceeds storage volume or workgroup limits");
+    const bool gi_supported =
+        limits.maxStorageBufferRange >= sizeof(GiTriangle) * gi_max_triangles &&
+        limits.maxComputeWorkGroupInvocations >= 64U &&
+        limits.maxComputeWorkGroupSize[0] >= 64U &&
+        limits.maxComputeWorkGroupCount[0] >= radiance_groups &&
+        limits.maxComputeWorkGroupSize[2] >= 4U &&
+        image_properties.maxExtent.width >= probe_extent.width &&
+        image_properties.maxExtent.height >= gi_radiance_resolution &&
+        image_properties.maxExtent.depth >= gi_radiance_resolution &&
+        image_properties.maxMipLevels >= gi_radiance_mips;
+    if (lighting_settings_.voxel_gi && !gi_supported) {
+        fatal("Voxel GI exceeds compute/storage limits; start with --gi off");
+    }
+    gi_provisioned_ = lighting_settings_.voxel_gi
+#if NANE_EDITOR_ENABLED
+        || (editor_output_enabled_ && gi_supported)
+#endif
+        ;
+    // RGBA8_UNORM is a mandatory filterable sampled format in Vulkan 1.3.
+    cloud_noise_.create_sampled_volume(*context_, cloud_noise_size, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FILTER_LINEAR, "Cloud density noise", VK_SAMPLER_ADDRESS_MODE_REPEAT);
+    const auto noise = make_cloud_noise();
+    upload_to_device_texture(cloud_noise_, std::as_bytes(std::span{noise}), 4, "Cloud density");
+    cloud_density_cache_.create_storage_volume(*context_, cloud_volume_extent, radiance_format, "Baked cloud density");
+    cloud_shadow_cache_.create_render_target(*context_, cloud_shadow_size, cloud_shadow_size, radiance_format,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_FILTER_LINEAR, "Baked cloud sun visibility");
+    constexpr auto host =
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    voxel_geometry_.create(
+        *context_, gi_provisioned_ ? 2ULL * sizeof(std::uint32_t) * gi_geometry_resolution *
+                                        gi_geometry_resolution * gi_geometry_resolution : 32ULL,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "GI voxel surfaces");
+    voxel_triangle_capacity_ = gi_provisioned_ ? gi_max_triangles : 1U;
+    voxel_triangles_.create(*context_,
+                            sizeof(GiTriangle) * voxel_triangle_capacity_,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "GI triangle cache");
+    voxel_radiance_.create_volume(*context_, gi_provisioned_ ? gi_radiance_resolution : 2U,
+                                 gi_provisioned_ ? gi_radiance_mips : 1U, radiance_format,
+                                  "GI radiance mip volume");
+    voxel_probes_.create_storage_volume(*context_, gi_provisioned_ ? probe_extent : VkExtent3D{2, 2, 2},
+                                        radiance_format, "GI directional probes");
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = voxel_radiance_.image();
+    view.viewType = VK_IMAGE_VIEW_TYPE_3D;
+    view.format = radiance_format;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VK_CHECK(vkCreateImageView(context_->device(), &view, nullptr,
+                               voxel_storage_view_.put(context_->device(), vkDestroyImageView)));
+    context_->set_debug_name(VK_OBJECT_TYPE_IMAGE_VIEW, handle_value(voxel_storage_view_.get()),
+                             "GI mip zero storage view");
+    create_lighting_descriptor_layout();
+    for (auto &frame : frames_) {
+        frame.lighting_uniform_buffer.create(
+            *context_, sizeof(LightingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VMA_MEMORY_USAGE_AUTO, host, "lighting frame uniforms");
+        const LightingUniforms initial{};
+        frame.lighting_uniform_buffer.write(std::as_bytes(std::span{&initial, std::size_t{1}}));
+        frame.lighting_needs_static_reset = false;
+        frame.local_light_buffer.create(
+            *context_, local_light_buffer_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VMA_MEMORY_USAGE_AUTO, host, "local punctual lights");
+        frame.local_light_revision = 0U;
+        frame.local_light_cluster_buffer.create(
+            *context_, local_light_cluster_buffer_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "clustered local-light lists");
+        frame.local_light_statistics_readback.create(
+            *context_, sizeof(LocalLightStatistics), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+            "clustered local-light statistics readback");
+        frame.local_light_culling_was_updated = false;
+        frame.voxel_job_buffer.create(
+            *context_, sizeof(GiJob) * (gi_provisioned_ ? max_scene_nodes + 2ULL : 1ULL),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, host,
+            "GI frame triangle jobs");
+        frame.voxel_dirty_buffer.create(*context_, sizeof(voxel_job_mask_),
+                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO,
+                                        host, "GI frame dirty bricks");
+    }
+    if (gi_provisioned_) {
+        voxel_jobs_.reserve(max_scene_nodes + 2ULL);
+        voxel_batch_.reserve(max_scene_nodes + 2ULL);
+        voxel_scene_.reserve();
+    }
+}
+void VulkanRenderer::create_lighting_descriptor_layout() {
+    const std::array bindings{
+        VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                     VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+                                     nullptr},
+        VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                     VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                     VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+                                     nullptr},
+        VkDescriptorSetLayoutBinding{8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                     VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+                                     nullptr},
+        VkDescriptorSetLayoutBinding{12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                     VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                     VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    const VkDescriptorSetLayoutCreateInfo layout{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+        static_cast<std::uint32_t>(bindings.size()), bindings.data()};
+    VK_CHECK(vkCreateDescriptorSetLayout(
+        context_->device(), &layout, nullptr,
+        lighting_layout_.put(context_->device(), vkDestroyDescriptorSetLayout)));
+    context_->set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+                             handle_value(lighting_layout_.get()), "lighting descriptors");
+}
+void VulkanRenderer::create_lighting_pipelines() {
+    const std::array sizes{
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12U},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
+    };
+    const VkDescriptorPoolCreateInfo pool{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2,
+        static_cast<std::uint32_t>(sizes.size()), sizes.data()};
+    VK_CHECK(
+        vkCreateDescriptorPool(context_->device(), &pool, nullptr,
+                               lighting_pool_.put(context_->device(), vkDestroyDescriptorPool)));
+    context_->set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_POOL, handle_value(lighting_pool_.get()),
+                             "lighting descriptor pool");
+    const auto layout = lighting_layout_.get();
+    for (auto &frame : frames_) {
+        const VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                     nullptr, lighting_pool_.get(), 1, &layout};
+        VK_CHECK(vkAllocateDescriptorSets(context_->device(), &allocation,
+                                          &frame.lighting_descriptor_set));
+        context_->set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_SET,
+                                 handle_value(frame.lighting_descriptor_set),
+                                 "lighting frame descriptors");
+        const std::array buffers{
+            VkDescriptorBufferInfo{frame.lighting_uniform_buffer.handle(), 0,
+                                   sizeof(LightingUniforms)},
+            VkDescriptorBufferInfo{voxel_geometry_.handle(), 0, voxel_geometry_.size()},
+            VkDescriptorBufferInfo{voxel_triangles_.handle(), 0, voxel_triangles_.size()},
+            VkDescriptorBufferInfo{frame.voxel_job_buffer.handle(), 0,
+                                   frame.voxel_job_buffer.size()},
+            VkDescriptorBufferInfo{frame.voxel_dirty_buffer.handle(), 0,
+                                   frame.voxel_dirty_buffer.size()},
+            VkDescriptorBufferInfo{frame.local_light_buffer.handle(), 0,
+                                   frame.local_light_buffer.size()},
+            VkDescriptorBufferInfo{frame.local_light_cluster_buffer.handle(), 0,
+                                   frame.local_light_cluster_buffer.size()},
+        };
+        const std::array images{
+            VkDescriptorImageInfo{voxel_radiance_.sampler(), voxel_radiance_.view(),
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, voxel_storage_view_.get(),
+                                  VK_IMAGE_LAYOUT_GENERAL},
+        };
+        std::array<VkWriteDescriptorSet, 15> writes{};
+        const std::array cache_images{
+            VkDescriptorImageInfo{cloud_shadow_cache_.sampler(), cloud_shadow_cache_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_density_cache_.view(), VK_IMAGE_LAYOUT_GENERAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_shadow_cache_.view(), VK_IMAGE_LAYOUT_GENERAL},
+            VkDescriptorImageInfo{voxel_probes_.sampler(), voxel_probes_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, voxel_probes_.view(), VK_IMAGE_LAYOUT_GENERAL}};
+        for (unsigned i = 0; i < cache_images.size(); ++i) {
+            const auto& image = cache_images.at(i);
+            writes.at(10ULL + i) = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = frame.lighting_descriptor_set, .dstBinding = 13 + i, .descriptorCount = 1,
+                .descriptorType = image.sampler ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                .pImageInfo = &image};
+        }
+        const VkDescriptorImageInfo noise_info{cloud_noise_.sampler(), cloud_noise_.view(),
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        writes[9] = VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = frame.lighting_descriptor_set,
+            .dstBinding = 12U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &noise_info};
+        for (unsigned i = 0; i < 9U; ++i) {
+            auto &w = writes[i];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = frame.lighting_descriptor_set;
+            w.dstBinding = i;
+            w.descriptorCount = 1;
+            if (i == 1 || i == 6) {
+                w.descriptorType = i == 6 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                          : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w.pImageInfo = &images[i == 1 ? 0 : 1];
+            } else {
+                w.descriptorType =
+                    i == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                const unsigned buffer_index =
+                    i == 0 ? 0U : i >= 7 ? i - 2U : i - 1U;
+                w.pBufferInfo = &buffers[buffer_index];
+            }
+        }
+        vkUpdateDescriptorSets(
+            context_->device(), static_cast<std::uint32_t>(writes.size()),
+            writes.data(), 0, nullptr);
+    }
+    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VoxelPush)};
+    const VkPipelineLayoutCreateInfo info{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &layout, 1, &push};
+    VK_CHECK(vkCreatePipelineLayout(
+        context_->device(), &info, nullptr,
+        lighting_compute_layout_.put(context_->device(), vkDestroyPipelineLayout)));
+    context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE_LAYOUT,
+                             handle_value(lighting_compute_layout_.get()), "lighting compute layout");
+    if (gi_provisioned_) for (unsigned i = 0; i < 2; ++i) {
+        const auto shader =
+            load_shader(i == 0 ? "voxel_geometry.comp.spv"
+                               : "voxel_light.comp.spv");
+        VkComputePipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipeline.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                          nullptr,
+                          0,
+                          VK_SHADER_STAGE_COMPUTE_BIT,
+                          shader.get(),
+                          "main",
+                          nullptr};
+        pipeline.layout = lighting_compute_layout_.get();
+        auto &destination = i == 0 ? voxel_geometry_pipeline_ : voxel_light_pipeline_;
+        VK_CHECK(vkCreateComputePipelines(context_->device(), pipeline_cache_, 1, &pipeline,
+                                          nullptr,
+                                          destination.put(context_->device(), vkDestroyPipeline)));
+        context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(destination.get()),
+                                 i == 0 ? "GI voxelize triangles" : "GI relight voxels");
+    }
+    const auto make_compute = [&](const char* file, DeviceObject<VkPipeline>& destination, const char* name) {
+        const auto shader = load_shader(file);
+        VkComputePipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipeline.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                          nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, shader.get(), "main", nullptr};
+        pipeline.layout = lighting_compute_layout_.get();
+        VK_CHECK(vkCreateComputePipelines(
+            context_->device(), pipeline_cache_, 1, &pipeline, nullptr,
+            destination.put(context_->device(), vkDestroyPipeline)));
+        context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(destination.get()), name);
+    };
+    make_compute("cluster_lights.comp.spv", local_light_cluster_pipeline_, "cluster local lights");
+    make_compute("cloud_density_bake.comp.spv", cloud_density_bake_, "Bake cloud volume");
+    make_compute("cloud_shadow_bake.comp.spv", cloud_shadow_bake_, "Bake cloud shadows");
+    if (gi_provisioned_)
+        make_compute("voxel_probes.comp.spv", voxel_probe_pipeline_, "Integrate GI hemispheres");
+}
+void VulkanRenderer::ensure_gi_triangle_capacity(const std::uint64_t required) {
+    if (!gi_provisioned_ || required <= voxel_triangle_capacity_) return;
+    const auto capacity = gi_cache_capacity(voxel_triangle_capacity_, required,
+        context_->properties().limits.maxStorageBufferRange);
+    if (capacity == 0)
+        fatal("GI geometry exceeds the bounded cache or device storage-buffer range");
+    // Only the submission owner calls this, before starting an asset batch or
+    // recording the next frame. Retire all readers before replacing descriptors.
+    assert(!asset_upload_.recording());
+    asset_upload_.wait();
+    std::array<VkFence, max_frames_in_flight> fences{};
+    std::transform(frames_.begin(), frames_.end(), fences.begin(),
+                   [](const FrameContext &frame) noexcept { return frame.fence; });
+    VK_CHECK(vkWaitForFences(context_->device(), static_cast<std::uint32_t>(fences.size()),
+                            fences.data(), VK_TRUE, UINT64_MAX));
+    GpuBuffer replacement;
+    replacement.create(*context_, sizeof(GiTriangle) * static_cast<VkDeviceSize>(capacity),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "GI triangle cache");
+    if (voxel_triangle_count_ != 0) {
+        // Reuse the asset command pool; no readback or device-wide idle is needed.
+        asset_upload_.begin(*context_, UploadBatch::alignment);
+        const auto command = asset_upload_.command_buffer();
+        memory_barrier(command, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        const VkBufferCopy copy{0, 0,
+            sizeof(GiTriangle) * static_cast<VkDeviceSize>(voxel_triangle_count_)};
+        vkCmdCopyBuffer(command, voxel_triangles_.handle(), replacement.handle(), 1, &copy);
+        memory_barrier(command, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        asset_upload_.submit();
+        asset_upload_.wait();
+    }
+    const VkDescriptorBufferInfo buffer{replacement.handle(), 0, replacement.size()};
+    for (const auto &frame : frames_) {
+        const VkWriteDescriptorSet write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = frame.lighting_descriptor_set, .dstBinding = 3,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &buffer};
+        vkUpdateDescriptorSets(context_->device(), 1, &write, 0, nullptr);
+    }
+    // The copy and every old descriptor user have completed. Moving retires the
+    // old allocation now, while keeping all existing triangle offsets unchanged.
+    voxel_triangles_ = std::move(replacement);
+    voxel_triangle_capacity_ = capacity;
+    std::clog << "GI triangle cache grew to " << capacity << " triangles\n";
+}
+std::uint32_t VulkanRenderer::append_gi_triangles(std::span<const GiTriangle> triangles) {
+    if (!gi_provisioned_ || triangles.empty())
+        return 0;
+    if (triangles.size() > voxel_triangle_capacity_ - voxel_triangle_count_)
+        fatal("GI triangle cache capacity was not reserved before asset publication");
+    const auto first = voxel_triangle_count_;
+    // Shared mesh-local clusters keep large terrain/submesh ranges outside
+    // the incoming slabs from spending the per-frame triangle budget.
+    const auto end = first + static_cast<std::uint32_t>(triangles.size());
+    voxel_cluster_bounds_.resize((end + gi_cluster_triangles - 1) / gi_cluster_triangles);
+    for (unsigned cursor = first; cursor < end;) {
+        const unsigned cluster = cursor / gi_cluster_triangles;
+        const unsigned next = std::min(end, (cluster + 1) * gi_cluster_triangles);
+        glm::vec3 low(triangles[cursor - first].a), high = low;
+        if (cursor % gi_cluster_triangles != 0) {
+            const auto &prior = voxel_cluster_bounds_[cluster];
+            low = glm::min(low, prior.center - prior.extent);
+            high = glm::max(high, prior.center + prior.extent);
+        }
+        for (; cursor < next; ++cursor) {
+            const auto &tri = triangles[cursor - first];
+            low = glm::min(low, glm::min(glm::vec3(tri.a), glm::min(glm::vec3(tri.b), glm::vec3(tri.c))));
+            high = glm::max(high, glm::max(glm::vec3(tri.a), glm::max(glm::vec3(tri.b), glm::vec3(tri.c))));
+        }
+        voxel_cluster_bounds_[cluster] = {0.5F * low + 0.5F * high, 0.5F * high - 0.5F * low};
+    }
+    if (asset_upload_.recording())
+        memory_barrier(asset_upload_.command_buffer(), compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    upload_to_device_buffer(voxel_triangles_, std::as_bytes(triangles), sizeof(GiTriangle) * first);
+    voxel_triangle_count_ += static_cast<std::uint32_t>(triangles.size());
+    lighting_statistics_.mesh_bytes = sizeof(GiTriangle) * voxel_triangle_count_;
+    return first;
+}
+std::size_t VulkanRenderer::gi_model_upload_bytes(const PreparedModel &prepared) {
+    if (!gi_provisioned_ || !prepared.model)
+        return 0;
+    std::uint64_t triangles = 0;
+    for (const auto &submesh : prepared.model->submeshes) {
+        if (submesh.material_index >= prepared.model->materials.size() ||
+            !prepared.model->materials[submesh.material_index].grass_wind.deforms_geometry())
+            triangles += submesh.index_count / 3;
+    }
+    // Every submesh is staged separately; its alignment gap also consumes the arena.
+    const auto bytes = triangles * sizeof(GiTriangle) +
+                       prepared.model->submeshes.size() * (UploadBatch::alignment - 1);
+    if (prepared.upload_bytes + bytes > 512ULL * 1024 * 1024)
+        fatal("GI asset upload exceeds the 512 MiB batch budget");
+    ensure_gi_triangle_capacity(static_cast<std::uint64_t>(voxel_triangle_count_) + triangles);
+    return static_cast<std::size_t>(bytes);
+}
+void VulkanRenderer::snapshot_voxel_scene() {
+    voxel_scene_.begin_snapshot();
+    const auto append = [&](std::uint32_t first, std::uint32_t count, std::uint32_t record,
+                            glm::vec3 albedo = glm::vec3(1), float coverage = 1.0F) {
+        if (!count || coverage <= 0.0F)
+            return;
+        const auto &metadata = scene_metadata_[record];
+        const auto &instance = editor_scene_instances_[record];
+        const auto transform =
+            metadata.id
+                ? runtime_transforms_.current(metadata.id)
+                : TransformRows{instance.model_row_0, instance.model_row_1, instance.model_row_2};
+        voxel_scene_.append({metadata.id, first, count, transform, metadata.local_bounds,
+                             glm::vec4(glm::vec3(instance.material.base_color) * albedo *
+                                           (1 - instance.material.metallic), coverage)});
+    };
+    for (unsigned i = 0; i < editor_ground_count_; ++i)
+        append(gi_plane_first_, 2, i);
+    for (unsigned i = 0; i < editor_cube_count_; ++i)
+        append(gi_cube_first_, 12, editor_ground_count_ + i);
+    for (const auto &draw : editor_model_draws_) {
+        if ((draw.coverage & material_coverage_transparent_mask) != 0U) continue;
+        const auto &submesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
+        if (!submesh.gi_count) continue;
+        const float cutoff = static_cast<float>(draw.coverage >> 16U) / 65535.0F;
+        for (unsigned i = 0; i < draw.instance_count; ++i) {
+            const auto record = draw.first_instance + i;
+            float coverage = 1.0F;
+            if ((draw.coverage & material_coverage_alpha_mask_bit) != 0U) {
+                const float alpha = editor_scene_instances_[record].material.base_color.a;
+                coverage = alpha > 0.0F ? submesh.gi_alpha.coverage(cutoff / alpha) : (cutoff == 0.0F ? 1.0F : 0.0F);
+            }
+            append(submesh.gi_first, submesh.gi_count, record, submesh.gi_albedo, coverage);
+        }
+    }
+    if (editor_terrain_visible_)
+        voxel_scene_.append({{},
+                             gi_terrain_first_,
+                             gi_terrain_count_,
+                             {},
+                             terrain_bounds_,
+                             glm::vec4(0.22F, 0.35F, 0.09F, 1)});
+    voxel_scene_.finish_snapshot(voxel_dirty_);
+}
+void VulkanRenderer::start_voxel_job() {
+    voxel_jobs_.clear();
+    const auto bounds = voxel_scene_.world_bounds();
+    const auto surfaces = voxel_scene_.surfaces();
+    for (std::size_t index = 0; index < bounds.size(); ++index)
+        if (voxel_dirty_.intersects_dirty(bounds[index])) {
+            const auto &surface = surfaces[index];
+            voxel_jobs_.push_back(
+                {surface.transform, surface.color, {surface.first, surface.count, 0, 0}});
+        }
+    voxel_job_region_ = voxel_dirty_;
+    voxel_job_mask_ = voxel_dirty_.take();
+    glm::uvec3 low(gi_bricks_axis - 1), high(0);
+    for (unsigned i = 0; i < gi_brick_count; ++i) {
+        if (!voxel_job_mask_[i]) continue;
+        const glm::uvec3 brick(i % gi_bricks_axis, (i / gi_bricks_axis) % gi_bricks_axis,
+                               i / (gi_bricks_axis * gi_bricks_axis));
+        low = glm::min(low, brick);
+        high = glm::max(high, brick);
+    }
+    const auto pack = [](glm::uvec3 p) { return p.x | (p.y << 7U) | (p.z << 14U); };
+    voxel_job_bounds_ = {pack(low * gi_brick_size), pack(high * gi_brick_size + gi_brick_size - 1U)};
+    gi_geometry_elapsed_ = 0;
+    gi_geometry_urgent_ = false;
+    voxel_job_index_ = 0;
+    voxel_job_triangle_ = 0;
+    voxel_job_start_ = true;
+    voxel_job_active_ = true;
+}
+void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 camera) {
+    auto& u = lighting_uniforms_;
+    rain_sheltered_ = false;
+    if ((!scene.weather.rain.enabled && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
+        scene.colliders().owners().empty()) {
+        u.rain_motion.w = 0;
+        shelter_refresh_ = 0;
+        return;
+    }
+    shelter_refresh_ -= fsr_frame_time_ms_ * 0.001F;
+    const glm::vec3 travel = camera - shelter_origin_;
+    if (shelter_refresh_ <= 0 || glm::dot(travel, travel) > 16 || scene.instance_id() != shelter_scene_) {
+        shelter_refresh_ = 0.15F;
+        shelter_origin_ = camera;
+        shelter_scene_ = scene.instance_id();
+        std::array<float, 8> distances;
+        distances.fill(std::numeric_limits<float>::max());
+        std::size_t count = 0;
+        for (auto id : scene.colliders().owners()) {
+            const auto& box = scene.collider(id)->get();
+            if (!box.enabled || box.is_trigger || box.shape != ColliderShape::box ||
+                glm::any(glm::lessThanEqual(box.half_extents, glm::vec3(0)))) continue;
+            glm::mat4 world;
+            if (runtime_transforms_.contains(id)) {
+                const auto rows = runtime_transforms_.current(id);
+                world = glm::transpose(glm::mat4(rows.x, rows.y, rows.z, glm::vec4(0,0,0,1)));
+            } else {
+                const auto transform = scene_world_matrix(scene, id);
+                if (!transform) continue;
+                world = *transform;
+            }
+            const auto unit_box = glm::scale(glm::translate(world, box.center_offset), box.half_extents);
+            const glm::vec3 extent = glm::abs(glm::vec3(unit_box[0])) + glm::abs(glm::vec3(unit_box[1])) +
+                                     glm::abs(glm::vec3(unit_box[2]));
+            const glm::vec3 delta = glm::max(glm::abs(camera - glm::vec3(unit_box[3])) - extent, glm::vec3(0));
+            const float score = delta.x * delta.x + delta.z * delta.z + 0.001F * delta.y * delta.y;
+            if (score > 40 * 40 || std::abs(glm::determinant(glm::mat3(unit_box))) < 1e-8F) continue;
+            const auto slot = static_cast<std::size_t>(std::max_element(distances.begin(), distances.end()) - distances.begin());
+            if (score >= distances[slot]) continue;
+            distances[slot] = score;
+            const auto rows = glm::transpose(glm::inverse(unit_box));
+            u.rain_shelters[slot] = {rows[0], rows[1], rows[2]};
+            count = std::min(count + 1, distances.size());
+        }
+        u.rain_motion.w = static_cast<float>(count);
+    }
+    for (std::size_t i = 0; i < static_cast<std::size_t>(u.rain_motion.w); ++i) {
+        const auto& r = u.rain_shelters[i];
+        const glm::vec4 p(camera, 1);
+        const glm::vec3 local(glm::dot(r.x, p), glm::dot(r.y, p), glm::dot(r.z, p));
+        glm::vec3 dir(r.x.y, r.y.y, r.z.y);
+        for (int axis = 0; axis < 3; ++axis)
+            if (std::abs(dir[axis]) < 1e-7F) dir[axis] = 1e-7F;
+        const glm::vec3 a = (-1.0F - local) / dir, b = (1.0F - local) / dir;
+        const auto near = glm::min(a,b), far = glm::max(a,b);
+        if (std::min({far.x, far.y, far.z}) > std::max({near.x, near.y, near.z, 0.04F})) {
+            rain_sheltered_ = true;
+            break;
+        }
+    }
+}
+
+void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent) {
+    auto &u = lighting_uniforms_;
+    const double dt = std::max(0.0, static_cast<double>(fsr_frame_time_ms_) * 0.001);
+    advance_lighting_clock(lighting_settings_, dt, lighting_paused_);
+    if (!lighting_paused_) weather_.advance(dt);
+    const auto& clouds = weather_.clouds();
+    const auto& storm = weather_.storm();
+    const float heading = glm::radians(clouds.wind_direction);
+    const float drift = std::min(16.0F, clouds.wind_speed * 0.32F);
+    u.rain = {rain_active() ? weather_.rainfall() : 0.0F,
+              fog_supported_ && mode_ != RunMode::instancing ? weather_.wetness() : 0.0F,
+              weather_.rain().splashes, static_cast<float>(weather_.rain_clock())};
+    u.rain_motion = {static_cast<float>(weather_.rain_x()), static_cast<float>(weather_.rain_fall()),
+                     static_cast<float>(weather_.rain_z()), u.rain_motion.w};
+    u.rain_velocity = {std::cos(heading)*drift, -weather_.rain().fall_speed, std::sin(heading)*drift, 0};
+    const float wet = storm.rain_buildup;
+    const float base = clouds.base_height - 0.24F * clouds.thickness * wet;
+    const float thickness = clouds.thickness * (1.0F + 0.85F * wet);
+    u.cloud_layer = {base, thickness, clouds_active() ? std::lerp(clouds.coverage, 1.0F, 0.82F * wet) : 0.0F,
+                     clouds.density * (1.0F + 0.80F * wet)};
+    const float margin = clouds.variation_chance > 0 ? thickness * clouds.variation_amount : 0.0F;
+    u.cloud_variation = {clouds.variation_chance, clouds.variation_amount, base - margin, base + thickness + margin};
+    if (!weather_.paused() && clouds_active() && thunderstorm_.requested(storm)) {
+        if (!lighting_paused_) {
+            const glm::mat3 rotation = glm::transpose(glm::mat3(view));
+            thunderstorm_.advance(dt, storm, -(rotation * glm::vec3(view[3])), -rotation[2], base, thickness);
+        }
+    } else if (thunderstorm_.running()) {
+        thunderstorm_.stop();
+    }
+    const float glow_radius = 330.0F + thickness * 0.82F;
+    u.cloud_storm = {wet, 1.0F / (glow_radius * glow_radius),
+        clouds.gradient_strength > 0.0F ? clouds.gradient_blend : 0.0F, 0};
+    u.cloud_flash = glm::vec4(thunderstorm_.center(), thunderstorm_.light());
+    u.cloud_wind_shadow = glm::vec4(static_cast<float>(weather_.offset_x()),
+        static_cast<float>(weather_.offset_z()), clouds.shadow_strength,
+        clouds.enabled && fog_supported_ && mode_ != RunMode::instancing ? 1.0F : 0.0F);
+    if (u.cloud_layer.z > 0.0F) {
+        u.cloud_gradient = {};
+        if (clouds.gradient_strength > 0.0F) {
+            const double angle = glm::radians(static_cast<double>(clouds.gradient_heading));
+            const double nx = std::cos(angle), nz = std::sin(angle);
+            const double offset = clouds.gradient_offset + nx * weather_.wrapped_travel_x() +
+                nz * weather_.wrapped_travel_z();
+            u.cloud_gradient = {static_cast<float>(nx / clouds.gradient_width),
+                static_cast<float>(nz / clouds.gradient_width), static_cast<float>(offset / clouds.gradient_width),
+                clouds.gradient_strength};
+        }
+        const glm::vec3 eye = -(glm::transpose(glm::mat3(view)) * glm::vec3(view[3]));
+        const glm::vec2 wind{u.cloud_wind_shadow.x, u.cloud_wind_shadow.y};
+        const float width = glm::mix(6400.0F, 25600.0F, glm::smoothstep(550.0F, 3800.0F, thickness));
+        // Snap in advected space by an integer number of texels in both caches.
+        // A wind change therefore translates the existing samples continuously.
+        const float grid = width / 8.0F;
+        cloud_tile_origin_ = glm::round((glm::vec2(eye.x, eye.z) - wind) / grid) * grid;
+        u.cloud_cache = {cloud_tile_origin_ + wind, width, std::round(eye.y / 16.0F) * 16.0F};
+    }
+    const double hour = wrap_day_hour(lighting_settings_.hour);
+    const bool night = hour < 6.0 || hour >= 18.0;
+    const bool local_lights_changed =
+        frame.local_light_revision != local_light_revision_ ||
+        frame.local_lights_night != night;
+    if (local_lights_changed) {
+        if (!local_lights_.empty()) {
+            local_lights_upload_.assign(local_lights_.begin(), local_lights_.end());
+            if (!night) {
+                for (auto &light : local_lights_upload_) {
+                    if (light.spot_scale_offset.z > 0.5F) {
+                        light.color_intensity.w = 0.0F;
+                    }
+                }
+            }
+            frame.local_light_buffer.write(
+                std::as_bytes(std::span{local_lights_upload_}));
+        }
+        frame.local_light_revision = local_light_revision_;
+        frame.local_lights_night = night;
+    }
+    const LocalLightBackend local_backend = local_light_backend_actual();
+    const std::uint32_t active_local_lights = local_backend == LocalLightBackend::off
+        ? 0U
+        : static_cast<std::uint32_t>(local_lights_.size());
+    u.local_light_counts = glm::uvec4(
+        active_local_lights,
+        local_backend == LocalLightBackend::clustered ? 2U
+            : local_backend == LocalLightBackend::forward ? 1U : 0U,
+        0U,
+        0U);
+    const std::uint32_t viewport_width = std::max(extent.width, 1U);
+    const std::uint32_t viewport_height = std::max(extent.height, 1U);
+    const float aspect =
+        static_cast<float>(viewport_width) / static_cast<float>(viewport_height);
+    glm::mat4 projection = camera_projection(
+        aspect, camera_near, camera_far, vertical_fov_degrees_);
+    projection[1][1] *= -1.0F;
+    if (local_backend == LocalLightBackend::clustered &&
+        (local_lights_changed || u.camera_view != view)) {
+        // Distribute depth slices across the lights' influence volumes in this view.
+        const auto depths = clustered_light_depth_range(local_lights_, view);
+        u.cluster_projection.z = depths.x;
+        u.cluster_projection.w = depths.y;
+    }
+    u.camera_view = view;
+    u.cluster_projection.x = projection[0][0];
+    u.cluster_projection.y = projection[1][1];
+    u.cluster_viewport = glm::vec4(
+        static_cast<float>(viewport_width), static_cast<float>(viewport_height),
+        1.0F / static_cast<float>(viewport_width),
+        1.0F / static_cast<float>(viewport_height));
+    u.cluster_dimensions = glm::uvec4(
+        local_light_cluster_x, local_light_cluster_y, local_light_cluster_z,
+        local_light_cluster_capacity);
+    if (!lighting_settings_.dynamic) {
+        voxel_light_due_ = false;
+        voxel_job_finishes_ = false;
+        const bool weather_lighting = u.cloud_wind_shadow.w > 0 || u.rain.x > 0 || u.rain.y > 0;
+        if (weather_lighting) {
+            u.sun_direction_intensity = glm::vec4(glm::normalize(glm::vec3(
+                sun_direction_x, sun_direction_y, sun_direction_z)), 1.0F);
+            if (authored_scene_enabled_ && !editor_sun_visible_) u.sun_direction_intensity.w = 0;
+            u.sun_color = glm::vec4(1.0F, 0.91F, 0.74F, 1.0F);
+            u.sky_horizon = glm::vec4(0.52F, 0.67F, 0.82F, 1.0F);
+            u.sky_zenith = glm::vec4(0.12F, 0.32F, 0.72F, lighting_settings_.sky_intensity);
+        }
+        if (weather_lighting || frame.lighting_needs_static_reset || local_lights_changed ||
+            local_backend == LocalLightBackend::clustered) {
+            lighting_uniforms_.options = {};
+            frame.lighting_uniform_buffer.write(
+                std::as_bytes(std::span{&lighting_uniforms_, std::size_t{1}}));
+            frame.lighting_needs_static_reset = weather_lighting;
+        }
+        return;
+    }
+    frame.lighting_needs_static_reset = true;
+    const auto sun = evaluate_sun(lighting_settings_.hour);
+    u.sun_direction_intensity = sun.direction_intensity;
+    const auto& key = lighting_settings_.sun_tint;
+    const auto& sky = lighting_settings_.sky_tint;
+    const glm::vec4 sky_tint{sky[0], sky[1], sky[2], 1.0F};
+    u.sun_color = sun.color * glm::vec4(key[0], key[1], key[2], 1.0F);
+    u.sky_zenith = sun.sky_zenith * sky_tint;
+    u.sky_horizon = sun.sky_horizon * sky_tint;
+    u.sky_zenith.w = lighting_settings_.sky_intensity;
+    if (authored_scene_enabled_ && !editor_sun_visible_)
+        u.sun_direction_intensity.w = 0;
+    const double shadow_hour = std::floor(lighting_settings_.hour * 3600.0) / 3600.0;
+    if (mode_ != RunMode::instancing &&
+        (!lighting_shadow_initialized_ || lighting_shadow_view_ != view ||
+         lighting_shadow_hour_ != shadow_hour || lighting_shadow_aspect_ != aspect ||
+         lighting_shadow_fov_ != vertical_fov_degrees_)) {
+        // One in-game second bounds solar stepping to a much smaller angle than
+        // the old 15-second interval; paused lighting reuses the exact same atlas.
+        const auto shadow_sun = evaluate_sun(shadow_hour);
+        const auto tile_resolution = shadow_map_.width() / 2;
+        const auto matrices = shadow_cascades(view, aspect, glm::vec3(shadow_sun.direction_intensity),
+                                               tile_resolution, vertical_fov_degrees_);
+        if (!lighting_shadow_initialized_ || matrices != u.shadow_matrices) {
+            for (unsigned i = 0; i < matrices.size(); ++i) {
+                if (!lighting_settings_.cascade_cache || !lighting_shadow_initialized_ ||
+                    matrices[i] != u.shadow_matrices[i])
+                    shadow_matrix_dirty_mask_ |= 1U << i;
+                const auto &matrix = matrices[i];
+                // Convert a world-space shadow texel to depth once per matrix
+                // update, instead of multiplying two uniform arrays per fragment.
+                u.shadow_texel_depth[static_cast<int>(i)] =
+                    2.0F * glm::length(glm::vec3(matrix[0][2], matrix[1][2], matrix[2][2])) /
+                    (static_cast<float>(tile_resolution) *
+                     glm::length(glm::vec3(matrix[0][0], matrix[1][0], matrix[2][0])));
+            }
+            u.shadow_matrices = matrices;
+        }
+        lighting_shadow_initialized_ = true;
+        lighting_shadow_view_ = view;
+        lighting_shadow_hour_ = shadow_hour;
+        lighting_shadow_aspect_ = aspect;
+        lighting_shadow_fov_ = vertical_fov_degrees_;
+    }
+    gi_light_elapsed_ += dt;
+    gi_geometry_elapsed_ += dt;
+    voxel_batch_.clear();
+    voxel_batch_triangles_ = 0;
+    voxel_job_finishes_ = false;
+    voxel_light_due_ = false;
+    if (gi_provisioned_ && lighting_settings_.voxel_gi && authored_scene_enabled_ &&
+        mode_ != RunMode::instancing) {
+        const float cell = lighting_settings_.gi_extent / gi_resolution;
+        const glm::vec3 camera = glm::vec3(glm::inverse(view)[3]);
+        const bool reset = gi_scene_revision_ == 0 || cell != voxel_dirty_.cell();
+        const bool structural_change = gi_scene_revision_ != editor_scene_revision_;
+        if (structural_change) {
+            snapshot_voxel_scene();
+            gi_scene_revision_ = editor_scene_revision_;
+            gi_geometry_urgent_ = true;
+        }
+        const glm::vec3 focus = voxel_scene_.grid_center(camera, cell);
+        u.gi_focus = glm::vec4(focus, 0);
+        const float brick = gi_brick_size * cell;
+        const glm::vec3 snapped = glm::floor(focus / brick + 0.5F) * brick;
+        const auto center_for = [&](glm::vec3 center) {
+            // A one-cell dead band keeps a camera hovering at a brick seam from rebaking.
+            return glm::mix(center, snapped, glm::greaterThan(glm::abs(focus - center), glm::vec3(5 * cell)));
+        };
+        const float geometry_radius = gi_geometry_resolution * 0.5F * cell;
+        const glm::vec3 geometry_center = voxel_dirty_.origin() + geometry_radius;
+        const glm::vec3 target = center_for(geometry_center);
+        const bool disjoint = glm::any(glm::greaterThanEqual(glm::abs(snapped - geometry_center),
+                                                             glm::vec3(2 * geometry_radius)));
+        if (reset || disjoint) {
+            voxel_dirty_.reset(snapped - geometry_radius, cell);
+            voxel_job_active_ = false;
+            voxel_committed_geometry_ = {};
+            gi_geometry_urgent_ = true;
+        } else if (!voxel_job_active_ && target != geometry_center) {
+            voxel_dirty_.scroll(target - geometry_radius);
+            gi_geometry_urgent_ = true;
+        }
+        if (voxel_dirty_.count() && gi_dirty_since_.time_since_epoch().count() == 0)
+            gi_dirty_since_ = std::chrono::steady_clock::now();
+        // Coalesce continuous movement at the GI rate. Topology edits and a new
+        // camera volume are urgent; an already started batch always makes progress.
+        if (!voxel_job_active_ && voxel_dirty_.count() &&
+            (voxel_committed_geometry_.w == 0 || gi_geometry_urgent_ ||
+             gi_geometry_elapsed_ >= 1.0 / lighting_settings_.gi_update_hz)) {
+            start_voxel_job();
+        }
+        if (voxel_job_active_) {
+            auto budget = lighting_settings_.triangle_budget;
+            unsigned last_surface = std::numeric_limits<unsigned>::max();
+            unsigned cluster_checks = 0;
+            while (voxel_job_index_ < voxel_jobs_.size() && budget && cluster_checks < 4096 &&
+                   voxel_batch_.size() < max_scene_nodes + 2ULL) {
+                auto job = voxel_jobs_[voxel_job_index_];
+                const auto total = job.range.y;
+                job.range.x += voxel_job_triangle_;
+                unsigned count = total - voxel_job_triangle_;
+                bool affected = true;
+                if (total >= 2 * gi_cluster_triangles) {
+                    ++cluster_checks;
+                    count = std::min(count, gi_cluster_triangles - job.range.x % gi_cluster_triangles);
+                    const auto &local = voxel_cluster_bounds_[job.range.x / gi_cluster_triangles];
+                    const auto &t = job.transform;
+                    affected = voxel_job_region_.intersects_dirty(transform_bounds(local, t.x, t.y, t.z));
+                }
+                if (affected) {
+                    count = std::min(budget, count);
+                    if (last_surface == voxel_job_index_ &&
+                        voxel_batch_.back().range.x + voxel_batch_.back().range.y == job.range.x) {
+                        voxel_batch_.back().range.y += count;
+                    } else {
+                        job.range.y = count;
+                        job.range.z = voxel_batch_triangles_;
+                        voxel_batch_.push_back(job);
+                        last_surface = voxel_job_index_;
+                    }
+                    voxel_batch_triangles_ += count;
+                    budget -= count;
+                }
+                voxel_job_triangle_ += count;
+                if (voxel_job_triangle_ == total) {
+                    ++voxel_job_index_;
+                    voxel_job_triangle_ = 0;
+                }
+            }
+            voxel_job_finishes_ = voxel_job_index_ == voxel_jobs_.size();
+            if (!voxel_batch_.empty())
+                frame.voxel_job_buffer.write(std::as_bytes(std::span{voxel_batch_}));
+            frame.voxel_dirty_buffer.write(std::as_bytes(std::span{voxel_job_mask_}));
+        }
+        const bool sun_changed =
+            gi_last_sun_.w != u.sun_direction_intensity.w ||
+            (u.sun_direction_intensity.w > 0 &&
+             (gi_last_sun_ != u.sun_direction_intensity || gi_last_sun_color_ != u.sun_color));
+        const bool sky_changed = gi_last_sky_zenith_ != u.sky_zenith ||
+                                 gi_last_sky_horizon_ != u.sky_horizon;
+        const bool clouds_changed = gi_last_cloud_layer_ != u.cloud_layer ||
+            (u.cloud_layer.z > 0.0F && (gi_last_cloud_wind_ != u.cloud_wind_shadow ||
+                                       gi_last_cloud_gradient_ != u.cloud_gradient ||
+                                       gi_last_gradient_blend_ != u.cloud_storm.z ||
+                                       gi_last_cloud_variation_ != u.cloud_variation));
+        const float probe_radius = gi_resolution * 0.5F * cell;
+        const glm::vec3 probe_center = voxel_published_grid_.w == cell
+            ? center_for(glm::vec3(voxel_published_grid_) + probe_radius) : snapped;
+        const glm::vec4 probe_grid(probe_center - probe_radius, cell);
+        // Rendering can follow the camera even during a mixed edit/prefetch
+        // batch. Its cleared or partly written bricks live in separate storage.
+        const bool can_sample = voxel_committed_geometry_.w == cell;
+        voxel_light_due_ = voxel_job_finishes_ || (can_sample &&
+            (probe_grid != voxel_published_grid_ || ((sun_changed || sky_changed || clouds_changed) &&
+             gi_light_elapsed_ >= 1.0 / lighting_settings_.gi_update_hz)));
+        if (voxel_light_due_) voxel_published_grid_ = probe_grid;
+        lighting_statistics_.pending_bricks = static_cast<std::uint32_t>(voxel_dirty_.count());
+        if (voxel_job_active_)
+            lighting_statistics_.pending_bricks += static_cast<std::uint32_t>(
+                std::count(voxel_job_mask_.begin(), voxel_job_mask_.end(), 1U));
+        lighting_statistics_.processed_triangles = voxel_batch_triangles_;
+        lighting_statistics_.oldest_geometry_ms =
+            gi_dirty_since_.time_since_epoch().count() == 0
+                ? 0
+                : std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                            gi_dirty_since_)
+                      .count();
+    }
+    u.volume_origin_cell = voxel_published_grid_;
+    u.volume_parameters = glm::vec4(u.volume_origin_cell.w * gi_resolution, gi_resolution, 0, 1);
+    u.options = glm::vec4(lighting_settings_.dynamic ? 1 : 0,
+                          lighting_settings_.voxel_gi && voxel_published_grid_.w > 0.0F &&
+                                  mode_ != RunMode::instancing
+                              ? 1
+                              : 0,
+                          lighting_settings_.gi_strength, 1);
+    frame.lighting_uniform_buffer.write(std::as_bytes(std::span{&u, std::size_t{1}}));
+}
+
+void VulkanRenderer::record_cloud_cache(VkCommandBuffer command, FrameContext& frame) {
+    constexpr auto readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    constexpr auto sampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    constexpr auto read_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (!cloud_cache_layout_ready_) {
+        for (auto image : {cloud_density_cache_.image(), cloud_shadow_cache_.image()})
+            transition_image(command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                read_layout, VK_PIPELINE_STAGE_2_NONE, 0, readers, sampled);
+        cloud_cache_layout_ready_ = true;
+    }
+    const auto& u = lighting_uniforms_;
+    if (u.cloud_layer.z <= 0 || u.cloud_cache.z <= 0) return;
+    const std::array shape{
+        glm::vec4(cloud_tile_origin_, u.cloud_cache.z, u.cloud_layer.z),
+        glm::vec4(glm::vec2(u.cloud_variation), u.cloud_storm.z, 0.0F), u.cloud_gradient};
+    const bool density_dirty = shape != baked_cloud_shape_;
+    // The normalized density grid is independent of base height, sun, density
+    // multiplier and lightning. Ground transmittance additionally depends on
+    // layer and receiver heights, optical density and the sun direction.
+    const glm::vec4 layer{u.cloud_layer.x, u.cloud_layer.y, u.cloud_layer.w, u.cloud_cache.w};
+    const glm::vec3 sun{u.sun_direction_intensity};
+    bool shadow_dirty = false;
+    if (u.cloud_wind_shadow.z > 0 && sun.y > 0.001F) {
+        const glm::vec2 slope{sun.x / sun.y, sun.z / sun.y};
+        const float height = std::max(u.cloud_layer.y, std::abs(u.cloud_variation.w - u.cloud_cache.w));
+        shadow_dirty = !cloud_shadow_valid_ || density_dirty || layer != baked_shadow_layer_ ||
+            glm::length(slope - glm::vec2(baked_shadow_sun_)) * height > 0.25F * u.cloud_cache.z / cloud_shadow_size;
+        if (shadow_dirty) baked_shadow_sun_ = {slope, 0, 0};
+    }
+    if (!density_dirty && !shadow_dirty) return;
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, lighting_compute_layout_.get(),
+        0, 1, &frame.lighting_descriptor_set, 0, nullptr);
+    // Both frame slots submit to the same graphics queue. These barriers
+    // retire earlier readers and publish the new contents without a CPU wait.
+    const auto bake = [&](GpuTexture& texture, VkPipeline pipeline) {
+        transition_image(command, texture.image(), VK_IMAGE_ASPECT_COLOR_BIT, read_layout, VK_IMAGE_LAYOUT_GENERAL,
+            readers, sampled, compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdDispatch(command, (texture.width() + 7) / 8, (texture.height() + 7) / 8, 1);
+        transition_image(command, texture.image(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, read_layout,
+            compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, readers, sampled);
+    };
+    if (density_dirty) {
+        bake(cloud_density_cache_, cloud_density_bake_.get());
+        baked_cloud_shape_ = shape;
+        cloud_shadow_valid_ = false;
+        ++lighting_statistics_.cloud_density_bakes;
+    }
+    if (shadow_dirty) {
+        bake(cloud_shadow_cache_, cloud_shadow_bake_.get());
+        baked_shadow_layer_ = layer;
+        cloud_shadow_valid_ = true;
+        ++lighting_statistics_.cloud_shadow_bakes;
+    }
+}
+
+void VulkanRenderer::record_clustered_lights(
+    const VkCommandBuffer command_buffer,
+    FrameContext& frame) {
+    frame.local_light_culling_was_updated =
+        local_light_backend_actual() == LocalLightBackend::clustered;
+    if (!frame.local_light_culling_was_updated) {
+        local_light_statistics_ = {};
+        return;
+    }
+    vkCmdFillBuffer(
+        command_buffer, frame.local_light_cluster_buffer.handle(), 0,
+        local_light_cluster_header_bytes, 0U);
+    vkCmdFillBuffer(
+        command_buffer, frame.local_light_cluster_buffer.handle(),
+        local_light_cluster_statistics_offset, sizeof(LocalLightStatistics), 0U);
+    memory_barrier(
+        command_buffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, storage_rw);
+    vkCmdBindPipeline(
+        command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        local_light_cluster_pipeline_.get());
+    vkCmdBindDescriptorSets(
+        command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        lighting_compute_layout_.get(), 0, 1, &frame.lighting_descriptor_set, 0, nullptr);
+    vkCmdDispatch(
+        command_buffer,
+        static_cast<std::uint32_t>(local_lights_.size()),
+        1U,
+        1U);
+    memory_barrier(
+        command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+    const VkBufferCopy statistics_copy{
+        .srcOffset = local_light_cluster_statistics_offset,
+        .dstOffset = 0U,
+        .size = sizeof(LocalLightStatistics),
+    };
+    vkCmdCopyBuffer(
+        command_buffer, frame.local_light_cluster_buffer.handle(),
+        frame.local_light_statistics_readback.handle(), 1U, &statistics_copy);
+}
+
+void VulkanRenderer::read_local_light_statistics(FrameContext& frame) {
+    if (!frame.local_light_culling_was_updated) return;
+    frame.local_light_statistics_readback.invalidate(0, sizeof(LocalLightStatistics));
+    std::memcpy(
+        &local_light_statistics_, frame.local_light_statistics_readback.mapped_data(),
+        sizeof(LocalLightStatistics));
+}
+void VulkanRenderer::record_voxel_geometry(VkCommandBuffer command, FrameContext &frame) {
+    frame.voxel_geometry_was_updated = gi_provisioned_ && voxel_job_active_ &&
+                                       lighting_settings_.voxel_gi && mode_ != RunMode::instancing;
+    if (!frame.voxel_geometry_was_updated)
+        return;
+    memory_barrier(command, compute, storage_rw, compute, storage_rw);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, voxel_geometry_pipeline_.get());
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, lighting_compute_layout_.get(),
+                            0, 1, &frame.lighting_descriptor_set, 0, nullptr);
+    VoxelPush push{{0, 0, 0, voxel_dirty_.storage_offset()}, {voxel_dirty_.origin(), voxel_dirty_.cell()},
+                   voxel_job_bounds_};
+    if (voxel_job_start_) {
+        vkCmdPushConstants(command, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(push), &push);
+        vkCmdDispatch(command, gi_brick_count, 1, 1);
+        memory_barrier(command, compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, compute, storage_rw);
+        voxel_job_start_ = false;
+    }
+    if (voxel_batch_triangles_) {
+        // Small batches often consist of wall or terrain triangles covering thousands of cells.
+        const unsigned lanes = voxel_batch_triangles_ <= 256 ? 64U : 1U;
+        push.batch = {lanes, voxel_batch_triangles_, static_cast<unsigned>(voxel_batch_.size()),
+                      voxel_dirty_.storage_offset()};
+        vkCmdPushConstants(command, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(push), &push);
+        vkCmdDispatch(command, (voxel_batch_triangles_ * lanes + 63) / 64, 1, 1);
+    }
+    if (voxel_job_finishes_) {
+        memory_barrier(command, compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, compute, storage_rw);
+        push.batch.x = 2;
+        vkCmdPushConstants(command, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(push), &push);
+        vkCmdDispatch(command, gi_brick_count, 1, 1);
+        voxel_job_active_ = false;
+        voxel_committed_geometry_ = glm::vec4(voxel_dirty_.origin(), voxel_dirty_.cell());
+        voxel_committed_offset_ = voxel_dirty_.storage_offset();
+        ++lighting_statistics_.geometry_updates;
+        if (!voxel_dirty_.count())
+            gi_dirty_since_ = {};
+    }
+}
+void VulkanRenderer::record_voxel_light(VkCommandBuffer command, FrameContext &frame) {
+    frame.voxel_light_was_updated = voxel_light_due_ && gi_provisioned_ &&
+                                    lighting_settings_.voxel_gi && mode_ != RunMode::instancing;
+    if (voxel_radiance_layout_ == VK_IMAGE_LAYOUT_UNDEFINED) {
+        transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                         VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, voxel_radiance_.mip_levels());
+        const VkClearColorValue clear{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                            voxel_radiance_.mip_levels(), 0, 1};
+        vkCmdClearColorImage(command, voxel_radiance_.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             &clear, 1, &range);
+        transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                         VK_ACCESS_2_TRANSFER_WRITE_BIT, radiance_readers,
+                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0, voxel_radiance_.mip_levels());
+        // Materials sample probes only after the first complete bake.
+        transition_image(command, voxel_probes_.image(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        voxel_radiance_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    if (!frame.voxel_light_was_updated)
+        return;
+    memory_barrier(command, compute, storage_rw, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                     radiance_readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0, 1);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, voxel_light_pipeline_.get());
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, lighting_compute_layout_.get(),
+                            0, 1, &frame.lighting_descriptor_set, 0, nullptr);
+    const glm::vec3 offset = glm::round((glm::vec3(voxel_published_grid_) - glm::vec3(voxel_committed_geometry_)) /
+                                       voxel_committed_geometry_.w) - radiance_padding;
+    const VoxelPush push{{0, 0, 0, voxel_committed_offset_}, {offset, 0}};
+    vkCmdPushConstants(command, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(command, radiance_groups, 1, 1);
+    transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, compute,
+                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_READ_BIT, 0, 1);
+    transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     radiance_readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 1, gi_radiance_mips - 1);
+    unsigned size = gi_radiance_resolution;
+    for (unsigned level = 1; level < gi_radiance_mips; ++level) {
+        const unsigned next = size / 2;
+        const VkImageBlit region{
+            {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1},
+            {{0, 0, 0}, {static_cast<int>(size), static_cast<int>(size), static_cast<int>(size)}},
+            {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1},
+            {{0, 0, 0}, {static_cast<int>(next), static_cast<int>(next), static_cast<int>(next)}}};
+        vkCmdBlitImage(command, voxel_radiance_.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       voxel_radiance_.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+                       VK_FILTER_LINEAR);
+        transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, level, 1);
+        size = next;
+    }
+    transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     radiance_readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     0, gi_radiance_mips);
+    transition_image(command, voxel_probes_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, voxel_probe_pipeline_.get());
+    static_assert(gi_probe_resolution % 4 == 0);
+    constexpr unsigned groups = gi_probe_resolution / 4;
+    vkCmdDispatch(command, groups, groups, groups);
+    transition_image(command, voxel_probes_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, compute,
+                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    gi_last_cloud_layer_ = lighting_uniforms_.cloud_layer;
+    gi_last_cloud_wind_ = lighting_uniforms_.cloud_wind_shadow;
+    gi_last_cloud_variation_ = lighting_uniforms_.cloud_variation;
+    gi_last_cloud_gradient_ = lighting_uniforms_.cloud_gradient;
+    gi_last_gradient_blend_ = lighting_uniforms_.cloud_storm.z;
+    gi_last_sun_ = lighting_uniforms_.sun_direction_intensity;
+    gi_last_sun_color_ = lighting_uniforms_.sun_color;
+    gi_last_sky_zenith_ = lighting_uniforms_.sky_zenith;
+    gi_last_sky_horizon_ = lighting_uniforms_.sky_horizon;
+    gi_light_elapsed_ = 0;
+    ++lighting_statistics_.radiance_updates;
+}
+void VulkanRenderer::destroy_lighting() noexcept {
+    cloud_density_bake_.reset();
+    cloud_shadow_bake_.reset();
+    local_light_cluster_pipeline_.reset();
+    voxel_geometry_pipeline_.reset();
+    voxel_light_pipeline_.reset();
+    voxel_probe_pipeline_.reset();
+    lighting_compute_layout_.reset();
+    lighting_pool_.reset();
+    lighting_layout_.reset();
+    voxel_storage_view_.reset();
+    cloud_noise_.destroy();
+    cloud_density_cache_.destroy();
+    cloud_shadow_cache_.destroy();
+    cloud_cache_layout_ready_ = false;
+    cloud_shadow_valid_ = false;
+    baked_cloud_shape_ = {};
+    voxel_radiance_.destroy();
+    voxel_probes_.destroy();
+    voxel_geometry_.destroy();
+    voxel_triangles_.destroy();
+    for (auto &frame : frames_) {
+        frame.lighting_descriptor_set = VK_NULL_HANDLE;
+        frame.lighting_uniform_buffer.destroy();
+        frame.voxel_job_buffer.destroy();
+        frame.voxel_dirty_buffer.destroy();
+        frame.local_light_buffer.destroy();
+        frame.local_light_cluster_buffer.destroy();
+        frame.local_light_statistics_readback.destroy();
+        frame.local_light_revision = 0U;
+        frame.local_lights_night = false;
+        frame.local_light_culling_was_updated = false;
+    }
+    voxel_jobs_.clear();
+    voxel_batch_.clear();
+    voxel_cluster_bounds_.clear();
+    voxel_scene_.clear();
+    gi_provisioned_ = false;
+    voxel_published_grid_ = {};
+    voxel_committed_geometry_ = {};
+    voxel_job_active_ = false;
+    voxel_radiance_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    voxel_triangle_count_ = 0;
+    voxel_triangle_capacity_ = 0;
+    gi_scene_revision_ = 0;
+    gi_geometry_urgent_ = false;
+    lighting_shadow_initialized_ = false;
+    local_light_bindings_.clear();
+    local_lights_.clear();
+    local_lights_upload_.clear();
+    local_light_revision_ = 1U;
+    local_light_statistics_ = {};
+}
+} // namespace nane

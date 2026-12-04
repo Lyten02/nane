@@ -1,0 +1,8 @@
+LANGUAGE 0, 0
+ENGINE RCDATA "nane.ico"
+EDITOR RCDATA "nane-editor.ico"
+PROJECT_DEFAULT RCDATA "nane-project.ico"
+PROJECT_MANAGER RCDATA "nane-project-manager.ico"
+ICON_TOOL RCDATA "nane-icon-tool.ico"
+CHARACTER_STUDIO RCDATA "nane-character-studio.ico"
+VEGETATION_STUDIO RCDATA "nane-vegetation-studio.ico"

@@ -1,0 +1,39 @@
+# nane
+
+**nane (not an engine)** is a native Windows x64 game engine with a Vulkan 1.3 renderer, a scene editor and a C++ game SDK.
+
+## Start a project
+
+Open [Nain Launcher](https://github.com/nan-engine/nane-launcher) to install an engine version or create a game. Open the project in the editor, press **F5** to play and save the scene with **Ctrl+S**.
+
+For a source installation, use Windows x64, Visual Studio 2022 with Desktop development with C++, CMake and a Vulkan 1.3-capable driver. The configure script locates MSVC and Ninja. It downloads missing pinned build dependencies when needed. Install the Vulkan SDK to compile and validate shaders.
+
+```bat
+scripts\configure_windows.cmd Release
+scripts\build_windows.cmd Release
+```
+
+The build script runs the native unit tests. The Release programs are in `build\windows-release\bin`. To work with a game directly, pass its directory to the editor or runtime.
+
+```bat
+scripts\run_editor_windows.cmd --project ..\projects\my_game
+scripts\run_windows.cmd --project ..\projects\my_game
+```
+
+To deliver a game, select **Ship** in Nain Launcher and choose a new output directory. The equivalent command is `nane_launcher.exe --ship <project-directory> --output <new-directory>`. **Bundle Runtime** prepares a project for local game-module development. **Ship** produces a standalone game for distribution.
+
+## Guides
+
+| Task | Guide |
+| --- | --- |
+| Edit a scene, import assets and generate terrain | [Scene editor](docs/EDITOR.md) |
+| Set up the camera, lighting, atmosphere, water and effects | [Rendering and environment](docs/ENVIRONMENT.md) |
+| Create and publish a character | [Character Studio](https://github.com/nan-engine/nane-character) |
+| Generate vegetation, paint foliage and cook LODs | [Vegetation Studio](https://github.com/nan-engine/nane-vegetation) |
+| Export from Blender and validate content | [Content pipeline](docs/CONTENT_PIPELINE_CONTRACT.md) |
+| Write a game module or configure engine services | [Gameplay SDK](docs/ENGINE_GAMEPLAY_API.md) · [Modules](docs/ENGINE_MODULES.md) |
+| Author materials, emissive surfaces, streams and LOD transitions | [Materials](docs/MATERIALS.md) · [Emission](docs/MATERIAL_EMISSION.md) |
+| Inspect or control an editor or game from an agent | [MCP](docs/MCP.md) · [Agent contract](AGENTS.md) |
+| Find the application icons and proposed interface colors | [Brand assets](branding/README.md) |
+
+External games created with an earlier SDK need their project manifests, asset references and C++ module updated for the nane names. Keep a separate copy of such a game when porting. New projects use `project.naneproject.json`, the `nane::` namespace and `NaneEngineSdk.cmake`.

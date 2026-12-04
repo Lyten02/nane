@@ -1,0 +1,313 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "visibility_layout.glsl"
+#include "lod_fade.glsl"
+#include "lod_scale.glsl"
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std140) uniform VisibilityUniforms {
+    mat4 viewProjection;
+    mat4 hizViewProjection;
+    vec4 planes[6];
+    vec4 cameraPixels;
+    vec4 guardError;
+    vec4 hizParams;
+    uvec4 flags;
+    vec4 grid[144];
+    vec4 coverCenter, coverExtent;
+} config;
+struct Instance {
+    vec4 row0,row1,row2,color,material;
+    float indexOfRefraction; uint shadingModel; uint subsurfaceProfile; float subsurfaceStrength;
+    vec4 previous0,previous1,previous2;
+};
+struct Source { vec4 center,extent; };
+struct Draw { uint indexCount,instanceCount,firstIndex; int vertexOffset; uint firstInstance; };
+layout(set=0,binding=1,std430) readonly buffer Instances { Instance instances[]; };
+layout(set=0,binding=2,std430) readonly buffer Sources { Source sources[]; };
+layout(set=0,binding=3,std430) readonly buffer Groups { Group groups[]; };
+layout(set=0,binding=4,std430) buffer Visible { uint counters[kVisibilityCounters]; uint indices[]; };
+layout(set=0,binding=5,std430) buffer Commands { Draw draws[]; };
+// Four uint lanes per source: previous/current/progress bits/initialized.
+// Pattern off reads/writes only lane 0, retaining the old 4-byte traffic.
+// A single compute invocation
+// owns each source; queue barriers order history across frame submissions.
+layout(set=0,binding=6,std430) buffer History { uint lodHistory[]; };
+layout(set=0,binding=7) uniform sampler2D hizPyramid;
+
+uvec4 loadHistory(uint id) {
+    uint base=id*4u;
+    return uvec4(lodHistory[base],lodHistory[base+1u],lodHistory[base+2u],lodHistory[base+3u]);
+}
+void storeHistory(uint id,uvec4 value) {
+    uint base=id*4u;
+    lodHistory[base]=value.x;lodHistory[base+1u]=value.y;
+    lodHistory[base+2u]=value.z;lodHistory[base+3u]=value.w;
+}
+void clearHistory(uint id) { storeHistory(id,uvec4(0u)); }
+bool occludedGrid(vec3 center,vec3 extent) {
+    vec2 low=vec2(1e30),high=vec2(-1e30);
+    float nearDepth=0;
+    for (uint i=0;i<8;++i) {
+        vec3 sign=vec3((i&1u)!=0u ? 1:-1,(i&2u)!=0u ? 1:-1,(i&4u)!=0u ? 1:-1);
+        vec4 clip=config.viewProjection*vec4(center+extent*sign,1);
+        if (clip.w<=1e-5 || clip.z>=clip.w || clip.z<=0 || any(isnan(clip)) || any(isinf(clip))) return false;
+        vec3 ndc=clip.xyz/clip.w;
+        vec2 point=ndc.xy*.5+.5;
+        low=min(low,point); high=max(high,point); nearDepth=max(nearDepth,ndc.z);
+    }
+    low-=config.guardError.xy; high+=config.guardError.xy;
+    if (any(lessThan(low,vec2(0))) || any(greaterThanEqual(high,vec2(1)))) return false;
+    uvec2 first=uvec2(low*vec2(32,18)),last=uvec2(high*vec2(32,18));
+    for (uint y=first.y;y<=last.y;++y) {
+        for (uint x=first.x;x<=last.x;++x) {
+            uint cell=y*32+x;
+            if (config.grid[cell/4][cell%4]<=nearDepth+1e-5) return false;
+        }
+    }
+    return true;
+}
+bool occludedHiz(Instance instance,vec3 center,vec3 extent) {
+    if (instance.row0!=instance.previous0 || instance.row1!=instance.previous1 || instance.row2!=instance.previous2) {
+        return false;
+    }
+    vec3 paddedExtent=extent+vec3(config.hizParams.w*2.0);
+    vec2 low=vec2(1e30),high=vec2(-1e30);
+    float nearDepth=0.0;
+    for (uint i=0u;i<8u;++i) {
+        vec3 sign=vec3((i&1u)!=0u ? 1.0:-1.0,(i&2u)!=0u ? 1.0:-1.0,(i&4u)!=0u ? 1.0:-1.0);
+        vec4 clip=config.hizViewProjection*vec4(center+paddedExtent*sign,1.0);
+        if (clip.w<=1e-5 || clip.z>=clip.w || clip.z<=0.0 || any(isnan(clip)) || any(isinf(clip))) return false;
+        vec3 ndc=clip.xyz/clip.w;
+        vec2 point=ndc.xy*0.5+0.5;
+        low=min(low,point); high=max(high,point); nearDepth=max(nearDepth,ndc.z);
+    }
+    vec2 uvPad=config.guardError.xy+vec2(config.hizParams.w*0.25);
+    low-=uvPad; high+=uvPad;
+    if (any(lessThan(low,vec2(0.0))) || any(greaterThanEqual(high,vec2(1.0)))) return false;
+    uvec2 mip0Size=max(uvec2(1u),uvec2(config.hizParams.xy));
+    uint maxMip=uint(config.hizParams.z);
+    vec2 span=max((high-low)*vec2(mip0Size),vec2(1e-6));
+    uint mip=uint(clamp(ceil(log2(max(span.x,span.y))),0.0,float(maxMip)));
+    uvec2 mipSize=max(uvec2(1u),mip0Size>>mip);
+    uvec2 first=uvec2(floor(low*vec2(mipSize)));
+    uvec2 last=min(uvec2(floor(high*vec2(mipSize))),mipSize-1u);
+    while (any(greaterThan(last-first,uvec2(1u))) && mip<maxMip) {
+        ++mip;
+        mipSize=max(uvec2(1u),mip0Size>>mip);
+        first=uvec2(floor(low*vec2(mipSize)));
+        last=min(uvec2(floor(high*vec2(mipSize))),mipSize-1u);
+    }
+    for (uint y=first.y;y<=last.y;++y) {
+        for (uint x=first.x;x<=last.x;++x) {
+            if (texelFetch(hizPyramid,ivec2(x,y),int(mip)).r<=nearDepth+1e-5) return false;
+        }
+    }
+    return true;
+}
+#include "visibility_bins_common.glsl"
+
+uint depthBinForDistance(float distance) {
+    if (distance <= 1.0) return 0u;
+    // 16 logarithmic shells from 1 m to 512 m+ (~1.47x distance ratio per bin).
+    return min(uint(floor(log2(distance) * (16.0 / 9.0))), kDepthBins - 1u);
+}
+
+uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin) {
+    Instance instance=instances[id];
+    Source source=sources[id];
+    vec4 local=vec4(source.center.xyz,1);
+    vec3 center=vec3(dot(instance.row0,local),dot(instance.row1,local),dot(instance.row2,local));
+    vec3 extent=vec3(dot(abs(instance.row0.xyz),source.extent.xyz),
+        dot(abs(instance.row1.xyz),source.extent.xyz),dot(abs(instance.row2.xyz),source.extent.xyz));
+    if (config.flags.y!=0) {
+        if (config.coverCenter.w > 0.0 &&
+            any(greaterThan(abs(center - config.coverCenter.xyz), extent + config.coverExtent.xyz))) {
+            if (((config.flags.w >> 1u) & 3u) != 0u) clearHistory(id);
+            depthBin=0u;
+            return 1;
+        }
+        for (uint i=0;i<6;++i) {
+            vec4 plane=config.planes[i];
+            if (dot(plane.xyz,center)+plane.w+dot(abs(plane.xyz),extent)<-1e-4) {
+                if (((config.flags.w >> 1u) & 3u) != 0u) clearHistory(id);
+                depthBin=0u;
+                return 1;
+            }
+        }
+    }
+    if (((config.flags.z & 1u)!=0u && occludedGrid(center,extent)) ||
+        ((config.flags.z & 2u)!=0u && occludedHiz(instance,center,extent))) {
+        if (((config.flags.w >> 1u) & 3u) != 0u) clearHistory(id);
+        depthBin=0u;
+        return 2;
+    }
+    groupIndex=uint(source.center.w);
+    Group group=groups[groupIndex];
+    lod=0;
+    vec4 rowX=vec4(config.viewProjection[0].x,config.viewProjection[1].x,config.viewProjection[2].x,config.viewProjection[3].x);
+    vec4 rowY=vec4(config.viewProjection[0].y,config.viewProjection[1].y,config.viewProjection[2].y,config.viewProjection[3].y);
+    vec4 rowW=vec4(config.viewProjection[0].w,config.viewProjection[1].w,config.viewProjection[2].w,config.viewProjection[3].w);
+    float distance=dot(rowW,vec4(center,1))-dot(abs(rowW.xyz),extent);
+    depthBin=depthBinForDistance(distance);
+    uint pattern = (config.flags.w >> 1u) & 3u;
+    uvec4 history = pattern == 0u ? uvec4(lodHistory[id*4u]) : loadHistory(id);
+    if ((config.flags.w & 1u)!=0u && group.range.w==0u) {
+        float scale=lodTransformScale(instance.row0.xyz,instance.row1.xyz,instance.row2.xyz);
+        bool radial = group.lodSphere.w > 0.0;
+        if (radial) {
+            vec4 anchor = vec4(group.lodSphere.xyz, 1.0);
+            vec3 worldAnchor = vec3(dot(instance.row0, anchor), dot(instance.row1, anchor), dot(instance.row2, anchor));
+            distance = length(worldAnchor - config.cameraPixels.xyz) - group.lodSphere.w * scale;
+        }
+        vec2 maximumClip=vec2(abs(dot(rowX,vec4(center,1)))+dot(abs(rowX.xyz),extent),
+            abs(dot(rowY,vec4(center,1)))+dot(abs(rowY.xyz),extent));
+        vec2 maximumPixels=maximumClip/(config.guardError.xy*(1-config.guardError.xy));
+        float projectedPixels=config.cameraPixels.w + (radial ? 0.0 : max(maximumPixels.x,maximumPixels.y)/max(distance, 1.e-6));
+        for (uint i=1;i<kModelLods;++i) {
+            float budget=config.guardError.z*(i>history.y ? .8:1);
+            // Positive authored error permits intentional empty geometry. Built-in
+            // cube/ground groups and absent LOD slots have non-positive errors.
+            if (distance > 0.0 && !isinf(group.errors[i]) && (group.counts[i]>0 || group.errors[i]>0) &&
+                group.errors[i]*scale*projectedPixels/distance<=budget) lod=i;
+        }
+    }
+    float phase = uintBitsToFloat(history.z);
+    if (pattern == 0u || history.w == 0u) {
+        history = uvec4(lod, lod, floatBitsToUint(1.0), 1u);
+    } else {
+        if (lod != history.y) {
+            if (history.x != history.y && phase < 1.0) {
+                if (lod == history.x) {
+                    uint previous = history.x;
+                    history.x = history.y;
+                    history.y = previous;
+                    phase = 1.0 - phase;
+                } else {
+                    history.x = lod; history.y = lod; phase = 1.0;
+                }
+            } else {
+                history.x = history.y; history.y = lod; phase = 0.0;
+            }
+        } else {
+            phase = min(phase + config.guardError.w, 1.0);
+        }
+        if (phase == 1.0) history.x = history.y;
+        history.z = floatBitsToUint(phase);
+    }
+    if(pattern==0u) lodHistory[id*4u]=lod; else storeHistory(id,history);
+    return 0;
+}
+shared uint localCounts[kVisibilityCounters];
+shared uint reservations[kModelLods];
+#ifdef NANE_VISIBILITY_BINNED
+shared uint localBinCounts[kModelLods*kDepthBins];
+shared uint binReservations[kModelLods*kDepthBins];
+#endif
+void main() {
+    uint lane=gl_LocalInvocationID.x,id=gl_GlobalInvocationID.x;
+    if (lane<kVisibilityCounters) localCounts[lane]=0;
+#ifdef NANE_VISIBILITY_BINNED
+    if (lane<kModelLods*kDepthBins) localBinCounts[lane]=0u;
+#endif
+    barrier();
+    uint groupIndex=0,lod=0,depthBin=0,offset=0,oldOffset=0;
+    uint result=id<config.flags.x ? classify(id,groupIndex,lod,depthBin) : 3;
+    uvec4 history = uvec4(0u);
+    bool fading = false;
+    if (result==0) {
+        uint pattern = (config.flags.w >> 1u) & 3u;
+        if (pattern != 0u) {
+            history = loadHistory(id);
+            fading = history.x != history.y && uintBitsToFloat(history.z) < 1.0;
+        }
+#ifdef NANE_VISIBILITY_BINNED
+        offset=atomicAdd(localBinCounts[lod*kDepthBins+depthBin],1u);
+        atomicAdd(localCounts[lod],1u);
+#else
+        offset=atomicAdd(localCounts[lod],1u);
+#endif
+        uint triangles=groups[groupIndex].counts[lod]/3u;
+        if (fading) {
+#ifdef NANE_VISIBILITY_BINNED
+            oldOffset=atomicAdd(localBinCounts[history.x*kDepthBins+depthBin],1u);
+            atomicAdd(localCounts[history.x],1u);
+#else
+            oldOffset=atomicAdd(localCounts[history.x],1u);
+#endif
+            triangles+=groups[groupIndex].counts[history.x]/3u;
+        }
+        atomicAdd(localCounts[kModelLods+2u],1); // Unique sources, independent of dual draws.
+        atomicAdd(localCounts[kModelLods+3u],triangles);
+    }
+    else if (result==1) atomicAdd(localCounts[kModelLods+0u],1);
+    else if (result==2) atomicAdd(localCounts[kModelLods+1u],1);
+    barrier();
+    // Sources are contiguous and sorted by draw group. Usually a whole
+    // workgroup shares one draw; reserve once per LOD/bin instead of serializing
+    // tens of thousands of global atomics on one indirect instanceCount.
+    uint first=gl_WorkGroupID.x*128;
+    uint commonGroup=uint(sources[first].center.w);
+    bool homogeneous=commonGroup==uint(sources[min(first+127,config.flags.x-1)].center.w);
+#ifdef NANE_VISIBILITY_BINNED
+    if (homogeneous && lane<kModelLods*kDepthBins && localBinCounts[lane]>0u) {
+        uint bLod=lane/kDepthBins;
+        uint bBin=lane-bLod*kDepthBins;
+        uint cmd=commonGroup*kModelLods+bLod;
+        binReservations[lane]=atomicAdd(indices[kBinCountsBase+cmd*kDepthBins+bBin],localBinCounts[lane]);
+    }
+#else
+    if (homogeneous && lane<kModelLods && localCounts[lane]>0) {
+        reservations[lane]=atomicAdd(draws[commonGroup*kModelLods+lane].instanceCount,localCounts[lane]);
+    }
+#endif
+    if (lane==0) {
+        atomicAdd(counters[0],localCounts[kModelLods+2u]);
+        atomicAdd(counters[1],localCounts[kModelLods+0u]); atomicAdd(counters[2],localCounts[kModelLods+1u]);
+        atomicAdd(counters[3],localCounts[kModelLods+3u]);
+    }
+    if (lane < kModelLods && localCounts[lane] != 0u)
+        atomicAdd(counters[4u + lane],localCounts[lane]);
+    barrier();
+#ifdef NANE_VISIBILITY_BINNED
+    if (id < config.flags.x) {
+        uint scratchOffset = kScratchBase + id * 4u;
+        if (result == 0u) {
+            uint commandIndex = groupIndex * kModelLods + lod;
+            uint binOffset = homogeneous
+                ? binReservations[lod * kDepthBins + depthBin] + offset
+                : atomicAdd(indices[kBinCountsBase + commandIndex * kDepthBins + depthBin], 1u);
+            uint pattern = (config.flags.w >> 1u) & 3u;
+            uint token = fading
+                ? lodToken(id, uintBitsToFloat(history.z), false, pattern) : id;
+            uint header = 1u | (depthBin << 1u) | (commandIndex << 5u)
+                | (fading ? (1u << 21u) : 0u) | ((history.x & 7u) << 22u);
+            uint oldBinOffset = 0u;
+            if (fading) {
+                uint oldCommand = groupIndex * kModelLods + history.x;
+                oldBinOffset = homogeneous
+                    ? binReservations[history.x * kDepthBins + depthBin] + oldOffset
+                    : atomicAdd(indices[kBinCountsBase + oldCommand * kDepthBins + depthBin], 1u);
+            }
+            indices[scratchOffset + 0u] = header;
+            indices[scratchOffset + 1u] = binOffset;
+            indices[scratchOffset + 2u] = token;
+            indices[scratchOffset + 3u] = oldBinOffset;
+        } else {
+            indices[scratchOffset + 0u] = 0u;
+        }
+    }
+#else
+    if (result==0) {
+        uint commandIndex=groupIndex*kModelLods+lod;
+        offset=homogeneous ? reservations[lod]+offset : atomicAdd(draws[commandIndex].instanceCount,1);
+        uint pattern = (config.flags.w >> 1u) & 3u;
+        indices[draws[commandIndex].firstInstance+offset]=fading
+            ? lodToken(id,uintBitsToFloat(history.z),false,pattern) : id;
+        if (fading) {
+            uint oldCommand=groupIndex*kModelLods+history.x;
+            oldOffset=homogeneous ? reservations[history.x]+oldOffset : atomicAdd(draws[oldCommand].instanceCount,1);
+            indices[draws[oldCommand].firstInstance+oldOffset]=lodToken(id,uintBitsToFloat(history.z),true,pattern);
+        }
+    }
+#endif
+}

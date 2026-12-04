@@ -1,0 +1,18 @@
+include_guard(GLOBAL)
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_BUILD_TYPE STREQUAL "@CMAKE_BUILD_TYPE@")
+    message(FATAL_ERROR "This SDK requires MSVC x64 and CMAKE_BUILD_TYPE=@CMAKE_BUILD_TYPE@.")
+endif()
+get_filename_component(_sdk "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+file(GLOB _sdk_libraries "${_sdk}/lib/*.lib")
+add_library(nane::engine INTERFACE IMPORTED)
+set_target_properties(nane::engine PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_sdk}/include"
+    INTERFACE_COMPILE_FEATURES cxx_std_23
+    INTERFACE_COMPILE_DEFINITIONS "GLM_FORCE_DEPTH_ZERO_TO_ONE;GLM_FORCE_RADIANS"
+    INTERFACE_LINK_LIBRARIES "${_sdk_libraries};shell32")
+add_library(nane::studio ALIAS nane::engine)
+add_library(nane_stb ALIAS nane::engine)
+add_library(meshoptimizer ALIAS nane::engine)
+add_custom_target(nane_runtime_assets
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_sdk}/runtime" "${CMAKE_BINARY_DIR}/bin" VERBATIM)
+include("${CMAKE_CURRENT_LIST_DIR}/NaneHost.cmake")
