@@ -110,7 +110,12 @@ namespace {
 }
 
 [[nodiscard]] std::optional<std::filesystem::path> process_executable_directory() {
-    return std::nullopt;
+    std::error_code ec;
+    const auto executable = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec || executable.empty()) {
+        return std::nullopt;
+    }
+    return executable.parent_path();
 }
 #endif
 

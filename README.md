@@ -1,6 +1,6 @@
 # nane
 
-**nane (not an engine)** is a native Windows x64 game engine with a Vulkan 1.3 renderer, a scene editor and a C++ game SDK.
+**nane (not an engine)** is a native game engine for Windows x64 and Linux x86-64 with a Vulkan 1.3 renderer, a scene editor and a C++ game SDK.
 
 ## Start a project
 
@@ -19,6 +19,15 @@ The build script runs the native unit tests. The Release programs are in `build\
 scripts\run_editor_windows.cmd --project ..\projects\my_game
 scripts\run_windows.cmd --project ..\projects\my_game
 ```
+
+On Linux x86-64, use GCC with C++23 support, CMake 3.22 or newer, Ninja, `tar` or `bsdtar` and a Vulkan 1.3 driver with a Wayland or X11 session. The first configure downloads the pinned dependencies, including SDL3. Its X11 and Wayland backends need the corresponding development headers. Shaders are prebuilt in `shaders/spv`, so the Vulkan SDK is optional.
+
+```sh
+scripts/build_linux.sh
+build/linux-release/bin/nane_editor --project ../projects/my_game
+```
+
+The script configures `build/linux-release` once, builds it and runs the tests. The renderer test needs a graphical session. Executables have no `.exe` suffix. They find `libnane_engine.so` and `libSDL3.so.0` beside themselves. Game modules build as `bin/<name>_game.so`. The manifest keeps its Windows names, for example `bin/<name>_game.dll` and `<name>.exe`, and Linux maps them. To use the build from Nain Launcher, choose **Attach local bin** with `build/linux-release/bin`, or run `nane-launcher --catalog-attach nane <bin-directory>`. Linux supports Release builds only. FSR 3, icons embedded in executables and the `--playtest` agent adapter are Windows-only.
 
 To deliver a game, select **Ship** in Nain Launcher and choose a new output directory. The equivalent command is `nane_launcher.exe --ship <project-directory> --output <new-directory>`. **Bundle Runtime** prepares a project for local game-module development. **Ship** produces a standalone game for distribution.
 

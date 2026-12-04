@@ -13,6 +13,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace nane {
@@ -31,7 +34,9 @@ void close_native_library(void* const handle) noexcept {
         static_cast<void>(FreeLibrary(static_cast<HMODULE>(handle)));
     }
 #else
-    static_cast<void>(handle);
+    if (handle != nullptr) {
+        static_cast<void>(::dlclose(handle));
+    }
 #endif
 }
 
@@ -100,6 +105,47 @@ public:
 private:
     DLL_DIRECTORY_COOKIE cookie_ = nullptr;
 };
+#else
+class ScopedNativeLibrary final {
+public:
+    explicit ScopedNativeLibrary(void* const handle) noexcept
+        : handle_(handle) {}
+    ~ScopedNativeLibrary() noexcept {
+        reset();
+    }
+
+    ScopedNativeLibrary(const ScopedNativeLibrary&) = delete;
+    ScopedNativeLibrary& operator=(const ScopedNativeLibrary&) = delete;
+
+    [[nodiscard]] void* get() const noexcept {
+        return handle_;
+    }
+
+    [[nodiscard]] void* release() noexcept {
+        return std::exchange(handle_, nullptr);
+    }
+
+    void reset() noexcept {
+        close_native_library(std::exchange(handle_, nullptr));
+    }
+
+private:
+    void* handle_ = nullptr;
+};
+#endif
+
+[[nodiscard]] unsigned long current_process_id() noexcept {
+#if defined(_WIN32)
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
+
+#if defined(_WIN32)
+constexpr const char* shadow_copy_suffix = ".dll";
+#else
+constexpr const char* shadow_copy_suffix = ".so";
 #endif
 
 } // namespace
@@ -140,12 +186,6 @@ bool LoadedGameModule::load(
     error.clear();
     unload(host.session);
 
-#if !defined(_WIN32)
-    static_cast<void>(dll_path);
-    static_cast<void>(shadow_copy_dll);
-    error = "Dynamic project game modules are currently supported only on Windows.";
-    return false;
-#else
     if (dll_path.empty()) {
         error = "Project game module path is empty.";
         return false;
@@ -208,8 +248,8 @@ bool LoadedGameModule::load(
             ? std::string("game_module")
             : path_to_utf8_local(resolved_source.stem());
         const std::string filename =
-            stem + "_" + std::to_string(GetCurrentProcessId()) + "_" +
-            std::to_string(serial) + ".dll";
+            stem + "_" + std::to_string(current_process_id()) + "_" +
+            std::to_string(serial) + shadow_copy_suffix;
         created_shadow = temp_root / filename;
         if (!std::filesystem::copy_file(
                 resolved_source,
@@ -224,6 +264,7 @@ bool LoadedGameModule::load(
         load_target = created_shadow;
     }
 
+#if defined(_WIN32)
     const std::filesystem::path source_dir = resolved_source.parent_path();
     ScopedDllDirectoryCookie dll_dir_cookie(
         (shadow_copy_dll && !source_dir.empty()) ? source_dir.c_str() : nullptr);
@@ -247,6 +288,25 @@ bool LoadedGameModule::load(
 
     const FARPROC raw_proc =
         GetProcAddress(lib.get(), nane_game_module_entry_symbol);
+#else
+    // The host already mapped libnane_engine.so, which satisfies the module's
+    // dependency by soname. A shadow copy resolves any other dependency through
+    // its own RUNPATH, so modules should link only against the engine.
+    ScopedNativeLibrary lib(::dlopen(load_target.c_str(), RTLD_NOW | RTLD_LOCAL));
+    if (lib.get() == nullptr) {
+        const char* const reason = ::dlerror();
+        if (!created_shadow.empty()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(created_shadow, rm_ec);
+        }
+        error = "Failed to load project game module '" +
+                path_to_utf8_local(resolved_source) + "' (" +
+                (reason != nullptr ? reason : "dlopen failed") + ").";
+        return false;
+    }
+
+    void* const raw_proc = ::dlsym(lib.get(), nane_game_module_entry_symbol);
+#endif
     if (raw_proc == nullptr) {
         lib.reset();
         if (!created_shadow.empty()) {
@@ -320,7 +380,6 @@ bool LoadedGameModule::load(
     source_path_ = std::move(resolved_source);
     shadow_copy_path_ = std::move(created_shadow);
     return true;
-#endif
 }
 
 void LoadedGameModule::unload(GameplaySession* const session) noexcept {

@@ -31,3 +31,16 @@ set(builtin_icons
 set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/builtin_icons.rc" TARGET_DIRECTORY nane_engine PROPERTIES
     INCLUDE_DIRECTORIES "${icon_dir}"
     OBJECT_DEPENDS "${builtin_icons}")
+if(NOT WIN32)
+    # Resource scripts are Windows-only; embed the same icons as C++ arrays.
+    set(embedded_icons "${CMAKE_CURRENT_BINARY_DIR}/generated/builtin_icons.cpp")
+    list(JOIN builtin_icons "|" builtin_icon_inputs)
+    add_custom_command(OUTPUT "${embedded_icons}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUTS=${builtin_icon_inputs}" "-DOUTPUT=${embedded_icons}"
+                -P "${NANE_ENGINE_SOURCE}/cmake/embed_builtin_icons.cmake"
+        DEPENDS ${builtin_icons} "${NANE_ENGINE_SOURCE}/cmake/embed_builtin_icons.cmake"
+        VERBATIM)
+    add_custom_target(nane_builtin_icons DEPENDS "${embedded_icons}")
+    add_dependencies(nane_engine nane_builtin_icons)
+    target_sources(nane_engine PRIVATE "${embedded_icons}")
+endif()

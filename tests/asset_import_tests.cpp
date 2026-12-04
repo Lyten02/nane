@@ -884,8 +884,8 @@ int main() {
                                std::abs(metadata.value("alpha_cutoff", 0.0F) - 0.25F) < 0.0001F,
                            "glTF masked two-sided material imports coverage and cutoff");
                     expect(textures.size() == 1 &&
-                               std::abs(metadata["pbr"]["metallic"].get<float>() - 0.8F) < 0.0001F &&
-                               std::abs(metadata["pbr"]["roughness"].get<float>() - 0.6F) < 0.0001F,
+                               std::abs(metadata["pbr"]["metallic"].template get<float>() - 0.8F) < 0.0001F &&
+                               std::abs(metadata["pbr"]["roughness"].template get<float>() - 0.6F) < 0.0001F,
                            "packed aliases deduplicate while preserving multiplicative factors");
                 }
             }

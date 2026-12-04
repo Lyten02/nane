@@ -1,4 +1,4 @@
-"""MCP stdio adapter for one participant in a running Windows editor."""
+"""MCP stdio adapter for one participant in a running editor."""
 import argparse
 import json
 import os
@@ -6,7 +6,11 @@ import sys
 from multiprocessing.connection import Client
 
 PREFIX = "nane-editor-agents-"
-PIPE_DIR = "\\\\.\\pipe\\"
+if os.name == "nt":
+    PIPE_DIR, FAMILY = "\\\\.\\pipe\\", "AF_PIPE"
+else:
+    # The editor binds an owner-only Unix socket in the user's runtime directory.
+    PIPE_DIR, FAMILY = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), ""), "AF_UNIX"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
 COUNT = {"type": "integer", "minimum": 0}
@@ -46,6 +50,8 @@ TOOLS = {
 
 
 def endpoint(pid):
+    if not PIPE_DIR:
+        raise ValueError("XDG_RUNTIME_DIR is not set; the editor publishes its endpoint there")
     if pid is None:
         names = [s for s in os.listdir(PIPE_DIR) if s.startswith(PREFIX) and s[len(PREFIX):].isdigit()]
         if len(names) != 1:
@@ -58,7 +64,7 @@ def call(address, message):
     payload = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(payload) > 65536:
         raise ValueError("Editor request exceeds 65536 bytes")
-    with Client(address, family="AF_PIPE") as pipe:
+    with Client(address, family=FAMILY) as pipe:
         pipe.send_bytes(payload)
         if not pipe.poll(60):
             raise TimeoutError("Editor did not acknowledge request; inspect status before retrying")

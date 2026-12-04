@@ -37,6 +37,13 @@ inline constexpr std::string_view engine_import_library_filename =
 #else
     "libnane_engine.so";
 #endif
+// Engine and project build trees are build/<prefix>{release,debug,asan}.
+inline constexpr std::string_view build_tree_prefix =
+#if defined(_WIN32)
+    "windows-";
+#else
+    "linux-";
+#endif
 
 inline constexpr std::size_t maximum_registered_projects = 1024U;
 inline constexpr std::size_t maximum_project_name_bytes = 128U;
@@ -106,7 +113,7 @@ struct ProjectInspection {
 };
 
 // Resolves the configuration-matching game module DLL path evaluated in the
-// caller's build mode (Debug/ASan check <project>/build/windows-{debug,asan},
+// caller's build mode (Debug/ASan check <project>/build/<build_tree_prefix>{debug,asan},
 // Release returns inspection.game_module_path in <project>/bin/).
 [[nodiscard]] inline std::filesystem::path resolve_project_game_module_path(
     const ProjectInspection& inspection) {
@@ -116,15 +123,15 @@ struct ProjectInspection {
     }
 #if defined(_DEBUG) || defined(__SANITIZE_ADDRESS__)
 #if defined(_DEBUG)
-    constexpr std::string_view build_dir_name = "windows-debug";
+    constexpr std::string_view build_dir_suffix = "debug";
 #else
-    constexpr std::string_view build_dir_name = "windows-asan";
+    constexpr std::string_view build_dir_suffix = "asan";
 #endif
     const std::filesystem::path rel =
         inspection.game_module_path.lexically_relative(
             inspection.project_directory);
-    const std::filesystem::path cfg_root =
-        inspection.project_directory / "build" / build_dir_name;
+    const std::filesystem::path cfg_root = inspection.project_directory / "build" /
+        (std::string(build_tree_prefix) + std::string(build_dir_suffix));
     const std::array<std::filesystem::path, 2U> candidates{
         cfg_root / rel,
         cfg_root / "bin" / inspection.game_module_path.filename(),

@@ -32,6 +32,18 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <span>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace nane {
@@ -1043,6 +1055,16 @@ bool payload_path_within(const std::filesystem::path& root, const std::filesyste
     return !local.empty() && *local.begin() != ".." && local != ".";
 }
 
+// Payload libraries travel beside the runtime: DLLs on Windows, SONAME files
+// such as libSDL3.so.0 on Linux.
+[[nodiscard]] bool payload_library_filename(const std::string_view name) noexcept {
+#if defined(_WIN32)
+    return ascii_ends_with_icase(name, ".dll");
+#else
+    return name.starts_with("lib") && (name.ends_with(".so") || name.contains(".so."));
+#endif
+}
+
 bool read_render_payload(const std::filesystem::path& manifest, RenderPayload& payload, std::string& error) {
     std::error_code ec;
     if (std::filesystem::file_size(manifest, ec) > 1024U * 1024U || ec) {
@@ -1067,8 +1089,10 @@ bool read_render_payload(const std::filesystem::path& manifest, RenderPayload& p
             const auto named = [path](std::string_view name) {
                 return path && path->size() == name.size() && ascii_ends_with_icase(*path, name);
             };
-            if (!path || !valid_safe_relative_file_path(*path, libraries ? ".dll" : "") ||
-                (libraries && (path->contains('/') || named("nane_engine.dll") || named("nane_engined.dll"))) ||
+            if (!path || !valid_safe_relative_file_path(*path, "") ||
+                (libraries && (path->contains('/') || !payload_library_filename(*path) ||
+                               named("nane_engine.dll") || named("nane_engined.dll") ||
+                               named(engine_shared_library_filename))) ||
                 (!libraries && !(path->starts_with("assets/") || path->starts_with("shaders/") ||
                                  path->starts_with("runtime/")))) {
                 error = "Invalid renderer payload path in " + path_to_utf8(manifest);
@@ -1374,12 +1398,21 @@ ProjectInspection inspect_project_directory(
     }
     result.executable_path =
         result.project_directory / path_from_utf8(result.manifest.executable);
+#if !defined(_WIN32)
+    // Manifests name the portable executable "<name>.exe"; Linux bundles "<name>".
+    result.executable_path.replace_extension();
+#endif
     result.engine_dll_path =
         result.project_directory / engine_shared_library_filename;
     result.cmake_lists_path = result.project_directory / "CMakeLists.txt";
     if (!result.manifest.game_module.empty()) {
         result.game_module_path =
             result.project_directory / path_from_utf8(result.manifest.game_module);
+#if !defined(_WIN32)
+        // Manifests name the portable module as a Windows DLL. Other platforms
+        // build the same target beside it as <stem>.so (see NaneEngineSdk.cmake).
+        result.game_module_path.replace_extension(".so");
+#endif
     }
     result.icon_file_path =
         result.project_directory / path_from_utf8(result.manifest.icon_path);
@@ -1865,11 +1898,11 @@ namespace {
     return std::filesystem::path(buffer).parent_path();
 #else
     std::error_code ec;
-    const auto cwd = std::filesystem::current_path(ec);
-    if (!ec) {
-        return cwd;
+    const auto executable = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec || executable.empty()) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    return executable.parent_path();
 #endif
 }
 
@@ -2175,14 +2208,15 @@ std::optional<std::filesystem::path> find_sibling_executable(
     }
     if (const auto workspace = discover_workspace_root()) {
         static constexpr std::array<std::string_view, 3U> build_trees{
-            "windows-release",
-            "windows-debug",
-            "windows-asan",
+            "release",
+            "debug",
+            "asan",
         };
         for (const std::string_view tree : build_trees) {
             ec.clear();
             const std::filesystem::path candidate =
-                *workspace / "build" / tree / "bin" / filename;
+                *workspace / "build" / (std::string(build_tree_prefix) + std::string(tree)) /
+                "bin" / filename;
             if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
                 return normalize_project_path(candidate);
             }
@@ -2190,6 +2224,207 @@ std::optional<std::filesystem::path> find_sibling_executable(
     }
     return std::nullopt;
 }
+
+#if !defined(_WIN32)
+namespace {
+
+class ScopedFd final {
+public:
+    explicit ScopedFd(const int fd) noexcept : fd_(fd) {}
+    ~ScopedFd() noexcept {
+        if (fd_ >= 0) {
+            static_cast<void>(::close(fd_));
+        }
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+
+    [[nodiscard]] int get() const noexcept {
+        return fd_;
+    }
+
+private:
+    int fd_ = -1;
+};
+
+class ScopedSpawnFileActions final {
+public:
+    ScopedSpawnFileActions() noexcept
+        : status_(::posix_spawn_file_actions_init(&actions_)) {}
+    ~ScopedSpawnFileActions() noexcept {
+        if (status_ == 0) {
+            static_cast<void>(::posix_spawn_file_actions_destroy(&actions_));
+        }
+    }
+    ScopedSpawnFileActions(const ScopedSpawnFileActions&) = delete;
+    ScopedSpawnFileActions& operator=(const ScopedSpawnFileActions&) = delete;
+
+    [[nodiscard]] int status() const noexcept {
+        return status_;
+    }
+    [[nodiscard]] posix_spawn_file_actions_t* get() noexcept {
+        return &actions_;
+    }
+
+private:
+    posix_spawn_file_actions_t actions_{};
+    int status_ = 0;
+};
+
+class ScopedSpawnAttr final {
+public:
+    ScopedSpawnAttr() noexcept : status_(::posix_spawnattr_init(&attr_)) {}
+    ~ScopedSpawnAttr() noexcept {
+        if (status_ == 0) {
+            static_cast<void>(::posix_spawnattr_destroy(&attr_));
+        }
+    }
+    ScopedSpawnAttr(const ScopedSpawnAttr&) = delete;
+    ScopedSpawnAttr& operator=(const ScopedSpawnAttr&) = delete;
+
+    [[nodiscard]] int status() const noexcept {
+        return status_;
+    }
+    [[nodiscard]] posix_spawnattr_t* get() noexcept {
+        return &attr_;
+    }
+
+private:
+    posix_spawnattr_t attr_{};
+    int status_ = 0;
+};
+
+[[nodiscard]] bool executable_file(const std::filesystem::path& path) noexcept {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(path, ec) && !ec &&
+        ::access(path.c_str(), X_OK) == 0;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path> find_executable_in_path(
+    const std::string_view name) {
+    const char* const path_env = std::getenv("PATH");
+    if (path_env == nullptr) {
+        return std::nullopt;
+    }
+    std::string_view rest(path_env);
+    while (true) {
+        const std::size_t colon = rest.find(':');
+        const std::string_view dir = rest.substr(0U, colon);
+        if (!dir.empty()) {
+            std::filesystem::path candidate = std::filesystem::path(dir) / name;
+            if (executable_file(candidate)) {
+                return candidate;
+            }
+        }
+        if (colon == std::string_view::npos) {
+            return std::nullopt;
+        }
+        rest.remove_prefix(colon + 1U);
+    }
+}
+
+// Starts `executable` with `arguments` in `working_directory`. stdin reads
+// /dev/null; stdout and stderr go to `output_fd` when it is valid and are
+// inherited otherwise. `new_session` detaches the child from the terminal.
+[[nodiscard]] bool spawn_process(
+    const std::filesystem::path& executable,
+    const std::span<const std::string> arguments,
+    const std::filesystem::path& working_directory,
+    const int output_fd,
+    const bool new_session,
+    pid_t& pid,
+    std::string& error) {
+    std::vector<std::string> argument_storage;
+    argument_storage.reserve(arguments.size() + 1U);
+    argument_storage.push_back(executable.native());
+    for (const std::string& arg : arguments) {
+        if (arg.find('\0') != std::string::npos) {
+            error = "Command-line argument contains a NUL character.";
+            return false;
+        }
+        argument_storage.push_back(arg);
+    }
+    std::vector<char*> argv;
+    argv.reserve(argument_storage.size() + 1U);
+    for (std::string& arg : argument_storage) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+
+    ScopedSpawnFileActions actions;
+    ScopedSpawnAttr attr;
+    int status = actions.status() != 0 ? actions.status() : attr.status();
+    if (status == 0) {
+        status = ::posix_spawn_file_actions_addopen(
+            actions.get(), STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    }
+    if (status == 0 && output_fd >= 0) {
+        status = ::posix_spawn_file_actions_adddup2(actions.get(), output_fd, STDOUT_FILENO);
+        if (status == 0) {
+            status = ::posix_spawn_file_actions_adddup2(actions.get(), output_fd, STDERR_FILENO);
+        }
+    }
+    if (status == 0 && !working_directory.empty()) {
+        status = ::posix_spawn_file_actions_addchdir_np(
+            actions.get(), working_directory.c_str());
+    }
+    if (status == 0) {
+        // Hosts may ignore SIGPIPE; children start with default handling and no
+        // blocked signals.
+        sigset_t empty_mask;
+        sigset_t default_signals;
+        sigemptyset(&empty_mask);
+        sigemptyset(&default_signals);
+        sigaddset(&default_signals, SIGPIPE);
+        short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+        if (new_session) {
+            flags = static_cast<short>(flags | POSIX_SPAWN_SETSID);
+        }
+        status = ::posix_spawnattr_setsigmask(attr.get(), &empty_mask);
+        if (status == 0) {
+            status = ::posix_spawnattr_setsigdefault(attr.get(), &default_signals);
+        }
+        if (status == 0) {
+            status = ::posix_spawnattr_setflags(attr.get(), flags);
+        }
+    }
+    if (status == 0) {
+        status = ::posix_spawn(
+            &pid, executable.c_str(), actions.get(), attr.get(), argv.data(), environ);
+    }
+    if (status != 0) {
+        error = "Failed to start '" + path_to_utf8(executable) + "': " +
+                std::generic_category().message(status);
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool wait_for_process(
+    const pid_t pid,
+    int& exit_code,
+    std::string& error) {
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) {
+        error = "waitpid failed: " + std::generic_category().message(errno);
+        return false;
+    }
+    if (WIFEXITED(status)) {
+        exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        exit_code = 128 + WTERMSIG(status);
+    } else {
+        exit_code = 1;
+    }
+    return true;
+}
+
+} // namespace
+#endif
 
 bool launch_detached_executable(
     const std::filesystem::path& executable_path,
@@ -2248,10 +2483,26 @@ bool launch_detached_executable(
     ScopedWin32Handle thread_handle(process_info.hThread);
     return true;
 #else
-    static_cast<void>(arguments);
-    static_cast<void>(working_directory);
-    error = "Process launching is currently implemented only on Windows.";
-    return false;
+    const std::filesystem::path resolved_cwd =
+        !working_directory.empty() &&
+                std::filesystem::is_directory(working_directory, ec) && !ec
+            ? working_directory
+            : executable_path.parent_path();
+    pid_t pid = -1;
+    if (!spawn_process(executable_path, arguments, resolved_cwd, -1, true, pid, error)) {
+        return false;
+    }
+    try {
+        std::thread([pid] {
+            int status = 0;
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+        }).detach();
+    } catch (const std::system_error&) {
+        // The launch succeeded; without a reaper the exited child stays a
+        // zombie until this host process exits.
+    }
+    return true;
 #endif
 }
 
@@ -2280,8 +2531,13 @@ bool open_directory_in_file_explorer(
     }
     return true;
 #else
-    error = "Opening Explorer is only supported on Windows.";
-    return false;
+    const auto opener = find_executable_in_path("xdg-open");
+    if (!opener) {
+        error = "xdg-open was not found in PATH.";
+        return false;
+    }
+    const std::array<std::string, 1U> args{path_to_utf8(directory)};
+    return launch_detached_executable(*opener, args, directory, error);
 #endif
 }
 
@@ -2345,6 +2601,8 @@ namespace {
     return true;
 }
 
+#if defined(_WIN32)
+// Reads icon bytes for PE resource embedding; ELF bundles keep icon.ico as a file.
 [[nodiscard]] bool read_binary_file(
     const std::filesystem::path& path,
     std::vector<std::uint8_t>& out_bytes,
@@ -2378,6 +2636,7 @@ namespace {
     }
     return true;
 }
+#endif
 
 [[nodiscard]] std::optional<std::filesystem::path> locate_spv_shaders_dir(
     const std::filesystem::path& exe_dir,
@@ -2520,14 +2779,15 @@ std::optional<std::filesystem::path> find_packable_engine_runtime_binary() {
     if (configured_engine_bin()) return find_sibling_executable(runtime_filename);
     if (const auto workspace = discover_workspace_root()) {
         static constexpr std::array<std::string_view, 3U> build_trees{
-            "windows-release",
-            "windows-debug",
-            "windows-asan",
+            "release",
+            "debug",
+            "asan",
         };
         for (const std::string_view tree : build_trees) {
             ec.clear();
             const std::filesystem::path candidate =
-                *workspace / "build" / tree / "bin" / runtime_filename;
+                *workspace / "build" / (std::string(build_tree_prefix) + std::string(tree)) /
+                "bin" / runtime_filename;
             if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
                 return normalize_project_path(candidate);
             }
@@ -2564,8 +2824,13 @@ bool bundle_project_runtime(
     if (engine_exe.empty()) {
         const auto found = find_packable_engine_runtime_binary();
         if (!found) {
+#if defined(_WIN32)
             error = "Unable to locate compiled engine binary (nane.exe). "
                     "Build Windows Release first.";
+#else
+            error = "Unable to locate compiled engine binary (nane). "
+                    "Build Linux Release first.";
+#endif
             return false;
         }
         engine_exe = *found;
@@ -2620,8 +2885,7 @@ bool bundle_project_runtime(
         }
     }
 
-    const std::filesystem::path target_exe =
-        inspection.project_directory / path_from_utf8(manifest.executable);
+    const std::filesystem::path& target_exe = inspection.executable_path;
     const std::filesystem::path target_engine_dll =
         inspection.project_directory / engine_shared_library_filename;
     const std::filesystem::path target_icon =
@@ -2788,6 +3052,7 @@ bool bundle_project_runtime(
         }
     }
 
+#if defined(_WIN32)
     std::vector<std::uint8_t> ico_bytes;
     if (!read_binary_file(target_icon, ico_bytes, error)) {
         return false;
@@ -2795,6 +3060,11 @@ bool bundle_project_runtime(
     if (!apply_ico_to_pe_executable(target_exe, ico_bytes, error)) {
         return false;
     }
+    output.icon_embedded = true;
+#else
+    // ELF executables carry no icon resource; icon.ico stays beside the game.
+    output.icon_embedded = false;
+#endif
 
     output.project_directory = inspection.project_directory;
     output.executable_path = target_exe;
@@ -2803,7 +3073,6 @@ bool bundle_project_runtime(
     output.copied_shaders = copied_shaders;
     output.copied_engine_dll = true;
     output.copied_fsr3_dll = copied_fsr3;
-    output.icon_embedded = true;
     return true;
 }
 
@@ -2828,11 +3097,6 @@ bool compile_project_game_module(
         return false;
     }
 
-#if !defined(_WIN32)
-    static_cast<void>(build_config);
-    error = "Standalone C++ game module builds are currently supported only on Windows.";
-    return false;
-#else
     std::string normalized_config = "Release";
     std::string folder_tag = "release";
     if (!build_config.empty()) {
@@ -2861,6 +3125,7 @@ bool compile_project_game_module(
 
     std::error_code ec;
     const auto workspace = discover_workspace_root();
+#if defined(_WIN32)
 
     // Locate cmake.exe.
     std::filesystem::path cmake_exe;
@@ -3087,6 +3352,105 @@ bool compile_project_game_module(
         }
         return false;
     }
+#else
+    const auto cmake_exe = find_executable_in_path("cmake");
+    if (!cmake_exe) {
+        error = "CMake executable (cmake) was not found in PATH.";
+        return false;
+    }
+    std::optional<std::filesystem::path> ninja_exe;
+    if (workspace && executable_file(*workspace / ".tools" / "ninja")) {
+        ninja_exe = *workspace / ".tools" / "ninja";
+    }
+    if (!ninja_exe) {
+        ninja_exe = find_executable_in_path("ninja");
+    }
+    if (!ninja_exe) {
+        error = "Ninja build tool (ninja) was not found in .tools or PATH.";
+        return false;
+    }
+
+    const std::filesystem::path build_dir =
+        inspection.project_directory / "build" / ("linux-" + folder_tag);
+    std::filesystem::create_directories(build_dir, ec);
+    if (ec) {
+        error = "Unable to create module build directory '" +
+                path_to_utf8(build_dir) + "': " + ec.message();
+        return false;
+    }
+    const bool stage_to_project_bin =
+        (folder_tag == "release" || folder_tag == "relwithdebinfo");
+
+    std::vector<std::string> configure_args{
+        "-S", path_to_utf8(inspection.project_directory),
+        "-B", path_to_utf8(build_dir),
+        "-G", "Ninja",
+        "-DCMAKE_MAKE_PROGRAM=" + path_to_utf8(*ninja_exe),
+        "-DCMAKE_BUILD_TYPE=" + normalized_config,
+        std::string("-DNANE_STAGE_MODULE_TO_PROJECT_BIN=") +
+            (stage_to_project_bin ? "ON" : "OFF"),
+    };
+    if (workspace) {
+        configure_args.push_back("-DNANE_ENGINE_ROOT=" + path_to_utf8(*workspace));
+        const std::filesystem::path sdk_build_dir =
+            *workspace / "build" / ("linux-" + folder_tag);
+        ec.clear();
+        if (std::filesystem::is_directory(sdk_build_dir, ec) && !ec) {
+            configure_args.push_back(
+                "-DNANE_ENGINE_SDK_BUILD_DIR=" + path_to_utf8(sdk_build_dir));
+        }
+    }
+    if (folder_tag == "asan") {
+        configure_args.emplace_back("-DCMAKE_CXX_FLAGS=-fsanitize=address");
+    }
+    const std::array<std::string, 3U> build_args{
+        "--build", path_to_utf8(build_dir), "--parallel"};
+
+    const std::filesystem::path log_path = build_dir / "build_module.log";
+    const ScopedFd log_file(::open(
+        log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+    if (log_file.get() < 0) {
+        error = "Unable to create module build log '" + path_to_utf8(log_path) +
+                "': " + std::generic_category().message(errno);
+        return false;
+    }
+    int exit_code = 1;
+    for (const std::span<const std::string> step :
+         {std::span<const std::string>(configure_args),
+          std::span<const std::string>(build_args)}) {
+        pid_t pid = -1;
+        if (!spawn_process(*cmake_exe, step, inspection.project_directory,
+                           log_file.get(), false, pid, error)) {
+            error = "Failed to launch CMake build command: " + error;
+            return false;
+        }
+        if (!wait_for_process(pid, exit_code, error)) {
+            return false;
+        }
+        if (exit_code != 0) {
+            break;
+        }
+    }
+    if (exit_code != 0) {
+        std::string snippet;
+        std::ifstream log_in(log_path, std::ios::binary);
+        if (log_in) {
+            std::string all(
+                (std::istreambuf_iterator<char>(log_in)),
+                std::istreambuf_iterator<char>());
+            constexpr std::size_t max_tail = 1200U;
+            snippet = all.size() > max_tail
+                ? all.substr(all.size() - max_tail)
+                : std::move(all);
+        }
+        error = "Project module build failed (exit code " +
+                std::to_string(exit_code) + ").";
+        if (!snippet.empty()) {
+            error += "\n" + snippet;
+        }
+        return false;
+    }
+#endif
 
     std::filesystem::path resolved_module_path = inspection.game_module_path;
     if (!inspection.game_module_path.empty()) {
@@ -3125,7 +3489,6 @@ bool compile_project_game_module(
     output.module_path = std::move(resolved_module_path);
     output.built = true;
     return true;
-#endif
 }
 
 bool set_project_icon(

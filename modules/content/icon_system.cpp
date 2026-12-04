@@ -40,6 +40,12 @@
 #include <shlobj.h>
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
+#else
+namespace nane::detail {
+// Generated from branding/icons by cmake/embed_builtin_icons.cmake in
+// BuiltinIconKind order; Windows reads the same files from builtin_icons.rc.
+[[nodiscard]] std::span<const std::uint8_t> embedded_builtin_icon(std::size_t index) noexcept;
+} // namespace nane::detail
 #endif
 
 namespace nane {
@@ -224,6 +230,7 @@ struct Color4 {
 
 // The view shares the lifetime of the engine DLL, including in shipped games.
 [[nodiscard]] std::span<const std::uint8_t> builtin_ico_bytes(BuiltinIconKind kind) noexcept {
+#if defined(_WIN32)
     static constexpr std::array resource_names{
         L"ENGINE", L"EDITOR", L"PROJECT_DEFAULT", L"PROJECT_MANAGER", L"ICON_TOOL",
         L"CHARACTER_STUDIO", L"VEGETATION_STUDIO"};
@@ -239,6 +246,9 @@ struct Color4 {
     const auto* data = static_cast<const std::uint8_t*>(LockResource(LoadResource(module, resource)));
     return data ? std::span<const std::uint8_t>{data, SizeofResource(module, resource)}
                 : std::span<const std::uint8_t>{};
+#else
+    return detail::embedded_builtin_icon(static_cast<std::size_t>(kind));
+#endif
 }
 
 [[nodiscard]] bool decode_ico_dib_frame(

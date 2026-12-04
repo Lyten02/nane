@@ -523,8 +523,14 @@ void test_shipping_runtime_content_and_rollback() {
     REQUIRE_MSG(nane::load_project_manifest(destination / nane::project_manifest_filename, installed, error), error);
     REQUIRE(installed.temporal_anti_aliasing && installed.ocean_shader == manifest.ocean_shader);
     REQUIRE(shipped.output_directory == std::filesystem::canonical(destination));
+#if defined(_WIN32)
+    const std::filesystem::path shipped_executable_name = "shipping_test.exe";
+#else
+    const std::filesystem::path shipped_executable_name = "shipping_test";
+#endif
+    REQUIRE(shipped.executable_path.filename() == shipped_executable_name);
     REQUIRE(std::filesystem::is_regular_file(shipped.executable_path));
-    REQUIRE(std::filesystem::is_regular_file(destination / "nane_engine.dll"));
+    REQUIRE(std::filesystem::is_regular_file(destination / nane::engine_shared_library_filename));
     REQUIRE(shipped.cooked_textures == 1U);
     nane::AudioEngine audio;
     REQUIRE_MSG(audio.initialize({.asset_root = destination / "assets",
@@ -583,7 +589,7 @@ void test_shipping_runtime_content_and_rollback() {
     }
     REQUIRE(!nane::ship_project(project, destination, shipped, error));
     REQUIRE(error.find("already exists") != std::string::npos);
-    REQUIRE(std::filesystem::is_regular_file(destination / "shipping_test.exe"));
+    REQUIRE(std::filesystem::is_regular_file(destination / shipped_executable_name));
     REQUIRE(!nane::ship_project(project, project / "export", shipped, error));
     REQUIRE(!std::filesystem::exists(project / "export"));
     write_text_file(project / "assets/starter/flat_plane/textures/grid_floor.png", "invalid image");
@@ -1142,6 +1148,41 @@ void test_cpp_module_project_and_manifest_round_trip() {
                             "my_cpp_game_game.dll") == release_dll_bytes);
             }
         }
+    }
+#elif defined(NDEBUG)
+    // The manifest still names bin/<module>.dll; Linux builds and loads <module>.so
+    // against this checkout's Release libnane_engine.so.
+    const std::filesystem::path workspace_root{NANE_TEST_ENGINE_ROOT};
+    std::error_code fs_ec;
+    if (std::filesystem::is_regular_file(
+            workspace_root / "build/linux-release/bin/libnane_engine.so", fs_ec) &&
+        !fs_ec) {
+        nane::CompileProjectModuleResult release_res{};
+        REQUIRE_MSG(
+            nane::compile_project_game_module(
+                created.project_directory, release_res, error, "Release"),
+            error);
+        REQUIRE(release_res.built);
+        const std::filesystem::path module =
+            created.project_directory / "bin" / "my_cpp_game_game.so";
+        REQUIRE(std::filesystem::equivalent(release_res.module_path, module));
+        REQUIRE(std::filesystem::is_regular_file(
+            created.project_directory / "build/linux-release/bin/my_cpp_game_game.so"));
+        REQUIRE(nane::inspect_project_directory(created.project_directory).game_module_built);
+
+        nane::SceneDocument scene;
+        nane::GameplaySession session;
+        nane::LoadedGameModule mod;
+        const nane::GameModuleHostContext host{
+            .project_root = &created.project_directory,
+            .asset_root = &created.project_directory,
+            .scene = &scene,
+            .session = &session,
+        };
+        REQUIRE_MSG(mod.load(module, host, true, error), error);
+        REQUIRE(mod.is_loaded());
+        mod.unload(&session);
+        REQUIRE(!mod.is_loaded());
     }
 #endif
 }

@@ -1,9 +1,22 @@
 #include "studio_asset_publication.hpp"
 #include "native_asset_path.hpp"
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
+#endif
 
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -34,6 +47,7 @@ bool check_location(const fs::path& root, const fs::path& relative, std::string&
     auto current = root;
     for (const auto& part : relative) {
         current /= part;
+#if defined(_WIN32)
         const auto flags = GetFileAttributesW(current.c_str());
         if (flags == INVALID_FILE_ATTRIBUTES) {
             const auto code = GetLastError();
@@ -44,6 +58,18 @@ bool check_location(const fs::path& root, const fs::path& relative, std::string&
             error = "Studio export destination contains a reparse point: " + display_path(current);
             return false;
         }
+#else
+        struct stat info{};
+        if (::lstat(current.c_str(), &info) != 0) {
+            const int code = errno;
+            if (code == ENOENT || code == ENOTDIR) continue;
+            return file_error("Cannot inspect", current, {code, std::system_category()}, error);
+        }
+        if (S_ISLNK(info.st_mode)) {
+            error = "Studio export destination contains a symbolic link: " + display_path(current);
+            return false;
+        }
+#endif
     }
     return true;
 }
@@ -57,9 +83,21 @@ bool make_parent(const fs::path& path, std::string& error) {
 bool move_entry(const fs::path& from, const fs::path& to, std::string& error) {
     // Both paths are on the same volume. The kernel completes the rename
     // before returning. The journal handles writer termination between moves.
+#if defined(_WIN32)
     if (MoveFileExW(from.c_str(), to.c_str(), 0)) return true;
     const auto code = GetLastError();
     return file_error("Cannot move", from, {static_cast<int>(code), std::system_category()}, error);
+#elif defined(__linux__)
+    // RENAME_NOREPLACE matches MoveFileExW without MOVEFILE_REPLACE_EXISTING.
+    if (::syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0)
+        return true;
+    const int code = errno;
+    return file_error("Cannot move", from, {code, std::system_category()}, error);
+#else
+    static_cast<void>(to);
+    error = "Studio export needs an atomic no-replace rename on this platform: " + display_path(from);
+    return false;
+#endif
 }
 
 // Keep the ownership marker until everything else is gone. A process may
@@ -75,18 +113,43 @@ void discard_workspace(const fs::path& workspace, std::error_code& ec) {
 
 } // namespace
 
+#if !defined(_WIN32)
+// POSIX stand-in for the FILE_FLAG_DELETE_ON_CLOSE handle: flock() is released
+// by the kernel if the writer dies, and the owner unlinks the file on release.
+struct StudioAssetPublication::LockFile {
+    int descriptor = -1;
+    bool owned = false;
+    fs::path path;
+
+    LockFile() = default;
+    LockFile(const LockFile&) = delete;
+    LockFile& operator=(const LockFile&) = delete;
+    ~LockFile() {
+        if (owned) ::unlink(path.c_str());
+        if (descriptor >= 0) ::close(descriptor);
+    }
+};
+#endif
+
 bool StudioAssetPublication::valid_relative_path(const fs::path& path) {
     if (path.empty() || path.has_root_path() || path.lexically_normal() == ".") return false;
+    using Char = fs::path::value_type;
+    static constexpr Char reserved[] = {'<', '>', ':', '"', '|', '?', '*', 0};
     for (const auto& part : path) {
         const auto& s = part.native();
-        if (s == L".") continue;
-        if (s.empty() || s.back() == L'.' || s.back() == L' ' ||
-            s.find_first_of(L"<>:\"|?*") != s.npos) return false;
+        if (s.size() == 1 && s[0] == Char('.')) continue;
+        if (s.empty() || s.back() == Char('.') || s.back() == Char(' ') ||
+            s.find_first_of(reserved) != s.npos) return false;
     }
     return true;
 }
 
+#if defined(_WIN32)
 void StudioAssetPublication::CloseLock::operator()(void* handle) const noexcept { CloseHandle(handle); }
+#endif
+
+// Out of line so the POSIX lock type stays private to this file.
+StudioAssetPublication::StudioAssetPublication() noexcept = default;
 
 StudioAssetPublication::~StudioAssetPublication() noexcept {
     try {
@@ -95,7 +158,11 @@ StudioAssetPublication::~StudioAssetPublication() noexcept {
         if (lock_) {
             lock_.reset();
             auto parent = workspace_.parent_path();
+#if defined(_WIN32)
             while (RemoveDirectoryW(parent.c_str()) && parent != private_root_)
+#else
+            while (::rmdir(parent.c_str()) == 0 && parent != private_root_)
+#endif
                 parent = parent.parent_path();
         }
     } catch (const std::exception&) {
@@ -112,13 +179,17 @@ bool StudioAssetPublication::begin(const fs::path& asset_root, const fs::path& p
     if (ec) return file_error("Cannot resolve asset root", asset_root, ec, error);
     if (root_.filename().empty() && root_.has_relative_path()) root_ = root_.parent_path();
     if (!check_location(root_, package, error)) return false;
-    private_root_ = root_.parent_path() / (L"." + root_.filename().wstring() + L".nane-studio-exports");
+    auto private_name = fs::path(".");
+    private_name += root_.filename();
+    private_name += ".nane-studio-exports";
+    private_root_ = root_.parent_path() / private_name;
     const auto work_relative = private_root_.filename() / package / ".work";
     if (!check_location(root_.parent_path(), work_relative, error)) return false;
     workspace_ = (private_root_ / package / ".work").make_preferred();
     staging_ = workspace_ / "assets";
     const auto lock_path = workspace_.parent_path() / ".publish.lock";
     if (!make_parent(lock_path, error)) return false;
+#if defined(_WIN32)
     const auto handle = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr,
         CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -126,6 +197,25 @@ bool StudioAssetPublication::begin(const fs::path& asset_root, const fs::path& p
         return file_error("Cannot lock studio export", lock_path, {static_cast<int>(code), std::system_category()}, error);
     }
     lock_.reset(handle);
+#else
+    auto lock = std::make_unique<LockFile>();
+    lock->path = lock_path;
+    lock->descriptor = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock->descriptor < 0 || ::flock(lock->descriptor, LOCK_EX | LOCK_NB) != 0) {
+        const int code = errno;
+        return file_error("Cannot lock studio export", lock_path, {code, std::system_category()}, error);
+    }
+    // A releasing writer unlinks before closing; a lock on that orphaned inode
+    // would not exclude a writer that already created a new lock file.
+    struct stat held{}, named{};
+    if (::fstat(lock->descriptor, &held) != 0 || ::lstat(lock_path.c_str(), &named) != 0 ||
+        held.st_dev != named.st_dev || held.st_ino != named.st_ino) {
+        error = "Cannot lock studio export '" + display_path(lock_path) + "': another export holds it.";
+        return false;
+    }
+    lock->owned = true;
+    lock_ = std::move(lock);
+#endif
     const auto marker = workspace_ / marker_name;
     const auto journal = workspace_ / journal_name;
     if (!fs::create_directory(workspace_, ec)) {

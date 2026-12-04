@@ -12,6 +12,15 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(UNIX AND NOT APPLE)
+    # Match the Windows layout: shared libraries sit beside the executables in
+    # bin/ (launcher attach, project bundles) and resolve through $ORIGIN.
+    set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+    set(CMAKE_BUILD_RPATH "$ORIGIN")
+    set(CMAKE_INSTALL_RPATH "$ORIGIN")
+    # Static dependencies (meshoptimizer, OpenEXR, ...) link into libnane_engine.so.
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 
 option(
     NANE_ENABLE_VALIDATION
@@ -99,6 +108,9 @@ set(OPENEXR_BUILD_OSS_FUZZ OFF CACHE BOOL "" FORCE)
 set(OPENEXR_TEST_LIBRARIES OFF CACHE BOOL "" FORCE)
 set(OPENEXR_TEST_TOOLS OFF CACHE BOOL "" FORCE)
 set(OPENEXR_FORCE_INTERNAL_IMATH ON CACHE BOOL "" FORCE)
+# Vendored codecs keep libnane_engine free of host-specific runtime libraries.
+set(OPENEXR_FORCE_INTERNAL_DEFLATE ON CACHE BOOL "" FORCE)
+set(OPENEXR_FORCE_INTERNAL_OPENJPH ON CACHE BOOL "" FORCE)
 set(IMATH_INSTALL OFF CACHE BOOL "" FORCE)
 set(IMATH_INSTALL_PKG_CONFIG OFF CACHE BOOL "" FORCE)
 
@@ -142,7 +154,9 @@ if(NANE_RENDER_PROVIDER)
     nane_dependency(sdl3)
     add_subdirectory("${sdl3_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/_deps/sdl3-build" EXCLUDE_FROM_ALL)
     if(TARGET SDL3-shared)
-        set_target_properties(SDL3-shared PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        set_target_properties(SDL3-shared PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     endif()
 endif()
 if(NANE_RENDER_PROVIDER AND NANE_HAS_authoring)
@@ -199,6 +213,10 @@ set_target_properties(nane_engine PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
 )
+if(NOT WIN32)
+    # Executables and project bundles expect the engine beside them, as on Windows.
+    set_target_properties(nane_engine PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
 target_include_directories(nane_engine PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
@@ -355,14 +373,20 @@ if(NANE_RENDER_PROVIDER)
         add_executable(nane src/main.cpp src/application.cpp src/mcp_server.cpp resources/nane.rc)
         nane_configure_host(nane)
         target_compile_definitions(nane PRIVATE NANE_GAME_RUNTIME_ONLY=1)
-        target_link_libraries(nane PRIVATE nane::render nane_frame_plugins nane_window_icon shell32)
+        target_link_libraries(nane PRIVATE nane::render nane_frame_plugins nane_window_icon)
+        if(WIN32)
+            target_link_libraries(nane PRIVATE shell32)
+        endif()
         add_custom_target(Shipping DEPENDS nane)
     endif()
     if(TARGET nane::studio)
         add_executable(nane_editor src/editor_main.cpp src/editor_application.cpp src/editor_ui.cpp
             src/world_surface.cpp src/mcp_server.cpp src/editor_agents.cpp src/editor_agent_pipe.cpp resources/nane_editor.rc)
         nane_configure_host(nane_editor)
-        target_link_libraries(nane_editor PRIVATE nane::studio nane_frame_plugins nane_asset_import shell32 advapi32)
+        target_link_libraries(nane_editor PRIVATE nane::studio nane_frame_plugins nane_asset_import)
+        if(WIN32)
+            target_link_libraries(nane_editor PRIVATE shell32 advapi32)
+        endif()
         option(NANE_EDITOR_WHITEBOX "Build the White Box level prototyping plugin" ON)
         if(NANE_EDITOR_WHITEBOX)
             add_subdirectory(plugins/white_box)
@@ -370,7 +394,10 @@ if(NANE_RENDER_PROVIDER)
         endif()
         add_executable(nane_icon_tool src/icon_tool_main.cpp src/icon_tool_application.cpp resources/nane_icon_tool.rc)
         nane_configure_host(nane_icon_tool)
-        target_link_libraries(nane_icon_tool PRIVATE nane::studio shell32)
+        target_link_libraries(nane_icon_tool PRIVATE nane::studio)
+        if(WIN32)
+            target_link_libraries(nane_icon_tool PRIVATE shell32)
+        endif()
         if(MSVC AND NANE_RENDER_PROVIDER STREQUAL "vulkan" AND NANE_SHARED_SDL)
             include(cmake/NaneToolsInstall.cmake)
         endif()

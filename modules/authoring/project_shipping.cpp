@@ -1076,9 +1076,18 @@ bool ship_project(
             return false;
         }
         // Never fall back to Debug/ASan or a stale runtime bundled in a project.
-        const auto release_bin = *workspace / "build/windows-release/bin";
-        const auto runtime = release_bin / "nane.exe";
-        std::ifstream cache(*workspace / "build/windows-release/CMakeCache.txt");
+#if defined(_WIN32)
+        constexpr std::string_view runtime_name = "nane.exe";
+        constexpr std::string_view runtime_label = "Windows Release";
+#else
+        constexpr std::string_view runtime_name = "nane";
+        constexpr std::string_view runtime_label = "Linux Release";
+#endif
+        const auto release_tree =
+            *workspace / "build" / (std::string(build_tree_prefix) + "release");
+        const auto release_bin = release_tree / "bin";
+        const auto runtime = release_bin / runtime_name;
+        std::ifstream cache(release_tree / "CMakeCache.txt");
         std::string line;
         bool release = false;
         bool instrumented = false;
@@ -1089,7 +1098,8 @@ bool ship_project(
                 line.find("fsanitize=address") != std::string::npos;
         }
         if (!release || instrumented || !std::filesystem::is_regular_file(runtime)) {
-            error = "Build the uninstrumented Windows Release runtime before using Ship.";
+            error = "Build the uninstrumented " + std::string(runtime_label) +
+                " runtime before using Ship.";
             return false;
         }
         if (inspection.has_cpp_code) {
@@ -1127,9 +1137,13 @@ bool ship_project(
         std::filesystem::remove_all(staging_path / "engine/lib");
         std::filesystem::remove_all(staging_path / "engine/cmake");
         if (!manifest.game_module.empty()) {
-            const auto rel = from_utf8(manifest.game_module);
+            // Inspection maps the manifest's .dll name to the platform module (.so on Linux).
+            const auto rel = inspection.game_module_path.lexically_relative(
+                inspection.project_directory);
             const auto module = inspection.has_cpp_code
-                ? source / "build/windows-release/bin" / rel.filename() : source / rel;
+                ? source / "build" / (std::string(build_tree_prefix) + "release") / "bin" /
+                      rel.filename()
+                : source / rel;
             if (!regular_unlinked_file(source, module.lexically_relative(source), error)) return false;
             copy_runtime_file(module, staging_path / rel);
         }
