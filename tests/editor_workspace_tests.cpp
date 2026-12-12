@@ -29,6 +29,12 @@ bool check_workspace() {
         auto& w = editor.workspace;
         if (!w.panels.weather || w.panels.material || !w.panels.audio_input) return false;
 
+        // Loading a previously docked Weather window with no provider hides it
+        // without discarding the preference for the next enabled session.
+        if (w.weather_panel_visible(false) || !w.weather_panel_visible(true)) return false;
+        w.panels.weather = false;
+        if (w.weather_panel_visible(true)) return false;
+        w.panels.weather = true;
         w.panels.animation_gameplay = w.panels.ui_localization = false;
         w.panels.participants = w.panels.material = w.panels.white_box = true;
         w.panels.sequencer = w.panels.navigation_ai = w.panels.audio_input = false;

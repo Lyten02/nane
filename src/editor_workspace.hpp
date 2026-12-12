@@ -66,6 +66,9 @@ struct EditorWorkspace {
     int x = 0, y = 0, width = 0, height = 0;
     bool maximized = false;
 
+    [[nodiscard]] bool weather_panel_visible(bool available) const noexcept {
+        return available && panels.weather;
+    }
     bool operator==(const EditorWorkspace&) const = default;
     // The workspace must outlive the ImGui context.
     void register_settings();

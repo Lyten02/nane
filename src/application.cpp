@@ -2042,6 +2042,11 @@ void Application::execute_mcp_command(const McpCommand& command) {
         return;
     }
     case McpCommandType::weather_simulate:
+        if (!renderer_.weather().available() || !renderer_.weather().channels().clouds ||
+            !renderer_.thunderstorm().available()) {
+            fail("Thunderstorm simulation requires active Weather, Clouds and Storm providers");
+            return;
+        }
         renderer_.thunderstorm().set_override(command.enabled);
         if (!command.enabled) audio_engine_.stop_thunder();
         succeed("Weather simulation updated", weather_state(scene_, renderer_));

@@ -4069,6 +4069,10 @@ void EditorApplication::execute_mcp_command(
         return;
 #endif
     case McpCommandType::editor_weather_preview:
+        if (!renderer_.weather().available()) {
+            fail("Weather preview requires an active Weather provider");
+            return;
+        }
         if (ui_.play_state() != EditorPlayState::edit) {
             fail("Weather preview requires Edit mode");
             return;
@@ -4077,15 +4081,23 @@ void EditorApplication::execute_mcp_command(
         succeed("Weather preview updated", weather_state(scene_, renderer_));
         return;
     case McpCommandType::weather_simulate:
+        if (!renderer_.weather().available() || !renderer_.weather().channels().clouds ||
+            !renderer_.thunderstorm().available()) {
+            fail("Thunderstorm simulation requires active Weather, Clouds and Storm providers");
+            return;
+        }
         if (command.enabled && ui_.play_state() == EditorPlayState::edit)
             ui_.set_weather_preview(true, renderer_);
         renderer_.thunderstorm().set_override(command.enabled);
         if (!command.enabled) audio_engine_.stop_thunder();
         succeed("Weather simulation updated", weather_state(scene_, renderer_));
         return;
-    case McpCommandType::weather_get:
-        succeed("Weather", weather_state(scene_, renderer_));
+    case McpCommandType::weather_get: {
+        auto state = weather_state(scene_, renderer_);
+        state["editor_panel_open"] = ui_.weather_panel_visible();
+        succeed("Weather", std::move(state));
         return;
+    }
     case McpCommandType::weather_set: {
         std::string error;
         const auto patch = Json::parse(command.text.data());

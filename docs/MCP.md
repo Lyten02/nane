@@ -64,6 +64,10 @@ Use `editor.selection.set` and `editor.camera.focus_selection` to frame a node. 
 - **Components.** The scene tools set or remove colliders, rigid bodies, audio sources/listeners, reverb, animators and gameplay components. `editor.audio.preview` auditions audio. `editor.animation.preview` can play, pause, scrub and stop in Edit mode.
 - **Play and saves.** `editor.gameplay.save_or_load` accepts start/stop Play and save/load actions. Save slots are sandboxed under the project. Studio-specific MCP profiles are documented in [Character Studio](https://github.com/nan-engine/nane-character) and [Vegetation Studio](https://github.com/nan-engine/nane-vegetation).
 
+In 0.1.9 the editor reports the effective Weather panel state in `weather.get` as
+`editor_panel_open`. Inspect `providers` for the active services. `editor.weather.preview`
+requires Weather. `weather.simulate` requires Weather, Clouds and Storm.
+
 ## Inspect a saved scene without launching the editor
 
 Start a read-only server with Windows Python 3.10 or later.

@@ -30,6 +30,19 @@ To migrate an existing project with all environment features, enable `storm`, `r
 your game uses simulation worlds or hair guides. Rebuild native game modules against SDK 0.1.8.
 The [engine boundary table](ENGINE_MODULES.md#project-services) covers behavior without DLLs.
 
+## Editor tools in 0.1.9
+
+The editor uses the services that actually started for this project. Weather appears in Window,
+Renderer and the ocean inspector only when the Weather service is available. A saved open panel
+or preview preference is ignored while the service is absent and restored when it returns.
+The controls for Clouds, Storm, Rain and Snow follow the loaded channels. Wind remains editable
+with precipitation alone. A fixed sun hour is available in Renderer without Weather.
+
+Without Landscape, the terrain panel offers heightmap import. Without Scatter, individual model
+placement remains available and procedural placement controls are hidden. Saved layers are retained.
+Reopen the project after changing the active plugins. If a DLL fails validation, check Project plugins
+for the startup error.
+
 ## Install from source
 
 1. Click **+ Add plugin**. Pick **Hello** or paste an HTTPS Git URL.

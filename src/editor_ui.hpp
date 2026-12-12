@@ -174,6 +174,7 @@ public:
     [[nodiscard]] bool weather_playback_enabled() const noexcept {
         return play_state_ != EditorPlayState::edit || weather_preview_;
     }
+    [[nodiscard]] bool weather_panel_visible() const noexcept;
     void set_weather_preview(bool enabled, Renderer& renderer);
     void stop_play(SceneDocument& scene);
     [[nodiscard]] SceneNodeId selected_node() const noexcept {

@@ -1901,7 +1901,7 @@ void EditorUi::load_workspace(bool restore_placement, bool automation) {
 #endif
     if (workspace_.wireframe && !renderer_->wireframe())
         static_cast<void>(renderer_->set_wireframe(true));
-    set_weather_preview(workspace_.weather_preview, *renderer_);
+    set_weather_preview(workspace_.weather_preview && renderer_->weather().available(), *renderer_);
 }
 
 void EditorUi::shutdown() noexcept {
@@ -3107,7 +3107,8 @@ void EditorUi::build_main_menu(
     }
     if (ImGui::BeginMenu("Window")) {
         ImGui::MenuItem("Participants", nullptr, &workspace_.panels.participants);
-        ImGui::MenuItem("Weather", nullptr, &workspace_.panels.weather);
+        if (renderer.weather().available())
+            ImGui::MenuItem("Weather", nullptr, &workspace_.panels.weather);
         if (ImGui::MenuItem("Material Editor", nullptr, &workspace_.panels.material) &&
             !workspace_.panels.material && material_editor_ && material_editor_->dirty) {
             workspace_.panels.material = true;
@@ -3655,10 +3656,12 @@ void EditorUi::build_inspector(
         ui_kit_.end_property_grid();
     }
 
-    if (node.planting && node.kind == SceneNodeKind::vegetation_preset)
-        changed |= draw_vegetation_preset(scene, node);
-    if (node.vegetation && node.kind == SceneNodeKind::vegetation_layer)
-        changed |= draw_vegetation_layer(node);
+    if ((node.planting || node.vegetation) && nane_service<NaneScatterV1>(project_services, "nane.vegetation.scatter")) {
+        if (node.planting && node.kind == SceneNodeKind::vegetation_preset)
+            changed |= draw_vegetation_preset(scene, node);
+        if (node.vegetation && node.kind == SceneNodeKind::vegetation_layer)
+            changed |= draw_vegetation_layer(node);
+    }
 
     const bool has_transform = true;
     if (has_transform) {
@@ -3826,7 +3829,8 @@ void EditorUi::build_inspector(
     if (const auto kind = water_kind(node.kind)) {
         ui_kit_.section_header(EditorIcon::ground, to_string(node.kind).data());
         changed |= edit_water_surface(node.ocean, *kind, renderer.weather().sea_state());
-        if (*kind == WaterKind::ocean && ImGui::Button("Open Weather")) workspace_.panels.weather = true;
+        if (*kind == WaterKind::ocean && renderer.weather().available() && ImGui::Button("Open Weather"))
+            workspace_.panels.weather = true;
     }
     if (node.kind == SceneNodeKind::point_light ||
         node.kind == SceneNodeKind::spot_light) {
@@ -8341,8 +8345,9 @@ void EditorUi::draw_surface_tools(SceneDocument& scene, Renderer& renderer, FlyC
 }
 
 void EditorUi::draw_open_level_tool() {
-    if (!workspace_section("Open level generator", workspace_.level_generator) || !import_ui_)
-        return;
+    const auto* generator = nane_service<NaneLandscapeV1>(project_services, "nane.landscape");
+    if (!workspace_section(generator ? "Open level generator" : "Import heightmap", workspace_.level_generator) ||
+        !import_ui_) return;
     auto& ui = *import_ui_;
     auto& level = ui.level;
     ImGui::PushID("OpenLevel");
@@ -8379,8 +8384,8 @@ void EditorUi::draw_open_level_tool() {
             ImGui::TextWrapped("%s", file.c_str());
         ImGui::PopID();
     };
-    level.generator = nane_service<NaneLandscapeV1>(project_services, "nane.landscape");
-    image_input("Heightmap", level.generator ? "Generated mountain range" : "Choose a PNG or enable Landscape",
+    level.generator = generator;
+    image_input("Heightmap", level.generator ? "Generated mountain range" : "Choose a grayscale PNG",
                 ui.heightmap_file, true);
     if (ui.heightmap_file.empty() && level.generator)
         ImGui::InputInt("Seed", &level.seed);
@@ -8394,7 +8399,7 @@ void EditorUi::draw_open_level_tool() {
     ImGui::InputFloat("Overview only (m)", &level.fade_end_m);
     ImGui::BeginDisabled(!asset_import_enabled_ || !import_worker_ || import_worker_->busy() ||
                          import_worker_->failed() || (!level.generator && ui.heightmap_file.empty()));
-    if (ImGui::Button("Generate new level")) {
+    if (ImGui::Button(generator ? "Generate new level" : "Import heightmap")) {
         level.name = ui.level_name.data();
         level.heightmap = path_from_utf8(ui.heightmap_file);
         level.overview = path_from_utf8(ui.overview_file);
@@ -8436,8 +8441,6 @@ void EditorUi::build_landscape(
     ImGui::BeginDisabled(!editable);
 
     draw_open_level_tool();
-    if (!nane_service<NaneScatterV1>(project_services, "nane.vegetation.scatter"))
-        ImGui::TextWrapped("Procedural layers are preserved but hidden. Enable Scatter in Project plugins to show them.");
     if (workspace_section("Streaming sublevels", workspace_.streaming)) {
         for (std::size_t i = 0; i < scene.sublevels.size(); ++i) {
             const auto& level = scene.sublevels[i];
@@ -8524,7 +8527,8 @@ void EditorUi::build_landscape(
         }
     }
 
-    ui_kit_.section_header(EditorIcon::model, "Vegetation scatter");
+    const bool layers = nane_service<NaneScatterV1>(project_services, "nane.vegetation.scatter") != nullptr;
+    ui_kit_.section_header(EditorIcon::model, layers ? "Vegetation scatter" : "Place individual models");
     const bool selected_model = selected_asset_.has_value() &&
         selected_asset_->kind == AssetEntryKind::model &&
         valid_scene_asset_path(selected_asset_->relative_display);
@@ -8536,9 +8540,10 @@ void EditorUi::build_landscape(
             "Select an imported *.naneasset.json model in Assets.",
             EditorTone::neutral);
     }
-    ImGui::Combo("Placement", &import_ui_->scatter_mode, "Procedural layer\0Individual objects\0Tiled surface\0");
-    const bool tiled = import_ui_->scatter_mode == 2;
-    const bool procedural = import_ui_->scatter_mode != 1;
+    if (layers)
+        ImGui::Combo("Placement", &import_ui_->scatter_mode, "Procedural layer\0Individual objects\0Tiled surface\0");
+    const bool tiled = layers && import_ui_->scatter_mode == 2;
+    const bool procedural = layers && import_ui_->scatter_mode != 1;
     if (ui_kit_.begin_property_grid("ScatterProperties")) {
         ui_kit_.property_row(procedural ? "Layer name" : "Name prefix");
         static_cast<void>(ImGui::InputText(
@@ -11193,8 +11198,13 @@ void EditorUi::set_weather_preview(bool enabled, Renderer& renderer) {
         renderer.set_weather_paused(!enabled);
 }
 
+bool EditorUi::weather_panel_visible() const noexcept {
+    return renderer_ && workspace_.weather_panel_visible(renderer_->weather().available());
+}
+
 void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, FlyCamera& camera) {
-    if (!workspace_.panels.weather) return;
+    // A saved dock or panel preference must never resurrect an unloaded tool.
+    if (!weather_panel_visible()) return;
     ImGui::SetNextWindowSize(ImVec2(410, 720), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Weather", &workspace_.panels.weather)) {
         auto lighting = renderer.lighting_settings();
@@ -11246,9 +11256,6 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             clock_changed = true;
         }
         const auto& channels = renderer.weather().channels();
-        if (!renderer.weather().available())
-            ImGui::TextWrapped("Enable Weather in Project plugins and restart for the day cycle and weather simulation.");
-        ImGui::BeginDisabled(!renderer.weather().available());
         clock_changed |= ImGui::Checkbox("Advance time", &lighting.cycle);
         if (ImGui::DragFloat("Day length", &day, 1, 1, 864000, "%.0f s", ImGuiSliderFlags_AlwaysClamp)) {
             lighting.day_seconds = day;
@@ -11290,136 +11297,142 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             else if (below) ImGui::TextDisabled("Below the horizon");
             else ImGui::TextDisabled("%.0f%% illuminated", 100.0F * position.illuminated_fraction);
         }
-        ImGui::EndDisabled();
-        ImGui::SeparatorText("Volumetric clouds");
         ImGui::BeginDisabled(!renderer.fog_supported());
-        if (!channels.clouds) ImGui::TextDisabled("Requires the Clouds plugin");
-        ImGui::BeginDisabled(!channels.clouds);
-        changed |= ImGui::Checkbox("Enable cloud layer", &c.enabled);
-        bool fair_preset = false;
-        if (ImGui::Button("Clear")) { c.coverage = 0; fair_preset = true; }
-        ImGui::SameLine();
-        if (ImGui::Button("Scattered")) { c.coverage = 0.48F; c.density = 0.85F; fair_preset = true; }
-        ImGui::SameLine();
-        if (ImGui::Button("Overcast")) { c.coverage = 1; c.density = 2; c.shadow_strength = 1; fair_preset = true; }
-        if (fair_preset) {
-            weather.sea_state = default_sea_state;
-            c.enabled = true;
-            weather.storm.enabled = false;
-            weather.storm.rain_buildup = 0;
-            weather.rain.enabled = false;
-            weather.snow.enabled = false;
-            renderer.thunderstorm().set_override(std::nullopt);
-            changed = true;
+        if (channels.clouds || channels.rain || channels.snow) {
+            ImGui::SeparatorText("Wind");
+            changed |= ImGui::SliderFloat("Wind heading", &c.wind_direction, 0, 360, "%.0f deg", clamp);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("0 degrees moves toward +X, 90 toward +Z.");
+            changed |= ImGui::DragFloat("Wind speed", &c.wind_speed, 0.25F, 0, 200, "%.1f m/s", clamp);
         }
-        changed |= ImGui::SliderFloat("Coverage", &c.coverage, 0, 1, "%.2f", clamp);
-        changed |= ImGui::SliderFloat("Density", &c.density, 0, 4, "%.2f", clamp);
-        changed |= ImGui::SliderFloat("Initial cloud gradient", &c.gradient_strength, 0, 1, "%.2f", clamp);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("At 1, the sky clears on one side of a front carried by the wind.");
-        if (c.gradient_strength > 0) {
-            changed |= ImGui::SliderFloat("Gradient heading", &c.gradient_heading, 0, 360, "%.0f deg", clamp);
-            changed |= ImGui::DragFloat("Start offset", &c.gradient_offset, 10, -1000000, 1000000, "%.0f m", clamp);
-            changed |= ImGui::DragFloat("Gradient width", &c.gradient_width, 5, 1, 100000, "%.0f m", clamp);
-            float blend = c.gradient_blend * 100.0F;
-            if (ImGui::SliderFloat("Edge blending", &blend, 0, 100, "%.0f%%", clamp)) {
-                c.gradient_blend = blend * 0.01F;
+        if (channels.clouds) {
+            ImGui::SeparatorText("Volumetric clouds");
+            changed |= ImGui::Checkbox("Enable cloud layer", &c.enabled);
+            bool fair_preset = false;
+            if (ImGui::Button("Clear")) { c.coverage = 0; fair_preset = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Scattered")) { c.coverage = 0.48F; c.density = 0.85F; fair_preset = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Overcast")) { c.coverage = 1; c.density = 2; c.shadow_strength = 1; fair_preset = true; }
+            if (fair_preset) {
+                weather.sea_state = default_sea_state;
+                c.enabled = true;
+                if (renderer.thunderstorm().available()) {
+                    weather.storm.enabled = false;
+                    renderer.thunderstorm().set_override(std::nullopt);
+                }
+                weather.storm.rain_buildup = 0;
+                if (channels.rain) weather.rain.enabled = false;
+                if (channels.snow) weather.snow.enabled = false;
                 changed = true;
             }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fade cloud density across the front. Higher values leave more translucent wisps.");
-            if (ImGui::Button("Center start at camera")) {
-                const float heading = glm::radians(c.gradient_heading);
-                const auto eye = camera.position();
-                c.gradient_offset = std::clamp(eye.x * std::cos(heading) + eye.z * std::sin(heading),
-                    -1000000.0F, 1000000.0F);
+            changed |= ImGui::SliderFloat("Coverage", &c.coverage, 0, 1, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Density", &c.density, 0, 4, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Initial cloud gradient", &c.gradient_strength, 0, 1, "%.2f", clamp);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("At 1, the sky clears on one side of a front carried by the wind.");
+            if (c.gradient_strength > 0) {
+                changed |= ImGui::SliderFloat("Gradient heading", &c.gradient_heading, 0, 360, "%.0f deg", clamp);
+                changed |= ImGui::DragFloat("Start offset", &c.gradient_offset, 10, -1000000, 1000000, "%.0f m", clamp);
+                changed |= ImGui::DragFloat("Gradient width", &c.gradient_width, 5, 1, 100000, "%.0f m", clamp);
+                float blend = c.gradient_blend * 100.0F;
+                if (ImGui::SliderFloat("Edge blending", &blend, 0, 100, "%.0f%%", clamp)) {
+                    c.gradient_blend = blend * 0.01F;
+                    changed = true;
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fade cloud density across the front. Higher values leave more translucent wisps.");
+                if (ImGui::Button("Center start at camera")) {
+                    const float heading = glm::radians(c.gradient_heading);
+                    const auto eye = camera.position();
+                    c.gradient_offset = std::clamp(eye.x * std::cos(heading) + eye.z * std::sin(heading),
+                        -1000000.0F, 1000000.0F);
+                    changed = true;
+                }
+            }
+            float chance = c.variation_chance * 100.0F;
+            if (ImGui::SliderFloat("Varied formations", &chance, 0, 100, "%.0f%%", clamp)) {
+                c.variation_chance = chance * 0.01F;
                 changed = true;
             }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Share of cloud formations with individual variations.");
+            float amount = c.variation_amount * 100.0F;
+            if (ImGui::SliderFloat("Variation range", &amount, 0, 100, "+/- %.0f%%", clamp)) {
+                c.variation_amount = amount * 0.01F;
+                changed = true;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Varies width, thickness, height and density around their base values.");
+            changed |= ImGui::DragFloat("Base altitude", &c.base_height, 2, -10000, 20000, "%.0f m", clamp);
+            changed |= ImGui::DragFloat("Layer thickness", &c.thickness, 2, 10, 10000, "%.0f m", clamp);
+            changed |= ImGui::SliderFloat("Shadow strength", &c.shadow_strength, 0, 1, "%.2f", clamp);
+            ImGui::SeparatorText("Cloud front");
+            auto& storm = weather.storm;
+            if (ImGui::Button("Rain front")) {
+                c.enabled = true; c.coverage = 0.70F; c.density = 1.1F; storm.rain_buildup = 0.90F;
+                if (renderer.thunderstorm().available()) {
+                    storm.enabled = false;
+                    renderer.thunderstorm().set_override(std::nullopt);
+                }
+                changed = true;
+            }
+            changed |= ImGui::SliderFloat("Rain buildup", &storm.rain_buildup, 0, 1, "%.2f", clamp);
+            if (renderer.thunderstorm().available()) {
+                ImGui::SeparatorText("Lightning and thunder");
+                if (ImGui::Button("Thunderstorm")) {
+                    weather.sea_state = 1.0F;
+                    c.enabled = true; c.coverage = 0.82F; c.density = 1.3F; storm.rain_buildup = 1.0F;
+                    storm.enabled = true; renderer.thunderstorm().set_override(std::nullopt); changed = true;
+                }
+                if (ImGui::Checkbox("Storm enabled in scene", &storm.enabled)) {
+                    if (storm.enabled) weather.sea_state = 1.0F;
+                    renderer.thunderstorm().set_override(std::nullopt); changed = true;
+                }
+                changed |= ImGui::DragFloat("Discharge interval", &storm.interval_seconds, 0.2F, 2, 120, "%.1f s", clamp);
+                changed |= ImGui::SliderFloat("Cloud flash strength", &storm.flash_strength, 0, 1, "%.2f", clamp);
+                changed |= ImGui::SliderFloat("Thunder volume", &storm.thunder_volume, 0, 1, "%.2f", clamp);
+                changed |= ImGui::DragFloat("Thunder duration", &storm.thunder_duration, 0.1F, 0.5F, 15, "%.1f s", clamp);
+                ImGui::BeginDisabled(!c.enabled || c.coverage <= 0 || c.density <= 0 || renderer.thunderstorm().running());
+                if (ImGui::Button("Start simulation")) {
+                    if (play_state_ == EditorPlayState::edit) set_weather_preview(true, renderer);
+                    renderer.thunderstorm().set_override(true);
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Stop simulation")) renderer.thunderstorm().set_override(false);
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", renderer.thunderstorm().running() ? "Running" : "Stopped");
+            }
         }
-        float chance = c.variation_chance * 100.0F;
-        if (ImGui::SliderFloat("Varied formations", &chance, 0, 100, "%.0f%%", clamp)) {
-            c.variation_chance = chance * 0.01F;
-            changed = true;
+        if (channels.rain) {
+            ImGui::SeparatorText("Rain");
+            auto& rain = weather.rain;
+            changed |= ImGui::Checkbox("Rain enabled", &rain.enabled);
+            if (ImGui::Button("Drizzle")) { rain.enabled = true; rain.intensity = .18F; changed = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Downpour")) { rain.enabled = true; rain.intensity = 1; changed = true; }
+            changed |= ImGui::SliderFloat("Rain intensity", &rain.intensity, 0, 1, "%.2f", clamp);
+            changed |= ImGui::DragFloat("Drop speed", &rain.fall_speed, .1F, 1, 20, "%.1f m/s", clamp);
+            changed |= ImGui::SliderFloat("Surface splashes", &rain.splashes, 0, 1, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Rain volume", &rain.volume, 0, 1, "%.2f", clamp);
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Share of cloud formations with individual variations.");
-        float amount = c.variation_amount * 100.0F;
-        if (ImGui::SliderFloat("Variation range", &amount, 0, 100, "+/- %.0f%%", clamp)) {
-            c.variation_amount = amount * 0.01F;
-            changed = true;
+        if (channels.snow) {
+            ImGui::SeparatorText("Snow");
+            auto& snow = weather.snow;
+            changed |= ImGui::Checkbox("Snowfall enabled", &snow.enabled);
+            if (ImGui::Button("Flurries")) { snow = {true, 0.3F, 0.0F}; changed = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Blizzard")) { snow = {true, 1.0F, 1.0F}; changed = true; }
+            changed |= ImGui::SliderFloat("Snowfall intensity", &snow.intensity, 0, 1, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Blowing snow", &snow.blizzard, 0, 1, "%.2f", clamp);
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Varies width, thickness, height and density around their base values.");
-        changed |= ImGui::DragFloat("Base altitude", &c.base_height, 2, -10000, 20000, "%.0f m", clamp);
-        changed |= ImGui::DragFloat("Layer thickness", &c.thickness, 2, 10, 10000, "%.0f m", clamp);
-        changed |= ImGui::SliderFloat("Wind heading", &c.wind_direction, 0, 360, "%.0f deg", clamp);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("0 degrees moves toward +X, 90 toward +Z.");
-        changed |= ImGui::DragFloat("Wind speed", &c.wind_speed, 0.25F, 0, 200, "%.1f m/s", clamp);
-        changed |= ImGui::SliderFloat("Shadow strength", &c.shadow_strength, 0, 1, "%.2f", clamp);
-        ImGui::SeparatorText("Rain front and thunderstorm");
-        auto& storm = weather.storm;
-        if (ImGui::Button("Rain front")) {
-            c.enabled = true; c.coverage = 0.70F; c.density = 1.1F; storm.rain_buildup = 0.90F;
-            storm.enabled = false; renderer.thunderstorm().set_override(std::nullopt); changed = true;
-        }
-        changed |= ImGui::SliderFloat("Rain buildup", &storm.rain_buildup, 0, 1, "%.2f", clamp);
-        if (!renderer.thunderstorm().available()) ImGui::TextDisabled("Lightning requires the Storm plugin");
-        ImGui::BeginDisabled(!renderer.thunderstorm().available());
-        if (ImGui::Button("Thunderstorm")) {
-            weather.sea_state = 1.0F;
-            c.enabled = true; c.coverage = 0.82F; c.density = 1.3F; storm.rain_buildup = 1.0F;
-            storm.enabled = true; renderer.thunderstorm().set_override(std::nullopt); changed = true;
-        }
-        if (ImGui::Checkbox("Storm enabled in scene", &storm.enabled)) {
-            if (storm.enabled) weather.sea_state = 1.0F;
-            renderer.thunderstorm().set_override(std::nullopt); changed = true;
-        }
-        changed |= ImGui::DragFloat("Discharge interval", &storm.interval_seconds, 0.2F, 2, 120, "%.1f s", clamp);
-        changed |= ImGui::SliderFloat("Cloud flash strength", &storm.flash_strength, 0, 1, "%.2f", clamp);
-        changed |= ImGui::SliderFloat("Thunder volume", &storm.thunder_volume, 0, 1, "%.2f", clamp);
-        changed |= ImGui::DragFloat("Thunder duration", &storm.thunder_duration, 0.1F, 0.5F, 15, "%.1f s", clamp);
-        ImGui::BeginDisabled(!c.enabled || c.coverage <= 0 || c.density <= 0 || renderer.thunderstorm().running());
-        if (ImGui::Button("Start simulation")) {
-            if (play_state_ == EditorPlayState::edit) set_weather_preview(true, renderer);
-            renderer.thunderstorm().set_override(true);
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Stop simulation")) renderer.thunderstorm().set_override(false);
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", renderer.thunderstorm().running() ? "Running" : "Stopped");
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
-        ImGui::SeparatorText("Rain");
-        if (!channels.rain) ImGui::TextDisabled("Requires the Rain plugin");
-        ImGui::BeginDisabled(!channels.rain);
-        auto& rain = weather.rain;
-        changed |= ImGui::Checkbox("Rain enabled", &rain.enabled);
-        if (ImGui::Button("Drizzle")) { rain.enabled = true; rain.intensity = .18F; changed = true; }
-        ImGui::SameLine();
-        if (ImGui::Button("Downpour")) { rain.enabled = true; rain.intensity = 1; changed = true; }
-        changed |= ImGui::SliderFloat("Rain intensity", &rain.intensity, 0, 1, "%.2f", clamp);
-        changed |= ImGui::DragFloat("Drop speed", &rain.fall_speed, .1F, 1, 20, "%.1f m/s", clamp);
-        changed |= ImGui::SliderFloat("Surface splashes", &rain.splashes, 0, 1, "%.2f", clamp);
-        changed |= ImGui::SliderFloat("Rain volume", &rain.volume, 0, 1, "%.2f", clamp);
-        ImGui::EndDisabled();
-        ImGui::SeparatorText("Snow");
-        if (!channels.snow) ImGui::TextDisabled("Requires the Snow plugin");
-        ImGui::BeginDisabled(!channels.snow);
-        auto& snow = weather.snow;
-        changed |= ImGui::Checkbox("Snowfall enabled", &snow.enabled);
-        if (ImGui::Button("Flurries")) { snow = {true, 0.3F, 0.0F}; changed = true; }
-        ImGui::SameLine();
-        if (ImGui::Button("Blizzard")) { snow = {true, 1.0F, 1.0F}; changed = true; }
-        changed |= ImGui::SliderFloat("Snowfall intensity", &snow.intensity, 0, 1, "%.2f", clamp);
-        changed |= ImGui::SliderFloat("Blowing snow", &snow.blizzard, 0, 1, "%.2f", clamp);
-        ImGui::EndDisabled();
         ImGui::EndDisabled();
         ImGui::Separator();
-        if (workspace_section("Deformable snow surface", workspace_.snow)) {
+        if (channels.snow && workspace_section("Deformable snow surface", workspace_.snow)) {
             field_changed |= ImGui::Checkbox("Snow on ground", &field.enabled);
             field_changed |= ImGui::DragFloat3("Bed center", field.center.data(), 0.05F, -100000, 100000, "%.2f m", clamp);
             field_changed |= ImGui::DragFloat2("Field size (XZ)", field.size.data(), 0.1F, 2, 32, "%.2f m", clamp);
             field_changed |= ImGui::DragFloat("Powder depth", &field.depth, 0.005F, 0.02F, 1, "%.3f m", clamp);
         }
         changed |= ImGui::DragFloat("Transition", &weather.transition_seconds, 0.1F, 0, 86400, "%.1f s", clamp);
-        if (!renderer.fog_supported()) ImGui::TextWrapped("Clouds require sampled scene depth and HDR blending.");
+        if ((channels.clouds || channels.rain || channels.snow) && !renderer.fog_supported())
+            ImGui::TextWrapped("Clouds and precipitation require sampled scene depth and HDR blending.");
         if (clock_changed && !lighting.dynamic) {
             lighting.dynamic = true;
             clock_changed = true;
@@ -13370,7 +13383,7 @@ void EditorUi::build_performance(
                         ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoRoundToFormat)) {
         static_cast<void>(renderer.set_lod_fade(renderer.lod_fade_pattern(), lod_fade_seconds));
     }
-    bool lighting_changed = ImGui::Checkbox("Dynamic day and night", &lighting.dynamic);
+    bool lighting_changed = ImGui::Checkbox(renderer.weather().available() ? "Dynamic day and night" : "Sun lighting", &lighting.dynamic);
     lighting_changed |= ImGui::Checkbox("Cache individual shadow cascades", &lighting.cascade_cache);
     ImGui::Text("Shadow depth: %s (%s filter; startup setting)",
                 renderer.shadow_depth_format().data(), renderer.shadow_linear_filter() ? "linear" : "nearest");
@@ -13394,7 +13407,15 @@ void EditorUi::build_performance(
     if (lighting.dynamic)
         ImGui::TextDisabled("4 cascades, %u x %u each", lighting.shadow_resolution / 2,
                             lighting.shadow_resolution / 2);
-    if (ImGui::Button("Weather and time of day")) workspace_.panels.weather = true;
+    if (renderer.weather().available()) {
+        if (ImGui::Button("Weather and time of day")) workspace_.panels.weather = true;
+    } else if (lighting.dynamic) {
+        float hour = static_cast<float>(lighting.hour);
+        if (ImGui::SliderFloat("Sun hour", &hour, 0, 23.999F, "%.2f h", ImGuiSliderFlags_AlwaysClamp)) {
+            lighting.hour = hour;
+            lighting_changed = true;
+        }
+    }
     lighting_changed |=
         ImGui::SliderFloat("Sky light intensity", &lighting.sky_intensity, 0, 8, "%.2f");
     if (lighting.dynamic) {
