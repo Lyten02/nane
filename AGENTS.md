@@ -80,6 +80,8 @@ Keep original Unreal content in its Unreal project. Keep lightweight game-specif
 
 Record initial workspace and build output state. Check version-control status and diff when a repository exists. Preserve other people's edits. Inspect ignored and untracked data before cleanup. Use try/finally for temporary output, stop owned processes, close files, preserve requested deliverables and remove only verified task-owned paths. Treat junctions and symlinks as links and verify their resolved destinations before any recursive operation. Avoid bulk Git cleanup. Preserve local assets and projects. Review the final root, touched build tree, bin and temp directory, and report any locked artifact by exact path. Commits and pushes require an explicit request.
 
+Every agent MUST permanently remove its own verified temporary files without sending them to the Recycle Bin or Trash. This includes trial Ship packages, copied projects, test fixtures, release staging, comparison runs and temporary WSL builds. Clean up on success and failure, and finish interrupted cleanup when resuming. Verify that the owned paths are gone. Retry transient locks and report any remaining path and error. Never empty the user's Recycle Bin or Trash as part of routine cleanup. Preserve shared caches, normal build trees and requested deliverables.
+
 ## Completion
 
 Review memory lifetime, thread ownership and GPU synchronization. Build the affected Windows configurations, run CTest, relevant validation, sanitizer and analyzer checks, and controlled A/B measurements for performance changes. Verify documentation and controls through their public entry points. Inspect the final changes and report results, limits and unverified gates.

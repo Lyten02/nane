@@ -27,13 +27,15 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -45,31 +47,50 @@
 
 namespace {
 
-class ScopedTempDir final {
-public:
-    ScopedTempDir() {
-        const auto stamp =
-            std::chrono::steady_clock::now().time_since_epoch().count();
-        path_ = std::filesystem::temp_directory_path() /
-                ("nane_project_tests_" + std::to_string(stamp));
-        std::filesystem::create_directories(path_);
+void run_with_temp_dir(void (*test)(const std::filesystem::path&)) {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = fs::temp_directory_path() / ("nane_project_tests_" + std::to_string(stamp));
+    if (!fs::create_directory(path)) {
+        throw fs::filesystem_error("Test directory already exists", path,
+                                   std::make_error_code(std::errc::file_exists));
     }
 
-    ~ScopedTempDir() noexcept {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
+    // Unwind the test's local handles before removing the fixture, even on assertion failure.
+    std::exception_ptr failure;
+    try {
+        test(path);
+    } catch (...) {
+        failure = std::current_exception();
     }
 
-    ScopedTempDir(const ScopedTempDir&) = delete;
-    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
-
-    [[nodiscard]] const std::filesystem::path& path() const noexcept {
-        return path_;
+    std::error_code ec;
+    constexpr int max_retries = 8;
+    for (int attempt = 0;; ++attempt) {
+        fs::remove_all(path, ec);
+        if (!ec) {
+            const bool remains = fs::exists(path, ec);
+            if (!ec && !remains) {
+                break;
+            }
+            if (remains) {
+                throw fs::filesystem_error("Test directory recreated during cleanup", path,
+                                           std::make_error_code(std::errc::file_exists));
+            }
+        }
+        // A Windows tool may briefly retain an inherited build log handle.
+        if (attempt == max_retries) {
+            throw fs::filesystem_error(
+                "Cannot clean test directory (" + std::string(ec.category().name()) +
+                    " " + std::to_string(ec.value()) + ")",
+                path, ec);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10 << attempt));
     }
-
-private:
-    std::filesystem::path path_{};
-};
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
 
 void require_true(
     const bool condition,
@@ -82,7 +103,7 @@ void require_true(
             std::cerr << " (" << detail << ")";
         }
         std::cerr << '\n';
-        std::exit(1);
+        throw std::runtime_error("Project test assertion failed");
     }
 }
 
@@ -90,7 +111,7 @@ void require_true(
 #define REQUIRE_MSG(cond, msg) require_true((cond), #cond, __LINE__, (msg))
 
 #ifdef _WIN32
-void test_project_plugins() {
+void test_project_plugins(const std::filesystem::path& dir) {
     using namespace nane::plugins;
     REQUIRE(compatible("1.10.1", ">=1.9.9 <2.0.0"));
     REQUIRE(!compatible("1.10.1", "1.10.0"));
@@ -103,8 +124,6 @@ void test_project_plugins() {
     REQUIRE(rejected([] { compatible("1.0.0", ">="); }));
     REQUIRE(rejected([] { check_id("../invalid"); }));
     REQUIRE(rejected([] { check_digest("not-a-commit", 40); }));
-    ScopedTempDir temp;
-    const auto& dir = temp.path();
     const auto package = Json{{"engine","1.2.3"},{"version","1.0.0"},{"direct",false},
                               {"enabled",false},{"dependencies",Json::array()}};
     const auto dep = [](const char* id) { return Json{{"id",id},{"version","1.0.0"}}; };
@@ -177,8 +196,7 @@ void test_default_project_locations() {
 #endif
 }
 
-void test_standard_template_creation_and_assets() {
-    const ScopedTempDir temp;
+void test_standard_template_creation_and_assets(const std::filesystem::path& temp) {
     nane::CreateProjectResult created{};
     std::string error;
     REQUIRE_MSG(
@@ -186,7 +204,7 @@ void test_standard_template_creation_and_assets() {
             nane::CreateProjectOptions{
                 .name = "Standard Template Check",
                 .description = "Starter project verification",
-                .parent_directory = temp.path(),
+                .parent_directory = temp,
                 .folder_name = {},
                 .template_kind = nane::ProjectTemplateKind::standard,
                 .bundle_runtime = false,
@@ -274,16 +292,15 @@ void test_standard_template_creation_and_assets() {
     REQUIRE(!nane::create_project_on_disk(
         nane::CreateProjectOptions{
             .name = "Standard Template Check",
-            .parent_directory = temp.path(),
+            .parent_directory = temp,
             .template_kind = nane::ProjectTemplateKind::standard,
         },
         duplicate,
         error));
 }
 
-void test_empty_template_and_registry_lifecycle() {
-    const ScopedTempDir temp;
-    const std::filesystem::path projects_dir = temp.path() / "projects";
+void test_empty_template_and_registry_lifecycle(const std::filesystem::path& temp) {
+    const std::filesystem::path projects_dir = temp / "projects";
     const std::filesystem::path registry_file =
         projects_dir / nane::project_registry_filename;
 
@@ -358,7 +375,7 @@ void test_empty_template_and_registry_lifecycle() {
 
     // Invalid explicit project path must fail without falling back.
     const auto invalid_resolved = nane::find_runtime_asset_root(
-        (temp.path() / "does_not_exist").string());
+        (temp / "does_not_exist").string());
     REQUIRE(!invalid_resolved.has_value());
 
     // Removing from registry preserves files on disk.
@@ -424,7 +441,7 @@ void write_text_file(
     return bytes;
 }
 
-void test_icon_generation_conversion_and_pe_patching() {
+void test_icon_generation_conversion_and_pe_patching(const std::filesystem::path& temp) {
     std::string error;
     constexpr std::array<nane::BuiltinIconKind, 7U> kinds{{
         nane::BuiltinIconKind::engine,
@@ -475,8 +492,7 @@ void test_icon_generation_conversion_and_pe_patching() {
     const nane::PngEncodeResult png = nane::encode_png_rgba(custom_rgba, w, h);
     REQUIRE_MSG(static_cast<bool>(png), png.error);
 
-    const ScopedTempDir temp;
-    const std::filesystem::path custom_png_path = temp.path() / "custom.png";
+    const std::filesystem::path custom_png_path = temp / "custom.png";
     write_bytes_file(custom_png_path, png.bytes);
 
     std::vector<std::uint8_t> custom_ico_bytes;
@@ -497,7 +513,7 @@ void test_icon_generation_conversion_and_pe_patching() {
         nullptr, self_buf.data(), static_cast<DWORD>(self_buf.size()));
     REQUIRE(len > 0U && len < self_buf.size());
     const std::filesystem::path self_exe(self_buf.data());
-    const std::filesystem::path dummy_exe = temp.path() / "dummy_game.exe";
+    const std::filesystem::path dummy_exe = temp / "dummy_game.exe";
     std::filesystem::copy_file(
         self_exe, dummy_exe, std::filesystem::copy_options::overwrite_existing);
 
@@ -512,12 +528,11 @@ void test_icon_generation_conversion_and_pe_patching() {
 #endif
 }
 
-void test_shipping_runtime_content_and_rollback() {
-    const ScopedTempDir temp;
+void test_shipping_runtime_content_and_rollback(const std::filesystem::path& temp) {
     nane::CreateProjectResult created;
     std::string error;
     REQUIRE_MSG(nane::create_project_on_disk(nane::CreateProjectOptions{
-        .name = "Shipping Test", .parent_directory = temp.path(),
+        .name = "Shipping Test", .parent_directory = temp,
         .bundle_runtime = false}, created, error), error);
     const auto project = created.project_directory;
     write_text_file(project / "game/private.cpp", "private source code");
@@ -551,7 +566,7 @@ void test_shipping_runtime_content_and_rollback() {
         wav.close();
         REQUIRE(wav.good());
     }
-    const auto destination = temp.path() / std::filesystem::path(u8"finished game \u2605") / "game";
+    const auto destination = temp / std::filesystem::path(u8"finished game \u2605") / "game";
     nane::ShipProjectResult shipped;
     const auto manifest_path = project / nane::project_manifest_filename;
     nane::ProjectManifest manifest;
@@ -648,16 +663,16 @@ void test_shipping_runtime_content_and_rollback() {
     REQUIRE(!nane::ship_project(project, project / "export", shipped, error));
     REQUIRE(!std::filesystem::exists(project / "export"));
     write_text_file(project / "assets/starter/flat_plane/textures/grid_floor.png", "invalid image");
-    const auto failed = temp.path() / "failed_export";
+    const auto failed = temp / "failed_export";
     REQUIRE(!nane::ship_project(project, failed, shipped, error));
     REQUIRE(error.find("Texture cook failed") != std::string::npos);
     REQUIRE(!std::filesystem::exists(failed));
     write_text_file(project / "assets/config/cast.json", "\"scalar\"");
-    const auto invalid_config = temp.path() / "invalid_config_export";
+    const auto invalid_config = temp / "invalid_config_export";
     REQUIRE(!nane::ship_project(project, invalid_config, shipped, error));
     REQUIRE(error.find("Invalid shipping metadata") != std::string::npos);
     REQUIRE(!std::filesystem::exists(invalid_config));
-    for (const auto& entry : std::filesystem::directory_iterator(temp.path())) {
+    for (const auto& entry : std::filesystem::directory_iterator(temp)) {
         REQUIRE(entry.path().filename().string().find(".shipping-") == std::string::npos);
     }
 }
@@ -814,13 +829,12 @@ void write_test_triangle_model(
     write_text_file(pkg / (std::string(model_name) + ".naneasset.json"), model_json.dump(2));
 }
 
-void test_shipping_prebaked_lod_pruning_and_skinned_v1() {
-    const ScopedTempDir temp;
+void test_shipping_prebaked_lod_pruning_and_skinned_v1(const std::filesystem::path& temp) {
     nane::CreateProjectResult created;
     std::string error;
     REQUIRE_MSG(nane::create_project_on_disk(nane::CreateProjectOptions{
         .name = "LOD Pruning Ship",
-        .parent_directory = temp.path(),
+        .parent_directory = temp,
         .bundle_runtime = false,
     }, created, error), error);
 
@@ -852,7 +866,7 @@ void test_shipping_prebaked_lod_pruning_and_skinned_v1() {
     REQUIRE_MSG(nane::save_prefab_file(
         prefab_doc, lod2_node, assets_dir, "prefabs/lod2_prop.naneprefab.json", error), error);
 
-    const std::filesystem::path destination = temp.path() / "shipped_lod_game";
+    const std::filesystem::path destination = temp / "shipped_lod_game";
     nane::ShipProjectResult shipped;
     REQUIRE_MSG(nane::ship_project(created.project_directory, destination, shipped, error), error);
 
@@ -903,9 +917,8 @@ void test_shipping_prebaked_lod_pruning_and_skinned_v1() {
     nane::invalidate_asset_pak_cache(shipped_assets);
 }
 
-void test_project_bundle_and_icon_workflow() {
-    const ScopedTempDir temp;
-    const std::filesystem::path projects_dir = temp.path() / "projects";
+void test_project_bundle_and_icon_workflow(const std::filesystem::path& temp) {
+    const std::filesystem::path projects_dir = temp / "projects";
     nane::CreateProjectResult created{};
     std::string error;
     REQUIRE_MSG(
@@ -926,7 +939,7 @@ void test_project_bundle_and_icon_workflow() {
     const DWORD len = GetModuleFileNameW(
         nullptr, self_buf.data(), static_cast<DWORD>(self_buf.size()));
     REQUIRE(len > 0U && len < self_buf.size());
-    const std::filesystem::path fake_bin = temp.path() / "fake_bin";
+    const std::filesystem::path fake_bin = temp / "fake_bin";
     std::filesystem::create_directories(fake_bin);
     const std::filesystem::path fake_engine_exe = fake_bin / "nane.exe";
     std::filesystem::copy_file(
@@ -1032,7 +1045,7 @@ void test_project_bundle_and_icon_workflow() {
     }
     const nane::PngEncodeResult red_png = nane::encode_png_rgba(red_rgba, 32U, 32U);
     REQUIRE_MSG(static_cast<bool>(red_png), red_png.error);
-    const std::filesystem::path red_png_path = temp.path() / "red_icon.png";
+    const std::filesystem::path red_png_path = temp / "red_icon.png";
     write_bytes_file(red_png_path, red_png.bytes);
 
     REQUIRE_MSG(
@@ -1056,14 +1069,13 @@ void test_project_bundle_and_icon_workflow() {
 #endif
 }
 
-void test_cpp_module_project_and_manifest_round_trip() {
+void test_cpp_module_project_and_manifest_round_trip(const std::filesystem::path& temp) {
     REQUIRE(nane::valid_project_module_relative_path("bin/demo_game.dll"));
     REQUIRE(!nane::valid_project_module_relative_path(""));
     REQUIRE(!nane::valid_project_module_relative_path("../evil.dll"));
     REQUIRE(!nane::valid_project_module_relative_path("C:/evil.dll"));
     REQUIRE(!nane::valid_project_module_relative_path("bin/evil.exe"));
 
-    const ScopedTempDir temp;
     nane::CreateProjectResult created{};
     std::string error;
     REQUIRE_MSG(
@@ -1071,7 +1083,7 @@ void test_cpp_module_project_and_manifest_round_trip() {
             nane::CreateProjectOptions{
                 .name = "My Cpp Game",
                 .description = "Standalone C++ DLL module template",
-                .parent_directory = temp.path() / "projects",
+                .parent_directory = temp / "projects",
                 .template_kind = nane::ProjectTemplateKind::cpp_module,
                 .bundle_runtime = false,
             },
@@ -1246,27 +1258,26 @@ void test_cpp_module_project_and_manifest_round_trip() {
 #endif
 }
 
-void test_game_module_loader_hardening() {
+void test_game_module_loader_hardening(const std::filesystem::path& temp) {
     REQUIRE(nane::nane_game_module_api_version == 2U);
     REQUIRE(nane::nane_current_module_abi_stamp() != 0U);
 
-    ScopedTempDir temp;
     nane::SceneDocument scene;
     nane::GameplaySession session;
     nane::LoadedGameModule mod;
     const nane::GameModuleHostContext host{
-        .project_root = &temp.path(),
-        .asset_root = &temp.path(),
+        .project_root = &temp,
+        .asset_root = &temp,
         .scene = &scene,
         .session = &session,
     };
 
     std::string error;
-    REQUIRE(!mod.load(temp.path() / "does_not_exist_game.dll", host, false, error));
+    REQUIRE(!mod.load(temp / "does_not_exist_game.dll", host, false, error));
     REQUIRE(!mod.is_loaded());
     REQUIRE(!error.empty());
 
-    const std::filesystem::path dir_path = temp.path() / "not_a_regular_dll";
+    const std::filesystem::path dir_path = temp / "not_a_regular_dll";
     std::filesystem::create_directories(dir_path);
     error.clear();
     REQUIRE(!mod.load(dir_path, host, true, error));
@@ -1276,21 +1287,24 @@ void test_game_module_loader_hardening() {
 
 } // namespace
 
-int main() {
+int main() try {
 #ifdef _WIN32
-    test_project_plugins();
+    run_with_temp_dir(test_project_plugins);
 #endif
     test_default_project_locations();
     test_slug_and_scene_path_validation();
-    test_standard_template_creation_and_assets();
-    test_empty_template_and_registry_lifecycle();
+    run_with_temp_dir(test_standard_template_creation_and_assets);
+    run_with_temp_dir(test_empty_template_and_registry_lifecycle);
     test_cli_project_option();
-    test_icon_generation_conversion_and_pe_patching();
-    test_project_bundle_and_icon_workflow();
-    test_shipping_runtime_content_and_rollback();
-    test_shipping_prebaked_lod_pruning_and_skinned_v1();
-    test_cpp_module_project_and_manifest_round_trip();
-    test_game_module_loader_hardening();
+    run_with_temp_dir(test_icon_generation_conversion_and_pe_patching);
+    run_with_temp_dir(test_project_bundle_and_icon_workflow);
+    run_with_temp_dir(test_shipping_runtime_content_and_rollback);
+    run_with_temp_dir(test_shipping_prebaked_lod_pruning_and_skinned_v1);
+    run_with_temp_dir(test_cpp_module_project_and_manifest_round_trip);
+    run_with_temp_dir(test_game_module_loader_hardening);
     std::cout << "All project system tests passed.\n";
     return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }
