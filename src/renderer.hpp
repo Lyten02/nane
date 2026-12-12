@@ -197,6 +197,7 @@ public:
     [[nodiscard]] const FogSettings& fog_settings() const noexcept;
     [[nodiscard]] bool bloom_enabled() const noexcept;
     [[nodiscard]] bool set_bloom_enabled(bool enabled) noexcept;
+    void bind_project_services(NaneServices services) noexcept;
     void reset_weather(const WeatherSettings& weather) noexcept;
     void set_weather_paused(bool paused) noexcept;
     Thunderstorm& thunderstorm() noexcept;

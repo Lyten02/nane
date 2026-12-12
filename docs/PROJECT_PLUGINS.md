@@ -3,7 +3,34 @@
 Select **Plugins...** in a project's Launcher inspector or **File → Project plugins...** in the editor.
 Launch the updated Launcher once to make its built-in registry available to a standalone editor.
 Select an engine build that includes `bin/nane-plugin-host.json` and `bin/nane_plugin.h`.
-Use Nane 0.1.6 and Launcher 0.1.3 or later. Hello v1.1.0 supports this engine release.
+Use [Nane 0.1.8](https://github.com/nan-engine/nane/releases/tag/0.1.8) and
+[Launcher 0.1.5](https://github.com/nan-engine/nane-launcher/releases/tag/0.1.5) for services and binary import.
+Legacy v1 plugins such as Hello still work.
+
+## Install prebuilt DLLs
+
+1. Download the [Windows x64 bundle or an individual release](https://github.com/nan-engine/nane-plugins).
+   Each ZIP includes its dependencies. Extract it to a separate directory, keeping `.nane` and `nane.plugins.json` together.
+2. Select **+ Add plugin → Prebuilt DLLs**, enter the extracted folder and click **Import package**.
+   The manager checks engine constraints and DLL hashes before updating the project lock. These checks
+   detect file mismatches. Verify the origin of the archive before trusting native code.
+3. **Enable** only the features you need. Dependencies activate automatically. Reopen the project.
+   Ship copies just the active graph. The running host holds the old DLLs until restart.
+
+For example, install only Rain and its dependency from the full bundle, then enable Rain after review.
+
+```bat
+nane_launcher.exe --plugins "C:\Games\MyProject" import --directory "C:\Downloads\plugins" --id rain
+nane_launcher.exe --plugins "C:\Games\MyProject" enable --id rain --trust
+```
+
+Omit `--id` during import to install the entire archive. New entries start disabled.
+To migrate an existing project with all environment features, enable `storm`, `rain`, `snow`,
+`scatter` and `landscape`. These pull in `clouds`, `weather` and `vegetation`. Enable `jolt` if
+your game uses simulation worlds or hair guides. Rebuild native game modules against SDK 0.1.8.
+The [engine boundary table](ENGINE_MODULES.md#project-services) covers behavior without DLLs.
+
+## Install from source
 
 1. Click **+ Add plugin**. Pick **Hello** or paste an HTTPS Git URL.
 2. Click **Find versions** to list stable tags, newest first. Leave the version blank for the latest stable
@@ -62,12 +89,75 @@ Use the dependency directory for shared headers. The host manages dependency lif
 plugin must be self-contained apart from the host and system libraries. Additional runtime files
 and arbitrary DLL import chains are not packaged.
 
-Export `nane_plugin_v1` and return a static `NanePluginV1` whose ID and version match the manifest.
+For a legacy frame extension, export `nane_plugin_v1` and return a static `NanePluginV1` whose ID and version match the manifest.
 The host verifies DLL SHA-256 and the exported contract. Callbacks are optional and must never throw.
 The host and frame services are borrowed from successful start through stop. The C header works without
 linking the engine. Access to native C++ frame services requires a matching SDK, build configuration and ABI.
 Frame callbacks follow the [frame extension contract](ENGINE_MODULES.md#rendering-and-extensions).
 Avoid per-frame logging, allocations and filesystem access.
+
+## Service providers and extensions
+
+Use [nane_services.h](../src/nane_services.h) and define `NANE_PLUGIN_IMPLEMENTATION` in one
+translation unit. Export `nane_plugin_v2` with a static descriptor matching the manifest. Each
+service has a name, interface version, byte size and immutable function table. The host prefers
+v2, rejects duplicate name/version pairs and publishes the tables only after successful startup.
+A plugin may expose up to 64 tables. A failed `start` must release its own partial state.
+Previously started plugins receive `stop` in reverse dependency order.
+
+Use `nane_service<T>(host->services, name, version)` to request a compatible table or `nullptr`.
+Declare a dependency on each plugin whose services you retain. During startup only earlier providers
+are visible. Use `services.at(services.context, index)` until null for discovery after startup.
+All observers expire on unload. Release instances through their creating DLL before then.
+Keep callbacks exception-free, respect the calling thread and avoid per-frame allocations and I/O.
+Generation callbacks can run on an import worker. For C++ tables such as weather, use the matching
+SDK headers and ABI. The C service registry itself requires no engine import library.
+
+### Replace physics
+
+Publish `NanePhysicsV1` under `NANE_PHYSICS_SERVICE` from [nane_physics.h](../src/nane_physics.h).
+Implement worlds, boxes, balls, launch, stepping and position queries. Cloth functions are an optional
+pair. Hair is a separate `NaneHairV1` service. See the [alternative provider](../tests/provider_fixture.cpp)
+and [Jolt implementation](https://github.com/nan-engine/nane-plugin-jolt). Use a new manifest ID, disable
+the existing provider and enable yours. Consumers that pin a specific package in their manifests must
+update those dependencies. Game modules can use the same [wrapper](../src/physics_simulation.hpp)
+with either implementation.
+
+```cpp
+bool check_world(const nane::GameModuleHostContext& host) {
+    nane::PhysicsSimulation world(host.services);
+    if (!world) return false;
+    const auto ball = world.add_ball({0, 10, 0}, .2f, {});
+    NaneVector3 position{};
+    return ball != world.invalid && world.advance(1.f / 60.f) && world.position(ball, position);
+}
+```
+
+### Extend weather
+
+Start from [Rain](https://github.com/nan-engine/nane-plugin-rain) and keep its Weather dependency.
+To replace Rain, implement `WeatherChannelV1` under `nane.weather.rain` and disable the original Rain.
+To add behavior alongside existing channels, give the package a unique ID such as `calm` and use
+the following source with manifest version `1.0.0`. Weather discovers named modifiers once and
+applies them in graph order to a copy of the target settings before blending.
+
+```cpp
+#define NANE_PLUGIN_IMPLEMENTATION
+#include "nane_weather.hpp"
+
+extern "C" const NanePluginV2* nane_plugin_v2() {
+    static const nane::WeatherModifierV1 modifier{
+        [](nane::WeatherSettings& settings) noexcept { settings.sea_state = 0.f; }
+    };
+    static const NaneService service{"nane.weather.modifier.calm", 1, sizeof(modifier), &modifier};
+    static const NanePluginV2 plugin{sizeof(NanePluginV2), "calm", "1.0.0", 1, &service};
+    return &plugin;
+}
+```
+
+The other contracts are [weather and storm](../src/nane_weather.hpp),
+[vegetation and scatter](../src/nane_vegetation.h) and [landscape](../src/nane_landscape.h).
+A new shader, rendering pass or editor panel still needs a corresponding host integration.
 
 ## Project files and automation
 

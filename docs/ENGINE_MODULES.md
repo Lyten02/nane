@@ -16,6 +16,25 @@ Each `NANE_MODULE_<NAME>` CMake option accepts `builtin`, `OFF`, or a directory 
 
 With audio output disabled, hosts can still read audio assets. To build a simulation-only host, enable gameplay and set `NANE_RENDER_PROVIDER=OFF`. Run `nane_headless.exe --project <game> --ticks 120` to advance it by 120 fixed steps of 1/60 second.
 
+## Project services
+
+Windows x64 projects select [native DLLs](PROJECT_PLUGINS.md) independently of the build-time options.
+The core owns serialized scene data, editor controls, asset formats, GPU resources, draw submission,
+Vulkan passes and shaders including mesh shaders. Service implementations live in the
+[plugin repositories](https://github.com/nan-engine/nane-plugins). A project with no active packages
+starts without loading any project DLLs.
+
+| Domain | Optional services | What remains available without them |
+| --- | --- | --- |
+| Physics | Jolt implements simulation worlds, pinned cloth and hair through `nane.physics` and `nane.hair` | Scene collision, queries, character movement and the built-in `PhysicsWorld` remain independent. |
+| Weather | Weather advances time and blends settings. Clouds, Rain and Snow are independent channels. Storm depends on Clouds. | Fixed lighting, ocean rendering, saved settings and surface geometry remain. The day cycle stops and absent atmospheric effects are inactive. The host handles GPU effects and audio output. |
+| Vegetation | Vegetation supplies wind and animation parameters. Scatter depends on Vegetation and computes transforms for seeded layers and patches. | Existing meshes, asset and preset formats, masks and draw paths remain. Procedural layers keep their data and produce no new instances without Scatter. |
+| Landscape | Landscape generates mountain heights, overview colors and detail texture. | Cooked landscapes, heightfield collision, PNG import, asset cooking and the Landscape panel remain. |
+
+For command-line generation use `nane_open_level --plugins <project> --assets <project>/assets --name <level>`
+with Landscape enabled. The project directory supplies the plugin lock and binaries. Generated content
+can subsequently ship without the generator.
+
 ## Rendering and extensions
 
 For Git-based project packages and per-project activation in the Windows Launcher and editor,

@@ -36,7 +36,7 @@ struct EditorWindowDeleter {
 
 class EditorApplication final {
 public:
-    EditorApplication() = default;
+    EditorApplication();
     ~EditorApplication();
 
     EditorApplication(const EditorApplication&) = delete;
@@ -76,6 +76,7 @@ private:
         std::string_view relative_path = "saves/quicksave.nanesave.json");
 
     std::unique_ptr<SDL_Window, EditorWindowDeleter> window_{};
+    std::unique_ptr<FramePlugins> plugins_;
     Renderer renderer_{};
     SublevelStreaming sublevels_{};
     AudioEngine audio_engine_{};

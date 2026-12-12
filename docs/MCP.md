@@ -28,6 +28,7 @@ The editor also accepts `{"action":"open"}` to display the panel.
 | --- | --- |
 | `{"action":"list"}` | Return the engine, registry, locked packages and active dependency order for the next start |
 | `{"action":"versions","id":"hello"}` | List stable Git tags. A custom HTTPS `url` can replace the registry ID |
+| `{"action":"import","directory":"C:\\Downloads\\plugins","id":"rain"}` | Import DLLs and dependencies from an extracted ZIP. Omit id for all packages. New entries start disabled |
 | `{"action":"add","url":"https://github.com/nan-engine/nane-plugin-hello","version":"1.1.0"}` | Resolve a disabled package and its dependencies |
 | `{"action":"update","id":"hello"}` | Select latest stable or set `version` to a specific tag or `branch:main` |
 | `{"action":"pull","id":"hello"}` | Refresh the tracked ref |

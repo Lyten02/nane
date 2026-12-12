@@ -8,6 +8,11 @@ Open [nane Launcher](https://github.com/nan-engine/nane-launcher) to install an 
 
 In launcher 0.1.2 or later, choose **Engines and studios → Prebuilt release → Refresh releases**, select a version and click **Download and use**. The same Windows x64 and Linux x86-64 ZIPs are available from [GitHub Releases](https://github.com/nan-engine/nane/releases). Extract the complete ZIP and start the editor from `bin`. The editor and runtime require a Vulkan 1.3 driver.
 
+Windows x64 users can install [Jolt, weather, vegetation and landscape DLLs](https://github.com/nan-engine/nane-plugins)
+through **File → Project plugins → + Add plugin → Prebuilt DLLs**. Extract the package first, import its
+directory, enable the desired features and reopen the project. Existing projects moving to 0.1.8 need
+to [select providers and rebuild C++ game modules](docs/PROJECT_PLUGINS.md#install-prebuilt-dlls).
+
 For a source installation, use Windows x64, Visual Studio 2022 with Desktop development with C++, CMake and a Vulkan 1.3-capable driver. The configure script locates MSVC and Ninja. It downloads missing pinned build dependencies when needed. Install the Vulkan SDK to compile and validate shaders.
 
 ```bat

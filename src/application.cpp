@@ -75,6 +75,8 @@ void SdlWindowDeleter::operator()(SDL_Window* const window) const noexcept {
     }
 }
 
+Application::Application() = default;
+
 Application::~Application() {
     shutdown();
 }
@@ -111,14 +113,7 @@ int Application::run(const int argc, char** argv) {
         mcp_server_.start();
     }
     set_crash_stage("main_loop");
-    {
-        FramePlugins plugins({scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
-#ifdef _WIN32
-        if (const auto root = find_runtime_asset_root(options_.project_path); root && root->project_owned)
-            plugins.load_project(root->project_root, false);
-#endif
-        main_loop(plugins);
-    }
+    main_loop(*plugins_);
     set_crash_stage("shutdown");
     shutdown();
     return exit_code_;
@@ -218,7 +213,6 @@ void Application::initialize(const CliOptions& options) {
     static_cast<void>(renderer_.set_tone_mapper(
         resolve_scene_tone_mapper(options, scene_.tone_mapper)));
     renderer_.clear_snow_tracks();
-    renderer_.reset_weather(scene_.weather);
     if (!renderer_.set_fog_settings(resolve_scene_fog(options, scene_.fog))) {
         fatal("Invalid fog settings or unsupported sampled depth/HDR blending");
     }
@@ -271,6 +265,14 @@ void Application::initialize(const CliOptions& options) {
             }
         }
     }
+    plugins_ = std::make_unique<FramePlugins>(FramePluginServices{
+        scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
+#ifdef _WIN32
+    if (const auto root = find_runtime_asset_root(options_.project_path); root && root->project_owned)
+        plugins_->load_project(root->project_root, false);
+#endif
+    renderer_.bind_project_services(plugins_->services());
+    renderer_.reset_weather(scene_.weather);
     load_canonical_scene();
     renderer_.set_vegetation_aa(scene_.vegetation_aa);
     if (!gameplay_.active()) {
@@ -373,7 +375,7 @@ void Application::load_canonical_scene() {
         scene_instances_.reserve(max_scene_nodes);
         scene_models_.reserve(max_scene_nodes);
         const auto view = scene_.build_render_view(
-            scene_instances_, scene_models_, scene_lights_);
+            scene_instances_, scene_models_, scene_lights_, plugins_->services());
         if (view.cubes.size() > 1) {
             animated_node_ = view.cube_ids[1];
             const auto &caster = view.cubes[1];
@@ -468,7 +470,7 @@ void Application::load_canonical_scene() {
     scene_instances_.reserve(max_scene_nodes);
     scene_models_.reserve(max_scene_nodes);
     SceneRenderView view =
-        scene_.build_render_view(scene_instances_, scene_models_, scene_lights_);
+        scene_.build_render_view(scene_instances_, scene_models_, scene_lights_, plugins_->services());
     // Cooked collision geometry must exist before the gameplay session samples
     // the spawn surface (especially imported heightfields without a ground plane).
     if (!renderer_.update_editor_scene(view, asset_root->path, error)) {
@@ -477,7 +479,7 @@ void Application::load_canonical_scene() {
     initialize_gameplay(view);
     if (gameplay_.active()) {
         view = scene_.build_render_view(
-            scene_instances_, scene_models_, scene_lights_);
+            scene_instances_, scene_models_, scene_lights_, plugins_->services());
         if (!renderer_.update_editor_scene(view, asset_root->path, error)) {
             fatal(error);
         }
@@ -667,7 +669,7 @@ void Application::bind_game_ui_callbacks() noexcept {
                 if (root) {
                     std::string err;
                     const SceneRenderView view = self->scene_.build_render_view(
-                        self->scene_instances_, self->scene_models_, self->scene_lights_);
+                        self->scene_instances_, self->scene_models_, self->scene_lights_, self->plugins_->services());
                     static_cast<void>(self->renderer_.update_editor_scene(view, root->path, err));
                 }
             } catch (...) {
@@ -749,7 +751,7 @@ void Application::restart_gameplay_session() {
     renderer_.reset_weather(scene_.weather);
     scene_.mark_content_changed();
     SceneRenderView view = scene_.build_render_view(
-        scene_instances_, scene_models_, scene_lights_);
+        scene_instances_, scene_models_, scene_lights_, plugins_->services());
     const auto root = find_runtime_asset_root(options_.project_path);
     if (root) sublevels_.configure(root->path, scene_.sublevels);
     project_keyboard_shortcuts_ = root && root->project_keyboard_shortcuts;
@@ -770,6 +772,7 @@ void Application::restart_gameplay_session() {
             .session = &gameplay_,
             .audio_engine = audio_engine_.initialized() ? &audio_engine_ : nullptr,
             .input_actions = &input_actions_,
+            .services = plugins_->services(),
         };
         if (!loaded_game_module_.load(
                 root->game_module_path, host, false, error)) {
@@ -798,7 +801,7 @@ void Application::restart_gameplay_session() {
         static_cast<void>(gameplay_.localization().set_locale(saved_locale));
     }
     view = scene_.build_render_view(
-        scene_instances_, scene_models_, scene_lights_);
+        scene_instances_, scene_models_, scene_lights_, plugins_->services());
     if (root && !renderer_.update_editor_scene(view, root->path, error)) {
         fatal(error);
     }
@@ -839,6 +842,7 @@ void Application::initialize_gameplay(const SceneRenderView& initial_view) {
             .session = &gameplay_,
             .audio_engine = audio_engine_.initialized() ? &audio_engine_ : nullptr,
             .input_actions = &input_actions_,
+            .services = plugins_->services(),
         };
         if (!loaded_game_module_.load(
                 root->game_module_path, host, false, error)) {
@@ -890,7 +894,7 @@ void Application::set_lighting_room_roof(bool enabled) {
         fatal("Unable to locate runtime assets while updating the lighting test room");
     std::string error;
     const auto view = scene_.build_render_view(
-        scene_instances_, scene_models_, scene_lights_);
+        scene_instances_, scene_models_, scene_lights_, plugins_->services());
     if (!renderer_.update_editor_scene(view, root->path, error))
         fatal(error);
 }
@@ -941,7 +945,7 @@ void Application::service_assets() {
         node.asset_path = options_.stream_asset;
         node.transform = transform;
         const auto view = scene_.build_render_view(
-            scene_instances_, scene_models_, scene_lights_);
+            scene_instances_, scene_models_, scene_lights_, plugins_->services());
         if (!renderer_.update_editor_scene(view, root->path, error)) {
             fatal(error);
         }
@@ -1004,7 +1008,7 @@ void Application::main_loop(FramePlugins& plugins) {
         if (sublevels_.enabled()) {
             std::string error;
             if (sublevels_.update(scene_, camera_.position(), error) || renderer_.editor_scene_needs_sync()) {
-                const auto view = scene_.build_render_view(scene_instances_, scene_models_, scene_lights_);
+                const auto view = scene_.build_render_view(scene_instances_, scene_models_, scene_lights_, plugins_->services());
                 std::string asset_error;
                 if (!renderer_.update_editor_scene(view, sublevels_.asset_root(), asset_error) && !asset_error.empty())
                     std::cerr << "Sublevel asset: " << asset_error << '\n';
@@ -2605,6 +2609,8 @@ void Application::shutdown() noexcept {
             ? &gameplay_renderer_bridge_
             : nullptr);
     loaded_game_module_.unload(&gameplay_);
+    renderer_.bind_project_services({});
+    plugins_.reset();
     input_actions_.stop_rumble();
     input_actions_.set_hardware_polling_enabled(false);
     audio_engine_.shutdown();

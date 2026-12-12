@@ -1,4 +1,9 @@
 #include "open_level.hpp"
+#ifdef _WIN32
+#include "project_plugin_host.hpp"
+#include "gameplay_session.hpp"
+#include "input_actions.hpp"
+#endif
 
 #include <charconv>
 #include <iostream>
@@ -19,14 +24,14 @@ std::string utf8(const std::filesystem::path& path) {
     return {bytes.begin(), bytes.end()};
 }
 constexpr auto usage =
-    "nane_open_level --assets <project/assets> --name <name> [--heightmap gray.png]\n"
+    "nane_open_level --assets <project/assets> --name <name> [--heightmap gray.png] [--plugins project-dir]\n"
     "  [--overview color.png] [--detail tile.png] [--seed N] [--samples N]\n"
     "  [--size metres] [--relief metres] [--tile-size metres] [--fade-start metres] [--fade-end metres]\n";
 
 // Arguments exclude the program name. On success `generated` holds the new scene file.
 int run(std::span<const std::filesystem::path> args, std::filesystem::path& generated) {
     nane::OpenLevelSettings s;
-    std::filesystem::path root, scene;
+    std::filesystem::path root, scene, project;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string key = utf8(args[i]);
         if (key == "--help") {
@@ -40,6 +45,10 @@ int run(std::span<const std::filesystem::path> args, std::filesystem::path& gene
         const std::filesystem::path& value = args[i];
         if (key == "--assets")
             root = value;
+#ifdef _WIN32
+        else if (key == "--plugins")
+            project = value;
+#endif
         else if (key == "--name")
             s.name = utf8(value);
         else if (key == "--heightmap")
@@ -63,6 +72,22 @@ int run(std::span<const std::filesystem::path> args, std::filesystem::path& gene
         std::cerr << usage;
         return 2;
     }
+#ifdef _WIN32
+    nane::SceneDocument document;
+    nane::GameplaySession session;
+    nane::InputActionSystem input;
+    nane::FramePluginServices services{document, session, input};
+    nane::ProjectPluginHost host;
+    if (!project.empty()) {
+        try {
+            host.load(std::filesystem::canonical(project), services, true);
+            s.generator = nane_service<NaneLandscapeV1>(host.services(), "nane.landscape");
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << '\n';
+            return 1;
+        }
+    }
+#endif
     std::string error;
     if (!nane::generate_open_level(root, s, scene, error)) {
         std::cerr << error << '\n';

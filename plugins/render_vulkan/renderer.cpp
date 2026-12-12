@@ -47,6 +47,21 @@
 
 namespace nane {
 namespace {
+GrassWindUniform project_wind(const NaneVegetationV1* provider, const GrassWindSettings& settings) noexcept {
+    if (!provider || !provider->wind || !settings.enabled) return {};
+    const auto wind = provider->wind(settings.direction_degrees, settings.wavelength, settings.speed,
+                                     settings.bend, settings.sheen);
+    GrassWindUniform result{};
+    for (int i = 0; i < 4; ++i) {
+        if (!std::isfinite(wind.wave[i]) || !std::isfinite(wind.response[i])) return {};
+        result.wave[i] = wind.wave[i];
+        result.response[i] = wind.response[i];
+    }
+    return result;
+}
+} // namespace
+
+namespace {
 
 struct Vertex {
     float position[3];
@@ -3018,7 +3033,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 base_color, normal, metallic_roughness, displacement,
                 auxiliary_texture ? editor_texture_assets_[*auxiliary_texture].texture
                     : editor_default_base_color_texture_,
-                auxiliary_factors, material ? grass_wind_uniform(material->grass_wind) : GrassWindUniform{}, error, impostor_uniform);
+                auxiliary_factors, material ? project_wind(vegetation_, material->grass_wind) : GrassWindUniform{}, error, impostor_uniform);
         if (!descriptor) {
             if (material_index > 0U) {
                 const std::uint32_t allocated_count =
@@ -7263,7 +7278,9 @@ void VulkanRenderer::update_frame_uniform(
         (!has_grass_waves_ && (gpu_grass_instances_ == 0 || voxel_gi));
     // A negative clock keeps legacy voxelized blades in their reference pose.
     // Authored waves use the absolute clock in raster, shadow and temporal passes.
-    const float phase = wrap_gpu_grass_wind_seconds(gpu_grass_elapsed_seconds_, grass_frozen);
+    const float sample = !grass_frozen && vegetation_ && vegetation_->phase
+        ? vegetation_->phase(gpu_grass_elapsed_seconds_, false) : 0.F;
+    const float phase = std::isfinite(sample) && sample >= 0.F ? sample : 0.F;
     const float wind = voxel_gi ? -phase : phase;
     if (wind != gpu_grass_wind_seconds_) {
         shadow_dirty_ = true;
@@ -9794,7 +9811,7 @@ bool VulkanRenderer::draw_frame(
                 frame_now - last_frame_time_).count());
     }
     last_frame_time_ = frame_now;
-    if ((gpu_grass_instances_ != 0 || has_grass_waves_) && std::isfinite(fsr_frame_time_ms_))
+    if (vegetation_ && (gpu_grass_instances_ != 0 || has_grass_waves_) && std::isfinite(fsr_frame_time_ms_))
         gpu_grass_elapsed_seconds_ += std::clamp(static_cast<double>(fsr_frame_time_ms_) * 0.001, 0.0, 0.25);
     // Double accumulation avoids frame-rate-dependent loss of small deltas.
 #if NANE_EDITOR_ENABLED

@@ -1,3 +1,4 @@
+#include "provider_project.hpp"
 #include "lighting.hpp"
 #include "snow_surface.hpp"
 #include "weather_json.hpp"
@@ -18,7 +19,22 @@ void expect(bool ok, const char *message) {
     }
 }
 } // namespace
-int main() {
+int main(int argc, char** argv) {
+    const ProviderProject project(argc, argv);
+    {
+        nane::WeatherSystem empty;
+        nane::WeatherSettings all;
+        all.clouds.enabled = all.rain.enabled = all.snow.enabled = true;
+        empty.reset(all);
+        empty.advance(1.0);
+        expect(!empty.available() && !empty.clouds().enabled && !empty.rainfall() && !empty.snowfall() &&
+               empty.water_clock() == 1 && empty.advance_hour(8, 1, 24) == 8, "core without weather");
+        if (project.services.find) {
+            nane::WeatherSystem loaded(project.services);
+            expect(loaded.available() && loaded.channels().rain && loaded.channels().snow &&
+                   loaded.channels().clouds && loaded.advance_hour(23, 2, 24) == 1, "complete provider graph");
+        }
+    }
     using namespace nane;
     {
         const SkyOccluderFace left{7, 1, 2, {-0.5F, 0}, {0.5F, 1}};
@@ -335,8 +351,8 @@ int main() {
             }
         }
     }
-    {
-        WeatherSystem water;
+    if (project.services.find) {
+        WeatherSystem water(project.services);
         WeatherSettings calm;
         calm.sea_state = 0;
         water.reset(calm);
@@ -387,8 +403,8 @@ int main() {
         water.reset(calm);
         expect(water.water_clock() == 0 && water.sea_state() == 0, "Play restarts at the authored sea");
     }
-    {
-        WeatherSystem system;
+    if (project.services.find) {
+        WeatherSystem system(project.services);
         WeatherSettings weather;
         expect(!system.clouds().enabled, "old scenes default to clear weather");
         weather.clouds.enabled = true;
@@ -437,8 +453,8 @@ int main() {
         system.advance(2);
         expect(!system.clouds().enabled, "invalid target leaves previous transition intact");
     }
-    {
-        WeatherSystem system;
+    if (project.services.find) {
+        WeatherSystem system(project.services);
         WeatherSettings weather;
         weather.clouds.enabled = true;
         weather.clouds.wind_direction = 0;
@@ -463,41 +479,45 @@ int main() {
         expect(system.offset_x() == 0 && system.wrapped_travel_x() == 0, "new runs restore the authored front");
     }
     {
-        WeatherSystem weather;
-        WeatherSettings target;
-        target.storm.rain_buildup = 1;
-        target.transition_seconds = 2;
-        weather.set(target);
-        weather.advance(1);
-        expect(std::abs(weather.storm().rain_buildup - 0.5F) < 0.001F, "rain front blends with the cloud target");
-        target.storm.thunder_duration = 0;
-        expect(!valid_weather(target), "zero duration rejected");
-        Thunderstorm storm;
-        StormSettings s;
-        s.interval_seconds = 12;
-        s.thunder_duration = 6;
-        const glm::vec3 listener{0, 0, 0}, forward{0, 0, -1};
-        storm.set_override(true);
-        storm.advance(0.016, s, listener, forward, 500, 300);
-        expect(storm.running() && storm.light() > 0 && !storm.take_sound(), "discharge precedes thunder");
-        const auto origin = storm.center();
-        storm.advance(glm::length(origin) / 343.0 + 0.01, s, listener, forward, 500, 300);
-        const auto event = storm.take_sound();
-        expect(event && event->position == origin && event->duration == 6 && event->volume == s.thunder_volume,
-               "thunder arrives from its discharge with authored duration and gain");
-        storm.set_override(false);
-        expect(!storm.running() && !storm.light() && storm.take_cancel() && !storm.take_sound(), "stop silences storm");
-        storm.set_override(true);
-        s.interval_seconds = 2;
-        storm.advance(0.016, s, listener, forward, 500, 300);
-        const auto first = storm.sequence();
-        storm.advance(2.41, s, listener, forward, 500, 300);
-        expect(storm.sequence() == first + 1, "short interval schedules the next discharge");
-        storm.reset();
-        expect(!storm.requested(s) && !storm.take_sound(), "reset clears audition and pending thunder");
+        if (project.services.find) {
+            WeatherSystem weather(project.services);
+            WeatherSettings target;
+            target.storm.rain_buildup = 1;
+            target.transition_seconds = 2;
+            weather.set(target);
+            weather.advance(1);
+            expect(std::abs(weather.storm().rain_buildup - 0.5F) < 0.001F, "rain front blends with the cloud target");
+            target.storm.thunder_duration = 0;
+            expect(!valid_weather(target), "zero duration rejected");
+        }
+        if (project.services.find) {
+            Thunderstorm storm(project.services);
+            StormSettings s;
+            s.interval_seconds = 12;
+            s.thunder_duration = 6;
+            const glm::vec3 listener{0, 0, 0}, forward{0, 0, -1};
+            storm.set_override(true);
+            storm.advance(0.016, s, listener, forward, 500, 300);
+            expect(storm.running() && storm.light() > 0 && !storm.take_sound(), "discharge precedes thunder");
+            const auto origin = storm.center();
+            storm.advance(glm::length(origin) / 343.0 + 0.01, s, listener, forward, 500, 300);
+            const auto event = storm.take_sound();
+            expect(event && event->position == origin && event->duration == 6 && event->volume == s.thunder_volume,
+                   "thunder arrives from its discharge with authored duration and gain");
+            storm.set_override(false);
+            expect(!storm.running() && !storm.light() && storm.take_cancel() && !storm.take_sound(), "stop silences storm");
+            storm.set_override(true);
+            s.interval_seconds = 2;
+            storm.advance(0.016, s, listener, forward, 500, 300);
+            const auto first = storm.sequence();
+            storm.advance(2.41, s, listener, forward, 500, 300);
+            expect(storm.sequence() == first + 1, "short interval schedules the next discharge");
+            storm.reset();
+            expect(!storm.requested(s) && !storm.take_sound(), "reset clears audition and pending thunder");
+        }
     }
-    {
-        nane::WeatherSystem rain;
+    if (project.services.find) {
+        nane::WeatherSystem rain(project.services);
         nane::WeatherSettings w;
         rain.reset(w);
         w.transition_seconds = 4;
@@ -524,15 +544,17 @@ int main() {
         expect(read_weather(weather_json(settings), copy) && copy == settings, "snow settings round trip");
         expect(!read_weather({{"snow", {{"enabled",false}, {"blizzard",2}}}}, copy) && copy == settings,
                "invalid snow patch is atomic");
-        WeatherSystem weather;
-        settings.transition_seconds = 2;
-        weather.set(settings);
-        weather.advance(1);
-        expect(std::abs(weather.snowfall()-0.5F) < 1e-5F && weather.rainfall() == 0, "independent snow transition");
-        const auto offset = weather.snow_offset();
-        weather.set_paused(true);
-        weather.advance(1);
-        expect(weather.snow_offset() == offset && weather.snowfall() > 0, "paused snow stays visible and stationary");
+        if (project.services.find) {
+            WeatherSystem weather(project.services);
+            settings.transition_seconds = 2;
+            weather.set(settings);
+            weather.advance(1);
+            expect(std::abs(weather.snowfall()-0.5F) < 1e-5F && weather.rainfall() == 0, "independent snow transition");
+            const auto offset = weather.snow_offset();
+            weather.set_paused(true);
+            weather.advance(1);
+            expect(weather.snow_offset() == offset && weather.snowfall() > 0, "paused snow stays visible and stationary");
+        }
     }
     {
         MoonSettings moon;
@@ -615,11 +637,11 @@ int main() {
         light.sun_direction_intensity.w = 1;
         expect(fog_illumination(light) == glm::vec3(1), "static daylight preserves the authored tint");
     }
-    {
+    if (project.services.find) {
         WeatherSettings settings;
         expect(settings.starlight && !read_weather({{"starlight", 0}}, settings) && settings.starlight,
                "starlight defaults on and requires a boolean");
-        WeatherSystem weather;
+        WeatherSystem weather(project.services);
         settings.transition_seconds = 2;
         settings.moon.enabled = true;
         weather.set(settings);
@@ -692,26 +714,28 @@ int main() {
         }
         lunar.moon.phase = 0.9F;
         expect(evaluate_moon(lunar.moon,solar(0)).night_weight() == 0, "moon below horizon emits no light");
-        WeatherSystem weather;
-        weather.reset(lunar);
-        lunar.transition_seconds = 2;
-        lunar.moon.phase = 0.1F;
-        lunar.moon.color[1] = 1;
-        weather.set(lunar);
-        weather.advance(1);
-        expect(std::abs(std::remainder(weather.moon().phase,1.0F)) < 1e-5F &&
-               weather.moon().color[1] == 0.75F, "shortest path through new moon");
-        weather.advance(1);
-        expect(weather.moon() == lunar.moon, "moon reaches exact target");
-        lunar.moon.enabled = false;
-        weather.set(lunar);
-        weather.advance(1);
-        expect(weather.moon().enabled && weather.moon().intensity == 1, "moon fades out");
-        weather.set_paused(true);
-        lunar.moon.enabled = true;
-        lunar.moon.intensity = 4;
-        weather.set(lunar);
-        expect(weather.moon() == lunar.moon, "moon edits apply while preview is paused");
+        if (project.services.find) {
+            WeatherSystem weather(project.services);
+            weather.reset(lunar);
+            lunar.transition_seconds = 2;
+            lunar.moon.phase = 0.1F;
+            lunar.moon.color[1] = 1;
+            weather.set(lunar);
+            weather.advance(1);
+            expect(std::abs(std::remainder(weather.moon().phase,1.0F)) < 1e-5F &&
+                   weather.moon().color[1] == 0.75F, "shortest path through new moon");
+            weather.advance(1);
+            expect(weather.moon() == lunar.moon, "moon reaches exact target");
+            lunar.moon.enabled = false;
+            weather.set(lunar);
+            weather.advance(1);
+            expect(weather.moon().enabled && weather.moon().intensity == 1, "moon fades out");
+            weather.set_paused(true);
+            lunar.moon.enabled = true;
+            lunar.moon.intensity = 4;
+            weather.set(lunar);
+            expect(weather.moon() == lunar.moon, "moon edits apply while preview is paused");
+        }
     }
     {
         SnowSurface snow;

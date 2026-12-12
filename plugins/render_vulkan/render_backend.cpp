@@ -392,6 +392,10 @@ WaterSoundMix Renderer::water_sound(glm::vec3 listener) const noexcept {
     return state_->renderer.water_sound(listener);
 }
 
+void Renderer::bind_project_services(NaneServices services) noexcept {
+    state_->renderer.bind_project_services(services);
+}
+
 const WeatherSystem& Renderer::weather() const noexcept {
     return state_->renderer.weather();
 }

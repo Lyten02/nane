@@ -34,7 +34,7 @@ struct SdlWindowDeleter {
 
 class Application final {
 public:
-    Application() = default;
+    Application();
     ~Application();
 
     Application(const Application&) = delete;
@@ -72,6 +72,7 @@ private:
     void shutdown() noexcept;
 
     std::unique_ptr<SDL_Window, SdlWindowDeleter> window_{};
+    std::unique_ptr<FramePlugins> plugins_;
     Renderer renderer_{};
     SublevelStreaming sublevels_{};
     SceneDocument scene_{};

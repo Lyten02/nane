@@ -137,6 +137,7 @@ std::optional<Reply> Panel::poll() {
             choose(all.empty() ? "" : all.begin().key());
         message_ = operation_ == "list" ? data_.value("diagnostic", "")
                                         : "Completed " + operation_ + (id.empty() ? "." : " for " + id + ".");
+        if (operation_ == "import") message_ += " Review the package and enable it.";
         if (operation_ == "add") message_ += " Review the sources, build and enable.";
         if (operation_ == "update" || operation_ == "pull") message_ += " Build and enable changed packages.";
         error_ = !data_.value("diagnostic", "").empty();
@@ -170,6 +171,15 @@ void Panel::version_input(const std::string& url) {
 void Panel::draw_add() {
     ImGui::TextColored(accent, "Add to project");
     ImGui::Spacing();
+    ImGui::TextDisabled("Prebuilt DLLs");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##directory", "Extracted folder containing nane.plugins.json",
+                             directory_.data(), directory_.size());
+    ImGui::BeginDisabled(!directory_.front());
+    if (ImGui::Button("Import package", ImVec2(-1, 0)))
+        start({{"action", "import"}, {"directory", directory_.data()}});
+    ImGui::EndDisabled();
+    ImGui::SeparatorText("Build from source");
     ImGui::TextDisabled("Nane registry");
     const auto& registry = data_.at("registry");
     ImGui::SetNextItemWidth(-1);
@@ -280,6 +290,7 @@ void Panel::draw_details() {
                 ImGui::TextColored(accent, "%s  %s", id.c_str(), item.value("version", "").c_str());
                 ImGui::TextWrapped("%s", item.value("url", "").c_str());
                 ImGui::TextWrapped("%s", item.value("commit", "").c_str());
+                if (item.contains("binary")) ImGui::TextWrapped("SHA-256  %s", item.value("binary", "").c_str());
             }
         }
         ImGui::EndChild();

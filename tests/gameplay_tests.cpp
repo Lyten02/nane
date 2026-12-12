@@ -1,8 +1,5 @@
 #include "collision.hpp"
 #include "gameplay.hpp"
-#ifdef NANE_TEST_JOLT
-#include "jolt_simulation.hpp"
-#endif
 #include "physics_world.hpp"
 #include "scene_document.hpp"
 #include "terrain_height.hpp"
@@ -1225,39 +1222,6 @@ int main() {
             "body slept via sleep_body wakes cleanly when struck by falling dynamic body");
     }
 
-#ifdef NANE_TEST_JOLT
-    {
-        nane::JoltSimulation world;
-        const auto floor = world.add_static_box({0,-.1f,0}, {4,.1f,4});
-        const auto ball = world.add_ball({0,1,1}, .24f, {0,2,-3});
-        const auto curtain = world.add_curtain({-.45f,1.65f,0}, 4, 4, .3f);
-        std::array<glm::vec3,16> points{};
-        glm::vec3 p{};
-        bool healthy = floor != world.invalid && ball != world.invalid && curtain != world.invalid;
-        float swing = 0;
-        for (unsigned i=0;i<120;++i) {
-            healthy &= world.advance(1.f/120.f) && world.cloth_vertices(curtain,points);
-            swing = std::max(swing,std::abs(points[10].z));
-        }
-        expect(healthy && swing > .01f, "Jolt ball deflects the suspended cloth");
-        expect(glm::length(points[0]-glm::vec3(-.45f,1.65f,0)) < .0001f, "Pinned cloth edge stays at its anchor");
-        expect(world.position(ball,p) && p.y >= .22f, "Jolt sphere remains over the floor");
-        expect(!world.position(0x80000000U,p) && !world.advance(-1), "Invalid Jolt handles and delta are rejected");
-
-        const std::array<nane::HairGuide,3> guides{{
-            {{.08f,.14f,0},{.15f,.07f,-.02f}},{{-.08f,.14f,0},{-.15f,.07f,-.02f}},{{0,.14f,-.09f},{0,.05f,-.17f}}
-        }};
-        nane::JoltCardHair groom(guides);
-        float peak = 0;
-        for (unsigned i=0;i<120;++i) {
-            const auto offsets = groom.update({.13f*std::sin(i*.09f),1.6f,0},glm::quat(1,0,0,0),1.f/60);
-            for (const auto offset : offsets) { const auto d=glm::length(offset); healthy &= std::isfinite(d) && d < .0351f; peak=std::max(peak,d); }
-        }
-        expect(healthy && peak > .001f, "Jolt hair responds to animated roots with bounded finite tip offsets");
-        groom.reset();
-        expect(glm::length(groom.update({100,0,0},glm::quat(1,0,0,0),0)[0]) < .003f, "Hair resets after a teleport");
-    }
-#endif
 
     if (failures != 0) {
         std::cerr << failures << " gameplay test(s) failed\n";

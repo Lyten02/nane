@@ -19,11 +19,15 @@ int simulate(const nane::RuntimeAssetRoot& root, std::uint32_t ticks) {
     nane::InputActionSystem input;
     input.set_hardware_polling_enabled(false);
     nane::GameplaySession session;
+    nane::FramePlugins plugins({scene, session, input});
+#ifdef _WIN32
+    if (root.project_owned) plugins.load_project(root.project_root, false);
+#endif
     nane::LoadedGameModule module;
     session.set_content_asset_root(root.path);
     const nane::GameModuleHostContext host{
         .project_root = &root.project_root, .asset_root = &root.path,
-        .scene = &scene, .session = &session, .input_actions = &input,
+        .scene = &scene, .session = &session, .input_actions = &input, .services = plugins.services(),
     };
     if (!root.game_module_path.empty() && !module.load(root.game_module_path, host, false, error)) {
         std::cerr << error << '\n';
@@ -32,7 +36,7 @@ int simulate(const nane::RuntimeAssetRoot& root, std::uint32_t ticks) {
     std::vector<nane::SceneGpuInstance> instances;
     std::vector<nane::SceneModelInstance> models;
     std::vector<nane::ScenePunctualLight> lights;
-    const auto initial = scene.build_render_view(instances, models, lights);
+    const auto initial = scene.build_render_view(instances, models, lights, plugins.services());
     const auto start_camera = nane::scene_startup_camera(scene);
     auto camera = start_camera;
     if (!session.start(scene, initial, start_camera, camera, error, nullptr, nullptr, &input)) {
@@ -41,17 +45,11 @@ int simulate(const nane::RuntimeAssetRoot& root, std::uint32_t ticks) {
     }
     std::uint32_t completed = 0;
     constexpr float step = 1.0F / 60.0F;
-    {
-        nane::FramePlugins plugins({scene, session, input});
-#ifdef _WIN32
-        if (root.project_owned) plugins.load_project(root.project_root, false);
-#endif
-        while (completed < ticks) {
-            input.begin_frame(step);
-            plugins.before_update(step);
-            if (!session.update_headless({}, step, scene, camera, {}, {}, {1280U, 720U}, nullptr, &input)) break;
-            ++completed;
-        }
+    while (completed < ticks) {
+        input.begin_frame(step);
+        plugins.before_update(step);
+        if (!session.update_headless({}, step, scene, camera, {}, {}, {1280U, 720U}, nullptr, &input)) break;
+        ++completed;
     }
     session.stop();
     module.unload(&session);

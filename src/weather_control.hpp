@@ -86,6 +86,9 @@ bool apply_weather_command(const nlohmann::json& request, SceneDocument& scene,
 
 inline nlohmann::json weather_state(const SceneDocument& scene, const Renderer& renderer) {
     auto result = weather_json(scene.weather);
+    const auto& channels = renderer.weather().channels();
+    result["providers"] = {{"weather", renderer.weather().available()}, {"storm", renderer.thunderstorm().available()}, {"clouds", channels.clouds != nullptr},
+                           {"snow", channels.snow != nullptr}, {"rain", channels.rain != nullptr}};
     result["current_clouds"] = weather_json({renderer.current_clouds()})["clouds"];
     result["active"] = renderer.clouds_active();
     result["wind_offset"] = {renderer.weather().offset_x(), renderer.weather().offset_z()};

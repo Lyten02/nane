@@ -1305,7 +1305,8 @@ void SceneDocument::build_world_nodes(
 SceneRenderView SceneDocument::build_render_view(
     std::vector<SceneGpuInstance>& cube_output,
     std::vector<SceneModelInstance>& model_output,
-    std::vector<ScenePunctualLight>& light_output) {
+    std::vector<ScenePunctualLight>& light_output, NaneServices services) {
+    const auto* scatter = nane_service<NaneScatterV1>(services, "nane.vegetation.scatter");
     cube_output.clear();
     last_transform_updates_ = 0;
     model_output.clear();
@@ -1449,7 +1450,7 @@ SceneRenderView SceneDocument::build_render_view(
                 }
             }
         } else if (world_visible && slot.value.kind == SceneNodeKind::vegetation_preset && slot.value.planting) {
-            if (!append_vegetation_preset(*slot.value.planting, world_matrix, id_for_index(index), remaining_candidates, model_output))
+            if (scatter && !append_vegetation_preset(*scatter, *slot.value.planting, world_matrix, id_for_index(index), remaining_candidates, model_output))
                 vegetation_overflow = true;
         } else if (world_visible && uses_model_asset(slot.value.kind) && valid_scene_asset_path(slot.value.asset_path)) {
             const auto id = id_for_index(index);
@@ -1463,14 +1464,14 @@ SceneRenderView SceneDocument::build_render_view(
             };
             if (slot.value.kind == SceneNodeKind::model) {
                 append(world_matrix, id, {});
-            } else if (const auto& layer = slot.value.vegetation; layer && valid_vegetation_layer(*layer)) {
+            } else if (const auto& layer = slot.value.vegetation; scatter && layer && valid_vegetation_layer(*layer)) {
                 const auto count = vegetation_placement_count(*layer);
                 if (count > remaining_candidates) {
                     vegetation_overflow = true;
                 } else {
                     remaining_candidates -= count;
                     for (unsigned i = 0; i < count && !vegetation_overflow; ++i) {
-                        if (const auto placement = vegetation_placement(*layer, i)) {
+                        if (const auto placement = vegetation_placement(*scatter, *layer, i)) {
                             const auto matrix = world_matrix * *placement;
                             if (finite_matrix(matrix)) append(matrix, {}, id);
                         }

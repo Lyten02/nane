@@ -1,4 +1,5 @@
 #pragma once
+#include "nane_landscape.h"
 
 #include <filesystem>
 #include <string>
@@ -14,6 +15,7 @@ struct OpenLevelSettings {
     float detail_period_m = 8.F;
     float fade_start_m = 300.F;
     float fade_end_m = 1000.F;
+    const NaneLandscapeV1* generator{}; // observer, host joins import worker before unloading DLLs
 };
 
 // Cold authoring operation. Returns a project-relative scene that opens in

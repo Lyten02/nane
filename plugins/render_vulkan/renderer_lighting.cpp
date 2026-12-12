@@ -616,7 +616,8 @@ void VulkanRenderer::update_baked_probe_volume(const SceneDocument& scene) {
 void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 camera) {
     auto& u = lighting_uniforms_;
     rain_sheltered_ = false;
-    if ((!scene.weather.rain.enabled && !scene.weather.snow.enabled && weather_.snowfall() == 0 && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
+    if ((!(weather_.channels().rain && scene.weather.rain.enabled) &&
+         !(weather_.channels().snow && scene.weather.snow.enabled) && weather_.snowfall() == 0 && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
         scene.colliders().owners().empty()) {
         u.rain_motion.w = 0;
         shelter_refresh_ = 0;
@@ -688,7 +689,8 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     }
     auto &u = lighting_uniforms_;
     const double dt = std::max(0.0, static_cast<double>(fsr_frame_time_ms_) * 0.001);
-    advance_lighting_clock(lighting_settings_, dt, lighting_paused_);
+    if (!lighting_paused_ && lighting_settings_.dynamic && lighting_settings_.cycle)
+        lighting_settings_.hour = weather_.advance_hour(lighting_settings_.hour, dt, lighting_settings_.day_seconds);
     if (!lighting_paused_) weather_.advance(dt);
     const auto& clouds = weather_.clouds();
     const auto& storm = weather_.storm();

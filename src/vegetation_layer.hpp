@@ -1,4 +1,5 @@
 #pragma once
+#include "nane_vegetation.h"
 
 #include <glm/mat4x4.hpp>
 #include <nlohmann/json_fwd.hpp>
@@ -46,9 +47,8 @@ struct VegetationLayer {
 [[nodiscard]] bool valid_vegetation_layer(const VegetationLayer& layer) noexcept;
 // Call with a validated layer. Each candidate uses its own random stream.
 [[nodiscard]] std::optional<glm::mat4> vegetation_placement(
-    const VegetationLayer& layer, unsigned candidate) noexcept;
-[[nodiscard]] std::optional<glm::mat4> vegetation_placement(
-    const VegetationLayer& layer, unsigned candidate, unsigned seed_offset, glm::vec2 scatter_offset) noexcept;
+    const NaneScatterV1& scatter, const VegetationLayer& layer, unsigned candidate,
+    unsigned seed_offset = 0, glm::vec2 scatter_offset = {}) noexcept;
 [[nodiscard]] bool import_density_mask(
     const std::filesystem::path& png, VegetationDensityMask& output, std::string& error);
 [[nodiscard]] nlohmann::json encode_vegetation_layer(const VegetationLayer& layer);

@@ -113,6 +113,7 @@ struct MaterialEditorSnapshot {
 class EditorUi final {
 public:
     EditorUi();
+    NaneServices project_services{};
 #ifdef _WIN32
     plugins::Panel plugin_panel;
     plugins::Context plugin_context;

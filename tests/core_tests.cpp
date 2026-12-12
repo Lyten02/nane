@@ -1,3 +1,4 @@
+#include "provider_project.hpp"
 #include "asset_browser.hpp"
 #include "ocean_bathymetry.hpp"
 #include "crash_log.hpp"
@@ -66,7 +67,8 @@ bool close_to(const double value, const double expected, const double epsilon) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const ProviderProject project(argc, argv);
     {
         nane::StudioBrushPreview brush;
         const auto start = nane::StudioBrushPreview::Clock::now();
@@ -3016,7 +3018,7 @@ int main() {
     };
     run_uuid_tests();
 
-    const auto run_prefab_tests = []() {
+    const auto run_prefab_tests = [&project]() {
         std::error_code fs_err;
         const auto prefab_dir =
             std::filesystem::temp_directory_path(fs_err) /
@@ -3087,12 +3089,14 @@ int main() {
             expect(bursts.empty() && bursts.peak() == 0 && bursts.emit(puff, world), "clearing releases burst slots");
         }
 
-        {
+        const auto* scatter = nane_service<NaneScatterV1>(project.services, "nane.vegetation.scatter");
+        if (project.services.find) expect(scatter && scatter->place, "integration pass requires Scatter");
+        if (scatter) {
             nane::SceneDocument meadow;
             const auto parent = meadow.create_node("Meadow", nane::SceneNodeKind::folder);
             meadow.node(parent)->get().transform.translation = {10, 3, 20};
             nane::VegetationLayer recipe{.candidates = 4096, .seed = 42, .width = 24, .depth = 20};
-            const auto anchor = nane::vegetation_placement(recipe, 0);
+            const auto anchor = nane::vegetation_placement(*scatter, recipe, 0);
             expect(anchor && std::abs((*anchor)[3].x - (-9.376727F)) < 0.00001F &&
                    std::abs((*anchor)[3].z - (-9.015719F)) < 0.00001F &&
                    std::abs((*anchor)[1].y - 1.137146F) < 0.00001F,
@@ -3107,11 +3111,11 @@ int main() {
                        restored->height_variation == .4F, "vegetation shape and rotation survive scene save");
                 bool upright_axis_changed = false, stretched = false;
                 for (unsigned i = 0; i < 32; ++i) {
-                    const auto old = *nane::vegetation_placement(recipe, i);
-                    const auto matrix = *nane::vegetation_placement(varied, i);
+                    const auto old = *nane::vegetation_placement(*scatter, recipe, i);
+                    const auto matrix = *nane::vegetation_placement(*scatter, varied, i);
                     const glm::vec3 right{matrix[0]}, up{matrix[1]}, forward{matrix[2]};
                     const float ratio = glm::length(up) / glm::length(right);
-                    expect(matrix[3] == old[3] && matrix == *nane::vegetation_placement(varied, i) &&
+                    expect(matrix[3] == old[3] && matrix == *nane::vegetation_placement(*scatter, varied, i) &&
                            std::abs(glm::dot(right, up)) < 1.e-5F && glm::dot(glm::cross(right, up), forward) > 0.F &&
                            ratio >= .5999F && ratio <= 1.4001F && glm::normalize(up).y >= std::cos(glm::radians(12.F))-1.e-5F,
                            "varied trees remain rooted, deterministic and inside their angle and scale limits");
@@ -3128,7 +3132,7 @@ int main() {
                     "rectangular tiled layer round-trips with a fitted 3 by 2 grid");
                 bool covered = true;
                 for (unsigned i = 0; i < 6; ++i) {
-                    const auto m = *nane::vegetation_placement(tiled, i);
+                    const auto m = *nane::vegetation_placement(*scatter, tiled, i);
                     const float cell_x = tiled.width / 3, cell_z = tiled.depth / 2;
                     for (float dx : {-0.5F, 0.5F}) for (float dz : {-0.5F, 0.5F}) {
                         const glm::vec4 p = m * glm::vec4(dx, 0, dz, 1);
@@ -3142,8 +3146,8 @@ int main() {
                 }
                 expect(covered, "all quarter-turned corners meet on the same terrain plane up to the outer edges");
                 tiled.mask = {3, 1, {255, 0, 255}};
-                expect(nane::vegetation_placement(tiled, 0) && !nane::vegetation_placement(tiled, 1) &&
-                    nane::vegetation_placement(tiled, 2) && !nane::vegetation_placement(tiled, 6),
+                expect(nane::vegetation_placement(*scatter, tiled, 0) && !nane::vegetation_placement(*scatter, tiled, 1) &&
+                    nane::vegetation_placement(*scatter, tiled, 2) && !nane::vegetation_placement(*scatter, tiled, 6),
                     "mask removes just the designated tile columns and the fitted rectangle bounds placement");
                 tiled.width = tiled.depth = 8192;
                 tiled.tile_pitch = 0.05F;
@@ -3156,7 +3160,7 @@ int main() {
                 const auto restored = nane::decode_vegetation_layer(encoded);
                 bool lower = false, upper = false, matches = true;
                 for (unsigned i = 0; restored && i < 64; ++i) {
-                    const auto root = (*nane::vegetation_placement(*restored, i))[3];
+                    const auto root = (*nane::vegetation_placement(*scatter, *restored, i))[3];
                     const float u = root.x / hillside.width + 0.5F, v = root.z / hillside.depth + 0.5F;
                     const float height = u + v <= 1 ? -1 + u + 3 * v : 8 * (u + v - 1) + 2 * (1 - u);
                     lower |= u + v <= 1;
@@ -3190,7 +3194,7 @@ int main() {
             std::vector<nane::SceneGpuInstance> cubes;
             std::vector<nane::SceneModelInstance> models;
             std::vector<nane::ScenePunctualLight> lights;
-            const auto build = [&](nane::SceneDocument& scene) { return scene.build_render_view(cubes, models, lights); };
+            const auto build = [&](nane::SceneDocument& scene) { return scene.build_render_view(cubes, models, lights, project.services); };
             const auto first = build(meadow);
             expect(layer && meadow.size() == 2 && models.size() > 1900 && models.size() < 2200 &&
                    !first.vegetation_overflow && std::ranges::all_of(models, [&](const auto& m) {

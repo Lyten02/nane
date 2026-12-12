@@ -2,6 +2,7 @@
 
 #include "fog.hpp"
 #include "weather.hpp"
+#include "nane_vegetation.h"
 #include "snow_settings.hpp"
 #include "exposure.hpp"
 #include "lighting_settings.hpp"
@@ -576,7 +577,7 @@ public:
     [[nodiscard]] SceneRenderView build_render_view(
         std::vector<SceneGpuInstance>& cube_output,
         std::vector<SceneModelInstance>& model_output,
-        std::vector<ScenePunctualLight>& light_output);
+        std::vector<ScenePunctualLight>& light_output, NaneServices services = {});
 
     [[nodiscard]] std::uint32_t size() const noexcept {
         return live_count_;

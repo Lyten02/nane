@@ -403,7 +403,7 @@ Json manage(const Context& ctx, const Json& request) {
     if (!request.is_object()) throw runtime_error("Expected an object");
     for (auto it = request.begin(); it != request.end(); ++it) {
         const auto& key = it.key();
-        if (key != "action" && key != "id" && key != "url" && key != "version" && key != "trust")
+        if (key != "action" && key != "id" && key != "url" && key != "version" && key != "trust" && key != "directory")
             throw runtime_error("Unknown plugin argument: " + key);
     }
     const auto action = request.at("action").get<std::string>();
@@ -460,7 +460,48 @@ Json manage(const Context& ctx, const Json& request) {
         if (edit && action != "remove" && action != "disable" && action != "restore") throw;
         diagnostic = e.what();
     }
-    if (action == "add" || action == "update" || action == "pull") {
+    if (action == "import") {
+        const auto path = request.at("directory").get<std::string>();
+        if (path.empty()) throw runtime_error("Choose the extracted plugin directory");
+        const auto dir = fs::canonical(fs::path(std::u8string(path.begin(), path.end())));
+        const auto incoming = read_lock(dir);
+        if (incoming.empty()) throw runtime_error("Missing packages in nane.plugins.json");
+        const bool all = id.empty();
+        const auto ids = all ? order(incoming) : order(incoming, std::vector{id});
+        check_engine(incoming, ids, engine);
+        for (const auto& name : ids) {
+            const auto& item = incoming.at(name);
+            const auto commit = item.at("commit").get<std::string>();
+            const auto tag = item.at("version").get<std::string>();
+            const auto repo = repository(item.at("url").get<std::string>());
+            const auto hash = item.at("binary").get<std::string>();
+            for (const auto& dep : item.at("dependencies"))
+                repository(dep.at("url").get<std::string>());
+            const auto src = binary_path(dir, item);
+            if (digest(src) != hash) throw runtime_error(name + ": package DLL checksum mismatch");
+            const bool direct = all ? item.at("direct").get<bool>() : name == id;
+            if (packages.contains(name)) {
+                auto& old = packages.at(name);
+                if (old.at("url") != repo || old.at("commit") != commit || old.at("version") != tag ||
+                    old.at("dependencies") != item.at("dependencies") || old.at("engine") != item.at("engine") ||
+                    (old.contains("binary") && old.at("binary") != hash))
+                    throw runtime_error(name + ": conflicting installed package. Remove it first.");
+                if (direct) old["direct"] = true;
+                old["binary"] = hash;
+            } else {
+                if (packages.size() >= max_packages) throw runtime_error("Too many plugins");
+                packages[name] = Json{{"engine", item.at("engine")}, {"version", tag}, {"url", repo},
+                                      {"ref", "refs/tags/" + tag}, {"commit", commit}, {"binary", hash},
+                                      {"dependencies", item.at("dependencies")}, {"direct", direct}, {"enabled", false}};
+            }
+            const auto dst = binary_path(ctx.root, item);
+            fs::create_directories(dst.parent_path());
+            if (!fs::exists(dst)) fs::copy_file(src, dst);
+            if (digest(dst) != hash) throw runtime_error(name + ": installed DLL checksum mismatch");
+            if (id.empty() && direct) id = name;
+        }
+        order(packages);
+    } else if (action == "add" || action == "update" || action == "pull") {
         const bool add = action == "add";
         const bool pull = action == "pull";
         std::string ref = requested;
@@ -568,6 +609,7 @@ Json tool_schema() {
         {"name", "project.plugins"},
         {"description",
          "Manage project plugins. list includes the registry, installed graph and effective activation. "
+         "import takes an extracted package directory, verifies DLL hashes and installs disabled. "
          "versions/add use registry id or HTTPS url. add installs disabled. update with no version selects latest. "
          "pull follows the current branch or verifies a pinned tag. restore fetches locked sources. "
          "build/rebuild/enable require trust=true after reviewing all sources. Restart the host to apply changes."},
@@ -579,10 +621,11 @@ Json tool_schema() {
            {{"action",
              {{"type", "string"},
               {"enum",
-               {"list", "versions", "add", "update", "pull", "restore", "build", "rebuild", "enable", "disable",
+               {"list", "versions", "add", "import", "update", "pull", "restore", "build", "rebuild", "enable", "disable",
                 "remove"}}}},
             {"id", {{"type", "string"}, {"maxLength", 64}}},
             {"url", {{"type", "string"}, {"maxLength", 600}}},
+            {"directory", {{"type", "string"}}},
             {"version", {{"type", "string"}, {"description", "x.y.z, vx.y.z, latest or branch:name"}}},
             {"trust", {{"type", "boolean"}}}}}}}};
 }

@@ -31,6 +31,7 @@ private:
     Json data_, versions_, confirmation_;
     std::string selected_, registry_id_, message_, operation_, title_;
     std::array<char, 601> url_{};
+    std::array<char, 1024> directory_{};
     std::array<char, 140> requested_{};
     bool busy_ = false, show_ = false, adding_ = false, error_ = false;
 

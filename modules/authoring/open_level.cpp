@@ -80,37 +80,9 @@ struct Heightfield {
     }
 };
 
-constexpr std::uint32_t hash(unsigned x, unsigned z, unsigned seed) noexcept {
-    auto h = x * 0x85ebca6bU + z * 0xc2b2ae35U + seed;
-    h ^= h >> 16U;
-    h *= 0x7feb352dU;
-    h ^= h >> 15U;
-    return h;
-}
-
-float noise(float x, float z, unsigned seed) {
-    const int ix = static_cast<int>(x), iz = static_cast<int>(z);
-    auto fade = [](float f) { return f * f * (3.F - 2.F * f); };
-    const float u = fade(x - ix), v = fade(z - iz);
-    auto at = [&](unsigned dx, unsigned dz) { return (hash(ix + dx, iz + dz, seed) >> 8U) / 16777215.F; };
-    return std::lerp(std::lerp(at(0, 0), at(1, 0), u), std::lerp(at(0, 1), at(1, 1), u), v);
-}
-
-float mountain_height(float u, float v, unsigned seed) {
-    const float ridge_z = 0.30F + 0.17F * (noise(u * 6.F, 0.5F, seed) - 0.5F);
-    const float ridge_distance = (v - ridge_z) * 5.2F;
-    const float envelope = std::exp(-ridge_distance * ridge_distance);
-    float ridge = 0.F, amplitude = 0.52F;
-    for (int octave = 0; octave < 5; ++octave) {
-        ridge += amplitude * (1.F - std::abs(2.F * noise(u * 5.F, v * 5.F, seed + octave) - 1.F));
-        u *= 2.F;
-        v *= 2.F;
-        amplitude *= 0.5F;
-    }
-    return std::clamp(0.025F + 0.95F * envelope * ridge + 0.024F * ridge, 0.F, 1.F);
-}
-
 Heightfield make_field(const OpenLevelSettings& s) {
+    if (s.heightmap.empty() && (!s.generator || !s.generator->height))
+        throw std::runtime_error("Enable the Landscape plugin or supply a PNG heightmap.");
     Heightfield field{s.samples, s.samples, 0.F, s.relief_m, {}};
     ImageSource image;
     std::unique_ptr<stbi_us, decltype(&stbi_image_free)> pixels(nullptr, stbi_image_free);
@@ -136,7 +108,7 @@ Heightfield make_field(const OpenLevelSettings& s) {
         for (int x = 0; x < field.width; ++x) {
             const float u = static_cast<float>(x) / (field.width - 1),
                         v = static_cast<float>(z) / (field.height - 1);
-            float sample;
+            float sample{};
             if (pixels) {
                 const float px = u * (image.width - 1), pz = v * (image.height - 1);
                 const int left = static_cast<int>(px), top = static_cast<int>(pz);
@@ -147,7 +119,9 @@ Heightfield make_field(const OpenLevelSettings& s) {
                 };
                 sample = std::lerp(row(top), row(std::min(top + 1, image.height - 1)), pz - top);
             } else
-                sample = 65535.F * mountain_height(u, v, static_cast<unsigned>(s.seed));
+                sample = 65535.F * s.generator->height(u, v, static_cast<unsigned>(s.seed));
+            if (!(sample >= 0 && sample <= 65535.F))
+                throw std::runtime_error("Landscape provider returned an invalid elevation.");
             field.samples.push_back(static_cast<std::uint16_t>(std::lround(sample)));
         }
     return field;
@@ -169,7 +143,7 @@ void write_json(const fs::path& path, const Json& json) {
 }
 
 void write_texture(const fs::path& folder, const std::string& name, const fs::path& input,
-                   const Heightfield& field, bool overview) {
+                   const Heightfield& field, bool overview, const NaneLandscapeV1* generator) {
     int width = overview ? field.width : 128, height = overview ? field.height : 128;
     std::vector<std::uint8_t> rgba;
     if (!input.empty()) {
@@ -199,8 +173,8 @@ void write_texture(const fs::path& folder, const std::string& name, const fs::pa
         rgba.reserve(static_cast<std::size_t>(width) * height * 4);
         for (int z = 0; z < height; ++z)
             for (int x = 0; x < width; ++x) {
-                glm::vec3 color;
-                if (overview) {
+                float color[3]{188,188,188};
+                if (overview && generator && generator->overview) {
                     const float px = (x + 0.5F) / width * (field.width - 1),
                                 pz = (z + 0.5F) / height * (field.height - 1);
                     const int ix = std::min(static_cast<int>(px), field.width - 2);
@@ -212,25 +186,15 @@ void write_texture(const fs::path& folder, const std::string& name, const fs::pa
                     const float slope_z = std::lerp(c - a, d - b, px - ix) * field.relief / field.spacing;
                     const float ny = 1.F / std::sqrt(1.F + slope_x * slope_x + slope_z * slope_z);
                     const float mx = px * field.spacing, mz = pz * field.spacing;
-                    const float cover =
-                        noise(mx / 85.F, mz / 85.F, 72) + 0.35F * noise(mx / 18.F, mz / 18.F, 41);
-                    const float rock = std::max(glm::smoothstep(0.24F, 0.56F, h + 0.1F * cover),
-                                                1.F - glm::smoothstep(0.64F, 0.94F, ny));
-                    const auto grass =
-                        glm::mix(glm::vec3(72, 91, 54), glm::vec3(139, 145, 91), cover * 0.75F);
-                    const float strata = std::sin(h * field.relief * 0.12F + mx * 0.012F + 3.F * cover);
-                    const auto stone = glm::vec3(143, 134, 123) * (0.90F + 0.13F * cover + 0.07F * strata);
-                    color = glm::mix(grass, stone, rock);
-                    const float snow = glm::smoothstep(0.53F, 0.68F, h + 0.09F * (cover - 0.65F)) *
-                                       glm::smoothstep(0.46F, 0.88F, ny);
-                    color = glm::mix(color, glm::vec3(225, 232, 233), snow);
-                } else {
-                    // Neutral sRGB 188 decodes to a linear multiplier close to one.
-                    const float grain = static_cast<float>(hash(x, z, 19U) >> 24U) / 255.F;
-                    color = glm::vec3(155.F + 60.F * grain);
+                    generator->overview(h, ny, mx, mz, field.relief, color);
+                } else if (!overview && generator && generator->grain) {
+                    std::ranges::fill(color, generator->grain(x, z));
                 }
-                for (int c = 0; c < 3; ++c)
-                    rgba.push_back(static_cast<std::uint8_t>(std::lround(color[c])));
+                for (const auto value : color) {
+                    if (!(value >= 0 && value <= 255.F))
+                        throw std::runtime_error("Landscape provider returned an invalid color.");
+                    rgba.push_back(static_cast<std::uint8_t>(std::lround(value)));
+                }
                 rgba.push_back(255);
             }
     }
@@ -339,8 +303,8 @@ bool generate_open_level(const fs::path& root, const OpenLevelSettings& s, fs::p
         if (!png)
             throw std::runtime_error(png.error);
         write_bytes(folder / "heightmap.png", png.bytes);
-        write_texture(folder, "overview", s.overview, field, true);
-        write_texture(folder, "detail", s.detail, field, false);
+        write_texture(folder, "overview", s.overview, field, true, s.generator);
+        write_texture(folder, "detail", s.detail, field, false, s.generator);
         write_json(
             folder / "landscape.nanematerial.json",
             {{"schema", "nane.asset"},

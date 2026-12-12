@@ -695,6 +695,8 @@ void EditorWindowDeleter::operator()(
     }
 }
 
+EditorApplication::EditorApplication() = default;
+
 EditorApplication::~EditorApplication() {
     shutdown();
 }
@@ -743,20 +745,7 @@ int EditorApplication::run(const int argc, char** argv) {
     if (options_.mcp_stdio) {
         mcp_server_.start();
     }
-    {
-        FramePlugins plugins({scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
-#ifdef _WIN32
-        try {
-            plugins.load_project(ui_.plugin_context.root, true);
-        } catch (const std::exception& error) {
-            // Keep the project editable so an incompatible plugin can be disabled.
-            ui_.plugin_panel.startup_error = error.what();
-            std::cerr << "Project plugins not loaded: " << error.what() << '\n';
-            ui_.plugin_panel.open(ui_.plugin_context);
-        }
-#endif
-        main_loop(plugins);
-    }
+    main_loop(*plugins_);
     shutdown();
     return 0;
 }
@@ -810,7 +799,6 @@ void EditorApplication::initialize(const CliOptions& options) {
     }
     static_cast<void>(renderer_.set_tone_mapper(
         resolve_scene_tone_mapper(options, scene_.tone_mapper)));
-    reset_scene_weather();
     if (!renderer_.set_fog_settings(resolve_scene_fog(options, scene_.fog))) {
         fatal("Invalid fog settings or unsupported sampled depth/HDR blending");
     }
@@ -911,6 +899,21 @@ void EditorApplication::initialize(const CliOptions& options) {
         options.project_path,
         &gameplay_,
         &edit_animator_preview_);
+    plugins_ = std::make_unique<FramePlugins>(FramePluginServices{
+        scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
+#ifdef _WIN32
+    try {
+        plugins_->load_project(ui_.plugin_context.root, true);
+    } catch (const std::exception& error) {
+        // Keep the project editable so an incompatible plugin can be disabled.
+        ui_.plugin_panel.startup_error = error.what();
+        std::cerr << "Project plugins not loaded: " << error.what() << '\n';
+        ui_.plugin_panel.open(ui_.plugin_context);
+    }
+#endif
+    ui_.project_services = plugins_->services();
+    renderer_.bind_project_services(ui_.project_services);
+    reset_scene_weather();
     camera_ = scene_startup_camera(scene_, options.camera_z_explicit
         ? std::optional<double>(options.camera_z) : std::nullopt);
     edit_camera_before_play_ = camera_;
@@ -1374,7 +1377,7 @@ void EditorApplication::synchronize_gameplay_state() {
         edit_camera_before_play_ = camera_;
         update_scene_snapshot();
         const SceneRenderView initial_view = scene_.build_render_view(
-            scene_instances_, scene_models_, scene_lights_);
+            scene_instances_, scene_models_, scene_lights_, plugins_->services());
         const FlyCamera startup_camera = scene_startup_camera(
             scene_,
             options_.camera_z_explicit
@@ -1404,6 +1407,7 @@ void EditorApplication::synchronize_gameplay_state() {
                         ? &audio_engine_
                         : nullptr,
                     .input_actions = &input_actions_,
+                    .services = plugins_->services(),
                 };
                 if (!loaded_game_module_.load(
                         module_dll, host, true, error)) {
@@ -4268,7 +4272,7 @@ void EditorApplication::update_scene_snapshot() {
     }
     const SceneRenderView view =
         scene_.build_render_view(
-            scene_instances_, scene_models_, scene_lights_);
+            scene_instances_, scene_models_, scene_lights_, plugins_->services());
     std::string asset_error;
     if (!renderer_.update_editor_scene(
             view, ui_.asset_root(), asset_error)) {
@@ -4334,6 +4338,9 @@ void EditorApplication::shutdown() noexcept {
             : nullptr);
     loaded_game_module_.unload(&gameplay_);
     ui_.shutdown();
+    ui_.project_services = {};
+    renderer_.bind_project_services({});
+    plugins_.reset();
     audio_engine_.shutdown();
     input_actions_.set_hardware_polling_enabled(false);
     renderer_.shutdown();

@@ -53,7 +53,7 @@ struct VegetationPreset {
 [[nodiscard]] bool valid_planting_controls(const VegetationPreset&) noexcept;
 [[nodiscard]] nlohmann::json encode_vegetation_preset(const VegetationPreset&);
 [[nodiscard]] std::shared_ptr<const VegetationPreset> decode_vegetation_preset(const nlohmann::json&);
-[[nodiscard]] bool append_vegetation_preset(const VegetationPreset&, const glm::mat4& world, SceneNodeId owner,
+[[nodiscard]] bool append_vegetation_preset(const NaneScatterV1& scatter, const VegetationPreset&, const glm::mat4& world, SceneNodeId owner,
                                             unsigned& remaining_candidates, std::vector<SceneModelInstance>& output);
 
 } // namespace nane

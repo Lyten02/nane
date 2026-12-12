@@ -166,7 +166,7 @@ std::shared_ptr<const VegetationPreset> decode_vegetation_preset(const Json& j) 
     return p;
 }
 
-bool append_vegetation_preset(const VegetationPreset& p, const glm::mat4& world, SceneNodeId owner, unsigned& remaining,
+bool append_vegetation_preset(const NaneScatterV1& scatter, const VegetationPreset& p, const glm::mat4& world, SceneNodeId owner, unsigned& remaining,
                               std::vector<SceneModelInstance>& out) {
     if (!p.sources || !valid_planting_controls(p)) return false;
     if (p.density <= 0.F) return true;
@@ -215,7 +215,7 @@ bool append_vegetation_preset(const VegetationPreset& p, const glm::mat4& world,
             return true;
         };
         for (unsigned i = 0; i < count; ++i) {
-            const auto placement = vegetation_placement(layer, i, layer.tile_pitch > 0.F ? 0U : p.seed, p.mask_offset);
+            const auto placement = vegetation_placement(scatter, layer, i, layer.tile_pitch > 0.F ? 0U : p.seed, p.mask_offset);
             if (!placement) continue;
             const auto& local = *placement;
             const glm::vec2 xz = origin + glm::vec2(local[3].x, local[3].z);

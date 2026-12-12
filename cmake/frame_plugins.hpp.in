@@ -1,5 +1,6 @@
 #pragma once
 #include "frame_plugin.hpp"
+#include "nane_services.h"
 #ifdef _WIN32
 #include "project_plugin_host.hpp"
 #endif
@@ -16,6 +17,14 @@ public:
         project_.load(root, services_, editor);
     }
 #endif
+
+    [[nodiscard]] NaneServices services() const noexcept {
+#ifdef _WIN32
+        return project_.services();
+#else
+        return {};
+#endif
+    }
 
     void before_update([[maybe_unused]] float seconds) {
 @updates@#ifdef _WIN32

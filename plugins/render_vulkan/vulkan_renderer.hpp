@@ -1,4 +1,5 @@
 #pragma once
+#include "nane_vegetation.h"
 
 #include "snow_surface.hpp"
 #include "scene_draw_capacity.hpp"
@@ -330,6 +331,11 @@ public:
         if (enabled && !lens_supported_) return false;
         bloom_enabled_ = enabled;
         return true;
+    }
+    void bind_project_services(NaneServices services) noexcept {
+        weather_ = WeatherSystem(services);
+        thunderstorm_ = Thunderstorm(services);
+        vegetation_ = nane_service<NaneVegetationV1>(services, "nane.vegetation");
     }
     void reset_weather(const WeatherSettings& weather) noexcept { weather_.reset(weather); ocean_time_seconds_ = ocean_phase_seconds_ = 0; ocean_spectra_ = {}; thunderstorm_.reset(); }
     void set_weather_paused(bool paused) noexcept {
@@ -948,6 +954,7 @@ private:
     static_assert(sizeof(GiJob) == 80);
     glm::vec4 gi_last_cloud_layer_{}, gi_last_cloud_wind_{}, gi_last_cloud_variation_{};
     WeatherSystem weather_{};
+    const NaneVegetationV1* vegetation_{}; // observer, detached before project unload
     Thunderstorm thunderstorm_{};
     GpuTexture cloud_noise_{};
     GpuTexture cloud_density_cache_{}, cloud_shadow_cache_{};
