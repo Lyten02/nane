@@ -17,6 +17,12 @@ install(DIRECTORY "${glm_SOURCE_DIR}/glm" "${nlohmann_json_SOURCE_DIR}/include/n
 install(FILES "${meshoptimizer_SOURCE_DIR}/src/meshoptimizer.h" "${stb_image_SOURCE_DIR}/stb_image.h"
     "${imguizmo_SOURCE_DIR}/src/ImGuizmo.h" "${dearimgui_SOURCE_DIR}/backends/imgui_impl_sdl3.h"
     DESTINATION include COMPONENT NaneTools)
+# Include the source package so offline studio builds need no additional checkout.
+install(FILES "${NaneUiKit_DIR}/NaneUiKitConfig.cmake" "${NaneUiKit_DIR}/NaneUiKitConfigVersion.cmake"
+    DESTINATION ui-kit COMPONENT NaneTools)
+install(FILES "${NaneUiKit_DIR}/src/ui_kit.cpp" DESTINATION ui-kit/src COMPONENT NaneTools)
+install(FILES "${NaneUiKit_DIR}/include/nane/ui_kit.hpp" DESTINATION ui-kit/include/nane COMPONENT NaneTools)
+install(FILES "${NaneUiKit_DIR}/include/nane/ui_kit.hpp" DESTINATION include/nane COMPONENT NaneTools)
 file(GLOB imgui_headers "${dearimgui_SOURCE_DIR}/*.h")
 install(FILES ${imgui_headers} DESTINATION include COMPONENT NaneTools)
 configure_file(cmake/NaneToolsConfig.cmake.in "${CMAKE_BINARY_DIR}/NaneToolsConfig.cmake" @ONLY)

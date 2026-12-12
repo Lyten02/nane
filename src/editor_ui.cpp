@@ -1,4 +1,5 @@
 #include "editor_ui.hpp"
+#include "editor_thumbnails.hpp"
 #include "material_spom_json.hpp"
 #include "editor_agents.hpp"
 
@@ -381,6 +382,24 @@ public:
     AssetImportWorker(const AssetImportWorker&) = delete;
     AssetImportWorker& operator=(const AssetImportWorker&) = delete;
 
+    // Only the most recent directory matters. Imports have priority and are
+    // the only jobs counted by busy(), so browsing never blocks Play.
+    void request_thumbnails(thumbnails::Request request) {
+        std::lock_guard lock(mutex_);
+        if (stopping_) return;
+        if (thumbnail_cancel_) thumbnail_cancel_->request_stop();
+        thumbnail_cancel_.emplace();
+        thumbnail_request_ = std::move(request);
+        condition_.notify_one();
+    }
+
+    std::optional<thumbnails::Atlas> take_thumbnails() {
+        if (!thumbnail_ready_.load(std::memory_order_acquire)) return {};
+        std::lock_guard lock(mutex_);
+        thumbnail_ready_.store(false, std::memory_order_release);
+        return std::exchange(thumbnail_result_, std::nullopt);
+    }
+
     [[nodiscard]] bool submit(Batch batch) {
         constexpr std::size_t maximum_pending_batches = 4U;
         std::lock_guard lock(mutex_);
@@ -430,6 +449,7 @@ public:
         {
             std::lock_guard lock(mutex_);
             stopping_ = true;
+            if (thumbnail_cancel_) thumbnail_cancel_->request_stop();
         }
         worker_.request_stop();
         condition_.notify_all();
@@ -481,10 +501,27 @@ private:
                     [this, &stop_token] {
                         return stopping_ ||
                             stop_token.stop_requested() ||
-                            !pending_.empty();
+                            !pending_.empty() || thumbnail_request_.has_value();
                     });
                 if (stopping_ || stop_token.stop_requested()) {
                     break;
+                }
+                if (pending_.empty()) {
+                    auto request = std::move(*thumbnail_request_);
+                    thumbnail_request_.reset();
+                    const auto token = thumbnail_cancel_->get_token();
+                    lock.unlock();
+                    try {
+                        auto result = thumbnails::prepare(request, token);
+                        std::lock_guard publish(mutex_);
+                        if (!token.stop_requested()) {
+                            thumbnail_result_ = std::move(result);
+                            thumbnail_ready_.store(true, std::memory_order_release);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "Skipping model previews: %s\n", e.what());
+                    }
+                    continue;
                 }
                 batch = std::move(pending_.front());
                 pending_.pop_front();
@@ -558,6 +595,10 @@ private:
 
     mutable std::mutex mutex_{};
     std::condition_variable condition_{};
+    std::optional<thumbnails::Request> thumbnail_request_;
+    std::optional<std::stop_source> thumbnail_cancel_;
+    std::optional<thumbnails::Atlas> thumbnail_result_;
+    std::atomic<bool> thumbnail_ready_{false};
     std::deque<Batch> pending_{};
     std::deque<AssetImportUiState::Completion> completed_{};
     std::atomic<std::size_t> outstanding_batches_{0U};
@@ -1849,6 +1890,7 @@ void EditorUi::load_workspace(bool restore_placement, bool automation) {
     workspace_.register_settings();
     ImGui::LoadIniSettingsFromDisk(ImGui::GetIO().IniFilename);
     previous_workspace_ = workspace_;
+    ui_kit_.set_compact(workspace_.compact_ui);
     track_window_ = restore_placement;
     if (track_window_) {
         workspace_.restore_window(main_window_);
@@ -2312,7 +2354,7 @@ bool EditorUi::select_node(
     additional_selection_.clear();
     group_anchor_ = {};
     const auto selected = scene.node(id);
-    focus_planting_inspector_ = selected && selected->get().kind == SceneNodeKind::vegetation_preset;
+    focus_inspector_ = selected.has_value();
     selected_node_ = id;
     name_buffer_node_ = {};
     inspector_edit_snapshot_.reset();
@@ -2399,6 +2441,20 @@ void EditorUi::begin_frame(
             SDL_GetWindowFromID(game_mouse_window_id_);
         if (captured == nullptr || SDL_GetKeyboardFocus() != captured) {
             set_game_mouse_capture(nullptr);
+        }
+    }
+    if (import_worker_) {
+        auto atlas = import_worker_->take_thumbnails();
+        if (atlas && !thumbnails_dirty_ && atlas->revision == thumbnail_revision_ && atlas->populated) {
+            RenderPreview next;
+            std::string error;
+            if (gui_.upload(next, atlas->pixels, "Editor model previews", error)) {
+                // The upload fence covers earlier submissions on the same graphics
+                // queue. No current frame has referenced the old texture yet.
+                thumbnail_atlas_.destroy(true);
+                thumbnail_atlas_ = std::move(next);
+                thumbnail_mask_ = atlas->populated;
+            }
         }
     }
     gui_.new_frame();
@@ -2517,40 +2573,10 @@ void EditorUi::build_workspace(
             ImGuiID left = 0U;
             ImGuiID right = 0U;
             ImGuiID bottom = 0U;
-            ImGuiID top = 0U;
-            ImGui::DockBuilderSplitNode(
-                center,
-                ImGuiDir_Left,
-                0.22F,
-                &left,
-                &center);
-            ImGui::DockBuilderSplitNode(
-                center,
-                ImGuiDir_Right,
-                0.32F,
-                &right,
-                &center);
-            ImGui::DockBuilderSplitNode(
-                center,
-                ImGuiDir_Down,
-                0.30F,
-                &bottom,
-                &center);
-            ImGui::DockBuilderSplitNode(
-                center,
-                ImGuiDir_Up,
-                0.16F,
-                &top,
-                &center);
-            if (ImGuiDockNode* const toolbar_node =
-                    ImGui::DockBuilderGetNode(top);
-                toolbar_node != nullptr) {
-                toolbar_node->LocalFlags |=
-                    ImGuiDockNodeFlags_NoTabBar |
-                    ImGuiDockNodeFlags_NoWindowMenuButton |
-                    ImGuiDockNodeFlags_NoCloseButton;
-            }
-            ImGui::DockBuilderDockWindow("Toolbar", top);
+            // Keep the inspector full height and let Assets span the tree and viewport.
+            ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.26F, &right, &center);
+            ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.26F, &bottom, &center);
+            ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.25F, &left, &center);
             ImGui::DockBuilderDockWindow(
                 "Scene Hierarchy", left);
             ImGui::DockBuilderDockWindow("Inspector", right);
@@ -2565,6 +2591,7 @@ void EditorUi::build_workspace(
             ImGui::DockBuilderDockWindow("Sequencer", bottom);
             ImGui::DockBuilderDockWindow("Scene View", center);
             ImGui::DockBuilderFinish(dockspace_id);
+            focus_inspector_ = true;
         }
         default_layout_initialized_ = true;
         reset_layout_requested_ = false;
@@ -2585,7 +2612,6 @@ void EditorUi::build_workspace(
         }
         ImGui::End();
     }
-    build_toolbar(scene, renderer, camera);
     build_hierarchy(scene);
     build_inspector(scene, renderer, camera);
 #ifdef NANE_EDITOR_WHITEBOX
@@ -2671,6 +2697,9 @@ void EditorUi::initialize_render_gui(Renderer& renderer) {
 
 void EditorUi::shutdown_render_gui() noexcept {
     set_game_mouse_capture(nullptr);
+    thumbnail_atlas_.destroy(true);
+    thumbnails_dirty_ = true;
+    thumbnail_mask_ = 0;
     gui_.shutdown();
 }
 
@@ -2687,9 +2716,18 @@ void EditorUi::build_main_menu(
     SceneDocument& scene,
     Renderer& renderer,
     FlyCamera& camera) {
-    if (!ImGui::BeginMainMenuBar()) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, ui_kit_.compact() ? 9.0F : 13.0F));
+    const bool menu_visible = ImGui::BeginMainMenuBar();
+    ImGui::PopStyleVar();
+    if (!menu_visible) {
         return;
     }
+    const float menu_y = ImGui::GetCursorPosY();
+    const float buttons_y = menu_y + (ImGui::GetWindowHeight() -
+        std::max(ImGui::GetFrameHeight(), ui_kit_.compact() ? 26.0F : 30.0F)) * 0.5F;
+    ImGui::SetCursorPosY(buttons_y);
+    ui_kit_.brand_lockup();
+    ImGui::SetCursorPosY(menu_y);
     if (ImGui::BeginMenu("File")) {
         const bool editable =
             play_state_ == EditorPlayState::edit;
@@ -3081,6 +3119,10 @@ void EditorUi::build_main_menu(
         ImGui::MenuItem("Sequencer", nullptr, &workspace_.panels.sequencer);
         ImGui::MenuItem("Navigation & AI", nullptr, &workspace_.panels.navigation_ai);
         ImGui::Separator();
+        if (ImGui::MenuItem("Compact interface", nullptr, ui_kit_.compact())) {
+            workspace_.compact_ui = !workspace_.compact_ui;
+            ui_kit_.set_compact(workspace_.compact_ui);
+        }
         if (ImGui::MenuItem("Reset editor layout")) {
             workspace_.panels = {};
             workspace_.panels.material = material_editor_ && material_editor_->dirty;
@@ -3092,32 +3134,47 @@ void EditorUi::build_main_menu(
         }
         ImGui::EndMenu();
     }
+    ImGui::SetCursorPosY(buttons_y);
+    build_toolbar(scene, renderer, camera);
     ImGui::EndMainMenuBar();
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 4));
+    const bool status_visible = ImGui::BeginViewportSideBar("##EditorStatus", ImGui::GetMainViewport(),
+        ImGuiDir_Down, ImGui::GetFontSize() + 9.0F, ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoDocking);
+    ImGui::PopStyleVar();
+    if (status_visible) {
+        const bool dirty = scene_is_dirty(scene);
+        ImGui::TextColored(EditorUiKit::color(dirty ? EditorTone::warning : EditorTone::success),
+            "%s", dirty ? "Unsaved changes" : "Saved");
+        if (!scene_file_status_.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", scene_file_status_.c_str());
+        ImGui::SameLine(0, 20);
+        ImGui::TextDisabled("%s", play_state_name(play_state_));
+        if (const auto selection = scene.node(selected_node_)) {
+            ImGui::SameLine(0, 20);
+            ImGui::TextUnformatted(selection->get().name.c_str());
+        }
+    }
+    ImGui::End();
 }
 
 void EditorUi::build_toolbar(
     SceneDocument& scene,
     Renderer& renderer,
     FlyCamera& camera) {
-    ImGui::SetNextWindowSize(
-        ImVec2(840.0F, 66.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(
-            "Toolbar",
-            nullptr,
-            ImGuiWindowFlags_NoScrollbar |
-                ImGuiWindowFlags_NoScrollWithMouse)) {
-        ImGui::End();
-        return;
-    }
-
-    ui_kit_.brand_lockup();
+    const float tool_y = ImGui::GetCursorPosY();
+    const float right = ImGui::GetWindowWidth() -
+        (play_state_ == EditorPlayState::edit ? 206.0F : 304.0F) * ImGui::GetFontSize() / 15.0F;
     if (!project_name_.empty()) {
-        ImGui::SameLine(0.0F, 10.0F);
-        ui_kit_.badge(project_name_.c_str(), EditorTone::primary);
+        const float width = ImGui::CalcTextSize(project_name_.c_str()).x;
+        const float x = std::max(ImGui::GetCursorPosX() + 14, (ImGui::GetWindowWidth() - width) * 0.5F);
+        if (x + width + 20 < right) {
+            ImGui::SetCursorPosX(x);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(EditorUiKit::muted_text_color(), "%s", project_name_.c_str());
+        }
     }
-    ImGui::SameLine(0.0F, 15.0F);
-    ImGui::AlignTextToFramePadding();
-
+    ImGui::SetCursorPos(ImVec2(std::max(ImGui::GetCursorPosX() + 8, right), tool_y));
     const bool editable = play_state_ == EditorPlayState::edit;
     if (ui_kit_.icon_button(
             "SaveScene",
@@ -3170,7 +3227,7 @@ void EditorUi::build_toolbar(
                 "Stop",
                 EditorIcon::stop,
                 "Stop",
-                EditorButtonStyle::primary)) {
+                EditorButtonStyle::danger)) {
             stop_play(scene);
         }
         ImGui::SameLine();
@@ -3219,24 +3276,6 @@ void EditorUi::build_toolbar(
             "queue and a supported desktop backend.");
     }
 
-    ImGui::SameLine(0.0F, 14.0F);
-    ui_kit_.badge(
-        play_state_name(play_state_),
-        play_state_ == EditorPlayState::edit
-            ? EditorTone::neutral
-            : play_state_ == EditorPlayState::playing
-            ? EditorTone::success
-            : EditorTone::warning);
-    ImGui::SameLine(0.0F, 6.0F);
-    const bool dirty = scene_is_dirty(scene);
-    ui_kit_.badge(
-        dirty ? "UNSAVED" : "SAVED",
-        dirty ? EditorTone::warning : EditorTone::success);
-    if (!scene_file_status_.empty() &&
-        ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", scene_file_status_.c_str());
-    }
-    ImGui::End();
 }
 
 void EditorUi::build_hierarchy(SceneDocument& scene) {
@@ -3246,14 +3285,10 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
         ImGui::End();
         return;
     }
-    ui_kit_.panel_header(
-        EditorIcon::folder,
-        "SCENE HIERARCHY",
-        "Objects, collections and visibility");
     ImGui::SetNextItemWidth(-1.0F);
     static_cast<void>(ImGui::InputTextWithHint(
         "##HierarchyFilter",
-        "Search objects...",
+        "Find in scene",
         hierarchy_filter_.data(),
         hierarchy_filter_.size()));
     if (ImGui::SmallButton("Expand all")) {
@@ -3327,6 +3362,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
                     node.visible);
             if (row_result.selected) {
                 pick_node(scene, row.id, ImGui::GetIO().KeyCtrl);
+                focus_inspector_ = true;
             }
             if (row_result.expansion_toggled) {
                 scene.set_expanded(row.id, !node.expanded);
@@ -3502,7 +3538,7 @@ void EditorUi::build_inspector(
     FlyCamera& camera) {
     ImGui::SetNextWindowSize(
         ImVec2(340.0F, 570.0F), ImGuiCond_FirstUseEver);
-    if (std::exchange(focus_planting_inspector_, false)) ImGui::SetNextWindowFocus();
+    if (std::exchange(focus_inspector_, false)) ImGui::SetNextWindowFocus();
     if (!ImGui::Begin("Inspector")) {
         ImGui::End();
         return;
@@ -3610,9 +3646,9 @@ void EditorUi::build_inspector(
             ui_kit_.property_row("Asset");
             ImGui::TextWrapped("%s", node.asset_path.c_str());
             ui_kit_.property_row("Detail AA");
-            int selected = static_cast<int>(node.detail_aa);
-            if (ImGui::Combo("##ObjectDetailAA", &selected, "Asset default\0Off\0Filtered coverage\0")) {
-                node.detail_aa = static_cast<ObjectAntiAliasing>(selected);
+            int detail_override = static_cast<int>(node.detail_aa);
+            if (ImGui::Combo("##ObjectDetailAA", &detail_override, "Asset default\0Off\0Filtered coverage\0")) {
+                node.detail_aa = static_cast<ObjectAntiAliasing>(detail_override);
                 changed = true;
             }
         }
@@ -7050,7 +7086,7 @@ void EditorUi::draw_scene_image(
         const ImVec2 minimum = ImGui::GetItemRectMin();
         const ImVec2 maximum = ImGui::GetItemRectMax();
         const float x = std::max(minimum.x + 10.0F, maximum.x - ImGui::CalcTextSize(stats).x - 39.0F);
-        const float y = minimum.y + ((!fullscreen && x < minimum.x + 150.0F) ? 40.0F : 10.0F);
+        const float y = minimum.y + ((!fullscreen && x < minimum.x + 290.0F) ? 60.0F : 10.0F);
         ImDrawList* draw = ImGui::GetWindowDrawList();
         draw->PushClipRect(minimum, maximum, true);
         ui_kit_.viewport_badge(ImVec2(x, y), stats, EditorTone::neutral);
@@ -7118,74 +7154,6 @@ void EditorUi::build_viewport(
         }
     }
 
-    ImGui::BeginDisabled(!editable);
-    if (ImGui::RadioButton(
-            "W  Move",
-            workspace_.operation == EditorGizmoOperation::translate)) {
-        workspace_.operation = EditorGizmoOperation::translate;
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton(
-            "E  Rotate",
-            workspace_.operation == EditorGizmoOperation::rotate)) {
-        workspace_.operation = EditorGizmoOperation::rotate;
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton(
-            "R  Scale",
-            workspace_.operation == EditorGizmoOperation::scale)) {
-        workspace_.operation = EditorGizmoOperation::scale;
-    }
-    ImGui::SameLine(0.0F, 18.0F);
-    ImGui::SetNextItemWidth(82.0F);
-    const char* const spaces[] = {"World", "Local"};
-    int space_index = workspace_.space == EditorGizmoSpace::world ? 0 : 1;
-    if (ImGui::Combo(
-            "##GizmoSpace", &space_index, spaces,
-            static_cast<int>(std::size(spaces)))) {
-        workspace_.space = space_index == 0
-            ? EditorGizmoSpace::world
-            : EditorGizmoSpace::local;
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Transform orientation");
-    }
-    ImGui::SameLine();
-    static_cast<void>(ImGui::Checkbox("Snap", &workspace_.snap));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(76.0F);
-    float* snap_value = &workspace_.translation_snap;
-    const char* snap_format = "%.2f";
-    float snap_speed = 0.05F;
-    if (workspace_.operation == EditorGizmoOperation::rotate) {
-        snap_value = &workspace_.rotation_snap;
-        snap_format = "%.0f deg";
-        snap_speed = 1.0F;
-    } else if (workspace_.operation == EditorGizmoOperation::scale) {
-        snap_value = &workspace_.scale_snap;
-        snap_format = "%.2f";
-        snap_speed = 0.01F;
-    }
-    static_cast<void>(ImGui::DragFloat(
-        "##GizmoSnap", snap_value, snap_speed, 0.01F, 100.0F,
-        snap_format, ImGuiSliderFlags_AlwaysClamp));
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(
-            "Snap step. Hold Ctrl for temporary snapping.");
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine(0.0F, 14.0F);
-    bool wireframe = renderer.wireframe();
-    ImGui::BeginDisabled(!renderer.wireframe_supported());
-    if (ImGui::Checkbox("Wireframe (F4)", &wireframe)) toggle_wireframe(renderer);
-    ImGui::EndDisabled();
-    ImGui::SameLine(0.0F, 10.0F);
-    static_cast<void>(ImGui::Checkbox("Skeleton", &workspace_.skeleton));
-    ImGui::SameLine(0.0F, 10.0F);
-    static_cast<void>(ImGui::Checkbox("Splines", &workspace_.splines));
-    ImGui::SameLine(0.0F, 10.0F);
-    static_cast<void>(ImGui::Checkbox("Nav & AI", &workspace_.navigation));
-
     draw_scene_image(scene, renderer, performance, now, false);
     const bool viewport_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
     const bool viewport_hovered_now = viewport_hovered_;
@@ -7199,30 +7167,11 @@ void EditorUi::build_viewport(
         3.0F,
         0,
         1.0F);
-    ui_kit_.viewport_badge(
-        ImVec2(
-            image_minimum.x + 10.0F,
-            image_minimum.y + 10.0F),
-        play_state_ == EditorPlayState::edit
-            ? "EDIT CAMERA"
-            : play_state_ == EditorPlayState::playing
-            ? "GAME RUNNING"
-            : "GAME PAUSED",
-        play_state_ == EditorPlayState::edit
-            ? EditorTone::info
-            : play_state_ == EditorPlayState::playing
-            ? EditorTone::success
-            : EditorTone::warning);
-    ui_kit_.viewport_badge(
-        ImVec2(
-            image_minimum.x + 10.0F,
-            image_maximum.y - 34.0F),
-        play_state_ == EditorPlayState::edit
-            ? (placing_piece ? "LMB PLACE  /  ESC FINISH" : "LMB SELECT  /  RMB + WASD  /  F FOCUS")
-            : game_mouse_window_id_ != 0U
-            ? "WASD MOVE  /  SHIFT RUN  /  SPACE JUMP  /  ESC RELEASE"
-            : "LMB CAPTURE MOUSE  /  WASD MOVE  /  SPACE JUMP",
-        EditorTone::purple);
+    ui_kit_.viewport_badge(ImVec2(image_minimum.x + 10.0F, image_maximum.y - 35.0F),
+        editable ? (placing_piece ? "LMB Place  /  Esc Finish" : "Scene View") :
+        play_state_ == EditorPlayState::paused ? "Paused" :
+        game_mouse_window_id_ != 0U ? "Playing  /  Esc Release" : "Playing  /  Click to capture",
+        editable ? EditorTone::neutral : EditorTone::success);
 
     const float image_width = image_maximum.x - image_minimum.x;
     const float image_height = image_maximum.y - image_minimum.y;
@@ -7260,7 +7209,7 @@ void EditorUi::build_viewport(
                 selection_minimum,
                 selection_maximum,
                 ImGui::ColorConvertFloat4ToU32(
-                    EditorUiKit::color(EditorTone::info)),
+                    EditorUiKit::color(EditorTone::primary)),
                 2.0F,
                 0,
                 1.5F);
@@ -7566,6 +7515,81 @@ void EditorUi::build_viewport(
         }
         ImGui::EndDragDropTarget();
     }
+    // Draw after the image drop target. The child owns pointer hits over the tools.
+    if (editable && image_width > 182.0F && image_height > 95.0F) {
+        ImGui::SetCursorScreenPos(ImVec2(image_minimum.x + 10, image_minimum.y + 10));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4, 4));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3, 3));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_WindowBg));
+        const float side = std::max(ImGui::GetFrameHeight(), ui_kit_.compact() ? 26.0F : 30.0F);
+        const bool tools = ImGui::BeginChild("##SceneTools", ImVec2(side * 4 + 20, side + 10),
+            ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+        if (tools) {
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3, 3));
+            const auto operation = [&](EditorIcon icon, const char* label, EditorGizmoOperation value) {
+                if (ui_kit_.icon_button(label, icon, label, EditorButtonStyle::quiet, true,
+                                        workspace_.operation == value)) workspace_.operation = value;
+                ImGui::SameLine();
+            };
+            operation(EditorIcon::move, "Move (W)", EditorGizmoOperation::translate);
+            operation(EditorIcon::rotate, "Rotate (E)", EditorGizmoOperation::rotate);
+            operation(EditorIcon::scale, "Scale (R)", EditorGizmoOperation::scale);
+            if (ui_kit_.icon_button("SceneOptions", EditorIcon::options, "Orientation, snap and overlays"))
+                ImGui::OpenPopup("SceneOptionsMenu");
+            ImGui::PopStyleVar();
+            if (ImGui::BeginPopup("SceneOptionsMenu")) {
+                ImGui::SetNextItemWidth(82.0F);
+                const char* const spaces[] = {"World", "Local"};
+                int space_index = workspace_.space == EditorGizmoSpace::world ? 0 : 1;
+                if (ImGui::Combo(
+                        "##GizmoSpace", &space_index, spaces,
+                        static_cast<int>(std::size(spaces)))) {
+                    workspace_.space = space_index == 0
+                        ? EditorGizmoSpace::world
+                        : EditorGizmoSpace::local;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Transform orientation");
+                }
+                ImGui::SameLine();
+                static_cast<void>(ImGui::Checkbox("Snap", &workspace_.snap));
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(76.0F);
+                float* snap_value = &workspace_.translation_snap;
+                const char* snap_format = "%.2f";
+                float snap_speed = 0.05F;
+                if (workspace_.operation == EditorGizmoOperation::rotate) {
+                    snap_value = &workspace_.rotation_snap;
+                    snap_format = "%.0f deg";
+                    snap_speed = 1.0F;
+                } else if (workspace_.operation == EditorGizmoOperation::scale) {
+                    snap_value = &workspace_.scale_snap;
+                    snap_format = "%.2f";
+                    snap_speed = 0.01F;
+                }
+                static_cast<void>(ImGui::DragFloat(
+                    "##GizmoSnap", snap_value, snap_speed, 0.01F, 100.0F,
+                    snap_format, ImGuiSliderFlags_AlwaysClamp));
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "Snap step. Hold Ctrl for temporary snapping.");
+                }
+                ImGui::Separator();
+                bool wireframe = renderer.wireframe();
+                ImGui::BeginDisabled(!renderer.wireframe_supported());
+                if (ImGui::Checkbox("Wireframe (F4)", &wireframe)) toggle_wireframe(renderer);
+                ImGui::EndDisabled();
+                static_cast<void>(ImGui::Checkbox("Skeleton", &workspace_.skeleton));
+                static_cast<void>(ImGui::Checkbox("Splines", &workspace_.splines));
+                static_cast<void>(ImGui::Checkbox("Nav & AI", &workspace_.navigation));
+
+                ImGui::EndPopup();
+            }
+        }
+        ImGui::EndChild();
+    }
     ImGui::End();
 }
 
@@ -7650,6 +7674,7 @@ void EditorUi::build_assets(
             EditorIcon::folder,
             "Go to parent folder")) {
         if (asset_browser_.navigate_up(asset_error_)) {
+            thumbnails_dirty_ = true;
             selected_asset_.reset();
         }
     }
@@ -7659,6 +7684,7 @@ void EditorUi::build_assets(
             EditorIcon::refresh,
             "Refresh current folder")) {
         if (asset_browser_.refresh(asset_error_)) {
+            thumbnails_dirty_ = true;
             selected_asset_.reset();
         }
     }
@@ -7792,9 +7818,10 @@ void EditorUi::build_assets(
         }
     }
     ImGui::SameLine();
-    ui_kit_.badge(
-        asset_browser_.current_directory_display().data(),
-        EditorTone::neutral);
+    if (ui_kit_.icon_button("AssetLayout", workspace_.asset_grid ? EditorIcon::list : EditorIcon::grid,
+            workspace_.asset_grid ? "Show list" : "Show tiles")) workspace_.asset_grid = !workspace_.asset_grid;
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", asset_browser_.current_directory_display().data());
     if (!asset_error_.empty()) {
         ui_kit_.status_text(
             asset_error_.c_str(),
@@ -7809,6 +7836,16 @@ void EditorUi::build_assets(
     }
     const auto entries = asset_browser_.entries();
     const std::size_t entry_count = entries.size();
+    if (thumbnails_dirty_ && workspace_.asset_grid && import_worker_) {
+        thumbnail_mask_ = 0;
+        thumbnails_dirty_ = false;
+        thumbnails::Request request{++thumbnail_revision_, asset_browser_.root(), {}};
+        for (unsigned i = 0; i < std::min<std::size_t>(entries.size(), thumbnails::capacity); ++i) {
+            if (entries[i].kind == AssetEntryKind::model)
+                request.models.emplace_back(i, entries[i].relative_path);
+        }
+        if (!request.models.empty()) import_worker_->request_thumbnails(std::move(request));
+    }
     ImGui::BeginChild(
         "AssetList",
         ImVec2(0.0F, -34.0F),
@@ -7831,24 +7868,50 @@ void EditorUi::build_assets(
         external_drop_->region_valid =
             external_drop_->window_id != 0U;
     }
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const int columns = workspace_.asset_grid ? std::max(1, static_cast<int>((width + gap) / (106.0F + gap))) : 1;
+    const float tile_width = std::max(1.0F, std::floor((width + gap) / static_cast<float>(columns) - gap));
+    const int count = static_cast<int>(entry_count);
     ImGuiListClipper clipper;
-    clipper.Begin(static_cast<int>(entry_count));
+    clipper.Begin((count + columns - 1) / columns);
     while (clipper.Step()) {
-        for (int index = clipper.DisplayStart;
-             index < clipper.DisplayEnd;
-             ++index) {
+        for (int index = clipper.DisplayStart * columns;
+             index < std::min(count, clipper.DisplayEnd * columns); ++index) {
+            if (index % columns != 0) ImGui::SameLine();
             const AssetEntry& entry =
                 entries[static_cast<std::size_t>(index)];
             ImGui::PushID(index);
+            const auto slot = static_cast<unsigned>(index);
+            const bool preview = slot < thumbnails::capacity && (thumbnail_mask_ & (std::uint64_t{1} << slot));
+            const float step = 1.0F / thumbnails::columns;
+            const ImVec2 uv(static_cast<float>(slot % thumbnails::columns) * step,
+                            static_cast<float>(slot / thumbnails::columns) * step);
+            const char* label = entry.display_name.c_str();
+            char caption[256];
+            if (workspace_.asset_grid && entry.kind != AssetEntryKind::directory) {
+                for (const std::string_view suffix : {".naneasset.json", ".nanematerial.json", ".naneprefab.json"}) {
+                    if (!entry.display_name.ends_with(suffix)) continue;
+                    const auto length = entry.display_name.size() - suffix.size();
+                    if (length > 0 && length < sizeof(caption)) {
+                        entry.display_name.copy(caption, length);
+                        caption[length] = '\0';
+                        label = caption;
+                    }
+                    break;
+                }
+            }
             const EditorAssetRowResult row_result =
                 ui_kit_.asset_row(
                     "Asset",
                     asset_icon(entry.kind),
-                    entry.display_name.c_str(),
+                    label,
                     asset_kind_name(entry.kind),
                     selected_asset_ &&
                         selected_asset_->relative_path ==
-                            entry.relative_path);
+                            entry.relative_path,
+                    workspace_.asset_grid ? tile_width : 0.0F,
+                    preview ? thumbnail_atlas_.imgui_id() : ImTextureID{}, uv, ImVec2(uv.x + step, uv.y + step));
             if (row_result.activated) {
                 selected_asset_ = entry;
                 if (row_result.double_clicked &&
@@ -7978,6 +8041,7 @@ void EditorUi::build_assets(
     if (pending_asset_directory_) {
         if (asset_browser_.navigate_to(
                 *pending_asset_directory_, asset_error_)) {
+            thumbnails_dirty_ = true;
             selected_asset_.reset();
         }
         pending_asset_directory_.reset();
@@ -8581,6 +8645,7 @@ void EditorUi::build_landscape(
 }
 
 void EditorUi::refresh_asset_browser() noexcept {
+    thumbnails_dirty_ = true;
     std::string ignored_error;
     if (asset_browser_.refresh(ignored_error) && selected_asset_) {
         bool still_present = false;
@@ -9027,6 +9092,7 @@ void EditorUi::process_import_pipeline() {
             "Created " + path_to_utf8(*item.generated_scene);
         return true;
     });
+    thumbnails_dirty_ = true;
     if (completed.empty()) {
         static_cast<void>(asset_browser_.refresh(asset_error_));
         return;
@@ -9050,6 +9116,7 @@ void EditorUi::process_import_pipeline() {
             import_ui_->completions.size() - succeeded) +
         " failed.";
     if (asset_browser_.refresh(asset_error_)) {
+        thumbnails_dirty_ = true;
         selected_asset_.reset();
     }
 }

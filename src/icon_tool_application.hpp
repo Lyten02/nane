@@ -1,7 +1,7 @@
 #pragma once
 
 #include "gui_window.hpp"
-#include "editor_ui_kit.hpp"
+#include <nane/ui_kit.hpp>
 #include "icon_system.hpp"
 #include "project_system.hpp"
 

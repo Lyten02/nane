@@ -35,6 +35,7 @@ install(DIRECTORY "${CMAKE_BINARY_DIR}/bin/shaders" "${CMAKE_BINARY_DIR}/bin/ass
 install(FILES "${CMAKE_BINARY_DIR}/bin/render_runtime.json" DESTINATION bin COMPONENT Engine)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/nane-release.json" "{\"product\":\"nane\",\"version\":\"${PROJECT_VERSION}\",\"platform\":\"${platform}\",\"configuration\":\"Release\"}\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/nane-release.json" DESTINATION bin COMPONENT Engine)
+install(FILES "${NaneUiKit_DIR}/include/nane/ui_kit.hpp" DESTINATION include/nane COMPONENT Engine)
 install(DIRECTORY "${NANE_ENGINE_SOURCE}/src/" DESTINATION include COMPONENT Engine FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h" PATTERN "*.inl")
 install(DIRECTORY "${glm_SOURCE_DIR}/glm" "${nlohmann_json_SOURCE_DIR}/include/nlohmann" DESTINATION include COMPONENT Engine)
 install(FILES "${NANE_ENGINE_SOURCE}/cmake/NaneEngineSdk.cmake" DESTINATION cmake COMPONENT Engine)

@@ -3,7 +3,7 @@
 #include "asset_browser.hpp"
 #include "audio_engine.hpp"
 #include "cooked_model_asset.hpp"
-#include "editor_ui_kit.hpp"
+#include <nane/ui_kit.hpp>
 #include "editor_workspace.hpp"
 #include "fly_camera.hpp"
 #include "gameplay_session.hpp"
@@ -529,7 +529,7 @@ private:
     [[nodiscard]] std::vector<SceneNodeId> selection_roots(const SceneDocument& scene) const;
     void snap_selection(SceneDocument& scene, Renderer& renderer);
     SceneNodeId selected_node_{};
-    bool focus_planting_inspector_ = false;
+    bool focus_inspector_ = false;
     SceneNodeId pending_delete_{};
     SceneNodeId pending_duplicate_{};
     SceneNodeId delete_confirmation_{};
@@ -577,6 +577,10 @@ private:
         viewport_extent_changed_at_{};
 
     AssetBrowser asset_browser_{};
+    RenderPreview thumbnail_atlas_{};
+    std::uint64_t thumbnail_revision_ = 0;
+    std::uint64_t thumbnail_mask_ = 0;
+    bool thumbnails_dirty_ = true;
     std::unique_ptr<AssetImportWorker> import_worker_;
     std::unique_ptr<AssetImportUiState> import_ui_;
     std::unique_ptr<ExternalAssetDropState> external_drop_;

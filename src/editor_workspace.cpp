@@ -27,6 +27,8 @@ void fields(EditorWorkspace& w, Visit visit) {
     visit("Splines", w.splines);
     visit("NavigationOverlay", w.navigation);
     visit("ViewportStats", w.viewport_stats);
+    visit("CompactUi", w.compact_ui);
+    visit("AssetGrid", w.asset_grid);
     visit("Wireframe", w.wireframe);
     visit("WeatherPreview", w.weather_preview);
     visit("Operation", w.operation, 0, static_cast<int>(EditorGizmoOperation::scale));

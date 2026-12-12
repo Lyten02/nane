@@ -34,6 +34,8 @@ bool check_workspace() {
         w.panels.sequencer = w.panels.navigation_ai = w.panels.audio_input = false;
         w.skeleton = w.splines = w.navigation = w.viewport_stats = false;
         w.wireframe = w.weather_preview = true;
+        w.asset_grid = false;
+        w.compact_ui = true;
         w.operation = nane::EditorGizmoOperation::scale;
         w.space = nane::EditorGizmoSpace::local;
         w.snap = true;

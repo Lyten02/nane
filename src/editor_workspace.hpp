@@ -40,6 +40,8 @@ struct EditorWorkspace {
     bool splines = true;
     bool navigation = true;
     bool viewport_stats = true;
+    bool compact_ui = false;
+    bool asset_grid = true;
     bool wireframe = false;
     bool weather_preview = false;
     EditorGizmoOperation operation = EditorGizmoOperation::translate;
