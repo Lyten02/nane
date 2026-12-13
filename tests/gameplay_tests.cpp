@@ -920,6 +920,11 @@ int main() {
                 walking.update({}, {-1.0F, 0.0F, 0.0F}, 1.0F / 60.0F, world, 1U);
             }
             const glm::vec3 start = walking.position();
+            for (int frame = 0; frame < frames_per_second; ++frame) {
+                walking.update({}, {-1.0F, 0.0F, 0.0F}, 1.0F / static_cast<float>(frames_per_second), world, 1U);
+            }
+            expect(walking.grounded() && walking.position() == start,
+                   "standing on a walkable slope does not dirty the camera or player transform");
             for (int frame = 0; frame < frames_per_second / 2; ++frame) {
                 walking.update({.forward = true}, {-1.0F, 0.0F, 0.0F},
                                1.0F / static_cast<float>(frames_per_second), world, 1U);
@@ -928,6 +933,18 @@ int main() {
             expect(walking.grounded() && close_to(start.x - end.x, 1.75F, 0.08F) &&
                        close_to(start.z, end.z, 0.035F),
                    "downhill ground snapping preserves commanded travel across triangle seams");
+            walking.update({}, {-1.0F, 0.0F, 0.0F}, 1.0F / 60.0F, world, 1U);
+            const auto stopped = walking.position();
+            walking.update({}, {-1.0F, 0.0F, 0.0F}, 1.0F / 60.0F, world, 1U);
+            expect(walking.grounded() && walking.position() == stopped,
+                   "releasing movement on a slope stops lateral drift");
+            auto jumping = walking;
+            jumping.update({.jump = true}, {-1.0F, 0.0F, 0.0F}, 1.0F / 60.0F, world, 1U);
+            expect(!jumping.grounded() && jumping.position().y > stopped.y,
+                   "standing on a slope permits jumping");
+            walking.update({}, {-1.0F, 0.0F, 0.0F}, 1.0F / 60.0F, world, 0U);
+            expect(!walking.grounded() && walking.position().y < stopped.y,
+                   "a resting character falls when the support vanishes");
         }
         const auto sup_low = world.sample_supporting_height(18.8F, 0.5F, 5.0F, 20.0F, 1U);
         const auto sup_high = world.sample_supporting_height(21.2F, -0.5F, 5.0F, 20.0F, 1U);

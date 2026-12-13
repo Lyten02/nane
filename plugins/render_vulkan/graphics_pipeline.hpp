@@ -33,6 +33,8 @@ public:
     GraphicsPipeline* opaque{};
     GraphicsPipeline* standard{};
     GraphicsPipeline* skin{};
+    GraphicsPipeline* covered_standard{};
+    GraphicsPipeline* foliage{};
 
 private:
     struct Definition;

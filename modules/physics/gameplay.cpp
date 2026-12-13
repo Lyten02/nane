@@ -367,6 +367,15 @@ void CharacterController::update(
     }
 
     const glm::vec3 pre_gravity_pos = position_;
+    const bool standing = was_grounded && move_len_sq <= direction_epsilon && !just_jumped_;
+    constexpr float support_slop = 1.0e-4F;
+    // The penetration solver pushes along contact normals. Project its support
+    // back to the queried XZ so gravity cannot walk a resting capsule downhill.
+    const auto support_height = [](const CapsuleContactResult& ground, glm::vec3 feet) noexcept {
+        const auto offset = ground.resolved_feet - feet;
+        const auto normal = ground.ground_normal; // grounded implies normal.y >= 0.05
+        return ground.resolved_feet.y + (normal.x * offset.x + normal.z * offset.z) / normal.y;
+    };
     vertical_velocity_ -= config_.gravity * delta;
     const float pre_contact_fall_speed = std::max(0.0F, -vertical_velocity_);
     const float total_dy = vertical_velocity_ * delta;
@@ -389,6 +398,10 @@ void CharacterController::update(
             vertical_velocity_ = 0.0F;
         }
         if (v_contact.grounded && vertical_velocity_ <= 0.0F) {
+            if (standing && !v_contact.hit_wall && !v_contact.hit_ceiling &&
+                std::abs(support_height(v_contact, pre_gravity_pos) - pre_gravity_pos.y) <= support_slop) {
+                position_ = pre_gravity_pos;
+            }
             if (!was_grounded) {
                 landing_impact_speed_ =
                     std::max(landing_impact_speed_, pre_contact_fall_speed);
@@ -413,18 +426,12 @@ void CharacterController::update(
             config_.capsule_height,
             walkable_cos,
             layer_mask);
-        // The probe moves along contact normals, including sideways across
-        // seams. Use the support plane's height at the actual capsule XZ.
-        float support_y = probe.resolved_feet.y;
-        if (probe.grounded) {
-            const auto offset = probe.resolved_feet - position_;
-            support_y += (probe.ground_normal.x * offset.x +
-                          probe.ground_normal.z * offset.z) / probe.ground_normal.y;
-        }
+        const float support_y = probe.grounded ? support_height(probe, position_) : probe.resolved_feet.y;
         if (probe.grounded && !probe.hit_wall && !probe.hit_ceiling &&
             support_y >= position_.y - max_snap_drop - 1.0e-3F &&
             support_y <= pre_gravity_pos.y + 1.0e-2F) {
-            position_.y = support_y;
+            position_.y = standing && std::abs(support_y - pre_gravity_pos.y) <= support_slop
+                ? pre_gravity_pos.y : support_y;
             vertical_velocity_ = 0.0F;
             landed = true;
         } else {

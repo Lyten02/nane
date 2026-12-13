@@ -110,7 +110,7 @@ struct CliOptions {
     ColorGradingLutSize color_grading_lut_size = ColorGradingLutSize::size_32;
     SubsurfaceMode subsurface = SubsurfaceMode::off;
     bool subsurface_override = false;
-    DepthPrepass depth_prepass = DepthPrepass::off;
+    DepthPrepass depth_prepass = DepthPrepass::automatic;
     bool depth_prepass_override = false;
     ModelVertexFormat model_vertex_format = ModelVertexFormat::automatic;
     LodFadePattern lod_fade = LodFadePattern::off;

@@ -13280,14 +13280,15 @@ void EditorUi::build_performance(
         to_token(renderer.color_grading_actual()).data(),
         grading_lut_size(renderer.color_grading_lut_size()));
     if (ImGui::BeginCombo("Depth prepass", to_token(renderer.depth_prepass()).data())) {
-        for (const auto prepass : {DepthPrepass::off, DepthPrepass::partial, DepthPrepass::full}) {
+        for (const auto prepass : {DepthPrepass::automatic, DepthPrepass::off, DepthPrepass::partial, DepthPrepass::full}) {
             if (ImGui::Selectable(to_token(prepass).data(), renderer.depth_prepass() == prepass))
                 static_cast<void>(renderer.set_depth_prepass(prepass));
         }
         ImGui::EndCombo();
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-        ImGui::SetTooltip("Partial covers terrain and primitives; full also includes imported opaque models.");
+        ImGui::SetTooltip("Auto uses full depth for dense foliage and eligible clustered lighting.\n"
+                          "Partial covers terrain and primitives. Full includes imported opaque models.");
     if (renderer.depth_prepass_actual() != renderer.depth_prepass()) {
         ImGui::TextDisabled("Actual %s (automatic prepass)",
                             to_token(renderer.depth_prepass_actual()).data());

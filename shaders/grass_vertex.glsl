@@ -26,27 +26,82 @@ const float NANE_GRASS_CREST_DIELECTRIC_F0 = 0.065;
 
 layout(set = 1, binding = 5, std140) uniform GrassWindMaterial
 {
-    layout(offset = 16) vec4 wave; // world-space XZ wave vector, angular frequency, active
+    // w = 1: authored grass vector, w = 3: grass wave number along weather
+    // heading. w = 2: canopy base, reciprocal height and tip displacement.
+    layout(offset = 16) vec4 wave;
     vec4 response;                 // bend, sheen, world direction X/Z
     vec4 impostorCenter;           // model-local center, active
     vec4 impostorRadii;            // bake normalization
 } grassWind;
 
-struct GrassWaveSample { vec2 offsetXZ; vec2 slopeXZ; float sheen; };
+// Appended after water data in the shared frame buffer. Forcing = world
+// direction XZ, wind force, and clip space span of a shadow texel.
+#define NANE_WIND_FRAME \
+    layout(offset = 15312) vec4 windForcing; \
+    vec4 previousWindForcing; \
+    vec4 windPixelPlane; \
+    vec4 previousWindPixelPlane;
 
-GrassWaveSample grassWave(vec3 rest, float seconds, vec4 row0, vec4 row2)
+struct GrassWaveSample { vec2 offsetXZ; vec2 slopeXZ; float sheen; float legacy; };
+
+// The same function supplies depth, indexed and mesh color, velocity and shadow
+// casters. The pixel plane is constant for an orthographic shadow projection.
+GrassWaveSample grassWave(vec3 rest, float seconds, vec4 row0, vec4 row1, vec4 row2,
+                          vec4 forcing, vec4 pixelPlane)
 {
-    GrassWaveSample result = GrassWaveSample(vec2(0), vec2(0), 0.0);
+    GrassWaveSample result = GrassWaveSample(vec2(0), vec2(0), 0.0, 0.0);
+    bool legacy = grassWind.wave.w == 0.0;
+    if ((legacy && (!NANE_ENABLE_GPU_GRASS || seconds <= 0.0)) ||
+        seconds == 0.0 || forcing.z == 0.0) return result;
     seconds = abs(seconds);
-    if (grassWind.wave.w == 0.0 || seconds == 0.0) return result;
-    vec4 point = vec4(rest, 1.0);
-    vec2 worldXZ = vec2(dot(row0, point), dot(row2, point));
-    float crest = 0.5 + 0.5 * sin(dot(worldXZ, grassWind.wave.xy) - seconds * grassWind.wave.z);
-    float gust = crest * crest * smoothstep(0.0, 0.5, seconds);
-    float h = clamp(rest.y, 0.0, 1.0);
-    vec2 worldDir = grassWind.response.zw;
+    bool tree = grassWind.wave.w == 2.0;
+    vec3 root = vec3(row0.w, row1.w, row2.w);
+    float metres = max(dot(pixelPlane, vec4(root, 1.0)), 1e-6);
+    vec3 axisX = vec3(row0.x, row1.x, row2.x);
+    vec3 axisZ = vec3(row0.z, row1.z, row2.z);
+    float scale = sqrt(max(dot(axisX, axisX), dot(axisZ, axisZ)) + abs(dot(axisX, axisZ)));
+    float force = tree ? forcing.z : min(2.0 * forcing.z, 1.0);
+    float reach = tree ? grassWind.wave.z :
+        (legacy ? NANE_GRASS_MAX_WIND_DISPLACEMENT :
+         max(grassWind.response.x, 0.04 * grassWind.response.y) *
+            (NANE_ENABLE_GPU_GRASS ? NANE_GRASS_MAX_BLADE_HEIGHT * NANE_GRASS_MAX_BLADE_HEIGHT : 1.0));
+    float displacement = reach * scale * force;
+    if (displacement <= 0.35 * metres) return result;
+    force *= smoothstep(0.35 * metres, 1.35 * metres, displacement);
+    if (legacy) {
+        result.legacy = force;
+        return result;
+    }
+    vec2 worldDir = grassWind.wave.w == 1.0 ? grassWind.response.zw : forcing.xy;
     vec2 localDir = row0.xz * worldDir.x + row2.xz * worldDir.y;
     localDir *= inversesqrt(max(dot(localDir, localDir), 1e-12));
+    float envelope = force * smoothstep(0.0, 0.5, seconds);
+    if (tree) {
+        float height = clamp((rest.y - grassWind.wave.x) * grassWind.wave.y, 0.0, 1.0);
+        if (height == 0.0) return result;
+        // Whole multiples of the wrapping 256 s clock. Neighbouring crowns
+        // travel with the gust, with a second mode breaking up synchrony.
+        float cycle = seconds * (6.28318530718 / NANE_GRASS_WIND_PERIOD_SECONDS);
+        float phase = dot(root.xz, worldDir) * 0.17;
+        float sway = 0.50 + 0.29 * sin(phase - 47.0 * cycle)
+                   + 0.11 * sin(dot(root.xz, vec2(0.41, -0.69)) - 89.0 * cycle);
+        // A continuous branch field keeps split vertices and bark/leaf seams
+        // attached. Omit it when its own excursion is subpixel.
+        if (displacement > 3.5 * metres && grassWind.impostorCenter.w == 0.0) {
+            float detail = smoothstep(3.5 * metres, 13.5 * metres, displacement);
+            sway += 0.10 * detail * sin(dot(rest, vec3(1.7, 0.93, -1.23)) + phase - 229.0 * cycle);
+        }
+        vec2 bend = localDir * (reach * envelope * sway);
+        result.offsetXZ = bend * height * height;
+        result.slopeXZ = bend * (2.0 * height * grassWind.wave.y);
+        return result;
+    }
+    vec4 point = vec4(rest, 1.0);
+    vec2 worldXZ = vec2(dot(row0, point), dot(row2, point));
+    vec2 wave = grassWind.wave.w == 3.0 ? worldDir * grassWind.wave.x : grassWind.wave.xy;
+    float crest = 0.5 + 0.5 * sin(dot(worldXZ, wave) - seconds * grassWind.wave.z);
+    float gust = crest * crest * envelope;
+    float h = clamp(rest.y, 0.0, 1.0);
     vec2 bend = localDir * (gust * grassWind.response.x);
     result.offsetXZ = bend * h * h;
     result.slopeXZ = rest.y < 1.0 ? bend * (2.0 * h) : vec2(0);
@@ -80,6 +135,8 @@ float grassHashUnit(uint seed)
 GrassVertexResult evaluateProceduralGrassVertex(
     vec2 encodedUv,
     float windSeconds,
+    float legacyStrength,
+    vec2 worldWindDir,
     vec4 modelRow0,
     vec4 modelRow2,
     vec3 restPosition, vec3 restNormal, vec3 restTangent)
@@ -92,7 +149,7 @@ GrassVertexResult evaluateProceduralGrassVertex(
     const float t = clamp(encodedUv.y - NANE_GRASS_UV_V_BIAS, 0.0, 1.0);
     // Cooked vertices already contain the validated reference blade. An authored
     // wave bends it directly, without reconstructing the legacy wind a second time.
-    if (grassWind.wave.w != 0.0) {
+    if (legacyStrength == 0.0) {
         return GrassVertexResult(restPosition, restNormal, restTangent,
                                  vec2(side01, 1.0 - t), mix(0.42, 1.0, sqrt(t)));
     }
@@ -134,9 +191,8 @@ GrassVertexResult evaluateProceduralGrassVertex(
 
     vec2 windXZ = vec2(0.0);
     if (windSeconds > 0.0) {
-        const float envelope = smoothstep(0.0, 0.5, windSeconds);
-        const vec2 worldWindDir = vec2(0.8320503, 0.5547002);
-        const vec2 worldWindPerp = vec2(-0.5547002, 0.8320503);
+        const float envelope = legacyStrength * smoothstep(0.0, 0.5, windSeconds);
+        const vec2 worldWindPerp = vec2(-worldWindDir.y, worldWindDir.x);
         const vec4 localAnchor = vec4(rootXZ.x, 0.0, rootXZ.y, 1.0);
         const vec2 worldRootXZ = vec2(
             dot(modelRow0, localAnchor),

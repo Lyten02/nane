@@ -11,6 +11,7 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
     mat4 inverseViewProjection;
     vec4 globalRotation;
     vec4 cameraPosition;
+    NANE_WIND_FRAME
 } frame;
 struct EditorInstanceData
 {
@@ -48,17 +49,19 @@ void main()
     vec4 impostorDepthRay;
     if (grassWind.impostorCenter.w != 0.0)
         surfaceUv = sphericalImpostorUv(inPosition, frame.cameraPosition.xyz, instance.modelRow0, instance.modelRow1, instance.modelRow2, impostorDepthRay);
+    GrassWaveSample wave = grassWave(inPosition, frame.globalRotation.z, instance.modelRow0,
+        instance.modelRow1, instance.modelRow2, frame.windForcing, frame.windPixelPlane);
     if (NANE_ENABLE_GPU_GRASS)
     {
         const GrassVertexResult grass = evaluateProceduralGrassVertex(
             inUv,
-            frame.globalRotation.z,
+            frame.globalRotation.z, wave.legacy, frame.windForcing.xy,
             instance.modelRow0,
             instance.modelRow2, inPosition, vec3(0), vec3(0));
         sourcePosition = frame.globalRotation.z <= 0.0 ? inPosition : grass.localPosition;
         surfaceUv = grass.surfaceUv;
     }
-    sourcePosition.xz += grassWave(inPosition, frame.globalRotation.z, instance.modelRow0, instance.modelRow2).offsetXZ;
+    sourcePosition.xz += wave.offsetXZ;
     const vec4 localPosition = vec4(sourcePosition, 1.0);
     const vec3 worldPosition = vec3(
         dot(instance.modelRow0, localPosition),

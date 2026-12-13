@@ -1,6 +1,7 @@
 #include "gpu_grass.hpp"
 #include "pbr_material.hpp"
 #include "subsurface.hpp"
+#include "vegetation_wind.hpp"
 
 #include <glm/glm.hpp>
 
@@ -702,6 +703,39 @@ void test_analytic_bounds_containment(Checks& check) {
         "transformed grass bounds contain all world-space animated blade vertices");
 }
 
+void test_projected_vegetation_wind(Checks& check) {
+    const auto tree = nane::canopy_profile(-.25F, 12.F);
+    const auto shrub = nane::canopy_profile(0.F, 1.5F);
+    check.expect(tree.x == 0.F && std::abs(tree.y * 12.F - 1.F) < 1.e-6F &&
+                     shrub.z * shrub.y > tree.z * tree.y && tree.w == 2.F,
+                 "anchored woody profiles share dimensions and shrubs are more flexible");
+    check.expect(nane::canopy_profile(1.F, 1.F) == glm::vec4(0.F) &&
+                     nane::canopy_profile(-2.F, -1.F).x < -1.F,
+                 "flat and off-origin assets have a finite bend interval");
+    check.expect(nane::wind_force(0.F) == 0.F && nane::wind_clock_rate(0.F) == 0.F &&
+                     nane::wind_force(200.F) == 1.F && nane::wind_clock_rate(16.F) == 1.F,
+                 "weather can stop motion and strong winds stay in the culling envelope");
+    glm::mat4 vp(1.F);
+    vp[2].w = -1.F;
+    vp[3].w = 3.F;
+    const glm::vec4 root(0.F, 0.F, -97.F, 1.F);
+    const float metres = glm::dot(nane::wind_pixel_plane(vp, -2.F, 1000.F), root);
+    check.expect(std::abs(metres - 0.1F) < 1.e-6F &&
+                     glm::dot(nane::wind_pixel_plane(vp, -2.F, 2000.F), root) == metres * .5F,
+                 "camera depth and render height set the projected wind cutoff");
+    const nane::WindBounds bounds{tree.z, 0.08F, 0.21F};
+    check.expect(!bounds.shadow_due(0.F, .01F, 500.) && !bounds.shadow_due(.01F, .5F, 500.) &&
+                     bounds.shadow_due(1.F, .5F, 1.),
+                 "subtexel shadows stay cached until strong wind becomes visible");
+    check.expect(!bounds.shadow_due(.5F, .2F, .001) && bounds.shadow_due(.5F, .2F, .2) &&
+                     bounds.shadow_due(.5F, .01F, .01),
+                 "near shadow tiles refresh before far ones on the unwrapped clock");
+    const nane::WindBounds blades{0.F, .1F, .2F};
+    check.expect(!blades.shadow_due(.5F, .4F, 10.) && blades.shadow_due(.5F, .02F, .1) &&
+                     nane::wind_shadow_texel(glm::mat4(1.F), .025F) == .025F,
+                 "grass-only scenes use the shadow projection and blade velocity");
+}
+
 } // namespace
 
 int main() {
@@ -711,6 +745,7 @@ int main() {
     test_reference_geometry_and_submesh_validation(check);
     test_wind_root_anchoring_and_freeze(check);
     test_wind_phase_wrap_continuity(check);
+    test_projected_vegetation_wind(check);
     test_analytic_bounds_containment(check);
     if (check.failures != 0U) {
         return 1;

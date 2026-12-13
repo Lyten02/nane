@@ -428,10 +428,13 @@ int main(int argc, char** argv) {
     }
     {
         using Prepass = nane::DepthPrepass;
-        expect(nane::CliOptions{}.depth_prepass == Prepass::off,
-               "depth prepass is disabled by default");
-        const std::array modes{Prepass::off, Prepass::partial, Prepass::full};
-        const std::array<const char*, 3> tokens{"off", "partial", "full"};
+        expect(nane::CliOptions{}.depth_prepass == Prepass::automatic,
+               "depth prepass follows scene content by default");
+        expect(!nane::dense_foliage_prepass(10, false) && nane::dense_foliage_prepass(1024, false) &&
+                   !nane::dense_foliage_prepass(20000, true),
+               "dense masked foliage benefits from depth rejection outside MSAA");
+        const std::array modes{Prepass::off, Prepass::partial, Prepass::full, Prepass::automatic};
+        const std::array<const char*, 4> tokens{"off", "partial", "full", "auto"};
         for (std::size_t i = 0; i < modes.size(); ++i) {
             const char* args[]{"nane", "--depth-prepass", tokens[i]};
             const auto parsed = nane::parse_cli_options(3, args);
@@ -444,7 +447,7 @@ int main(int argc, char** argv) {
                        nane::parse_depth_prepass(tokens[i]) == modes[i],
                    "depth prepass tokens and both CLI spellings parse");
         }
-        for (const char* bad : {"", "on", "auto", "Partial", "FULL", "partial ", " full", "1"}) {
+        for (const char* bad : {"", "on", "Auto", "Partial", "FULL", "partial ", " full", "1"}) {
             const char* args[]{"nane", "--depth-prepass", bad};
             const auto inline_argument = std::string{"--depth-prepass="} + bad;
             const char* inline_args[]{"nane", inline_argument.c_str()};

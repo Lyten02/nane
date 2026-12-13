@@ -6,6 +6,9 @@
 #endif
 #define NANE_TIDAL_SURFACES 1
 #define NANE_FOLIAGE_ALPHA_DISTANCE 1
+#if !defined(NANE_OPAQUE_EARLY_Z) && !defined(NANE_TRANSPARENT_PASS) && !defined(NANE_SPOM)
+#define NANE_COVERAGE_CLASS
+#endif
 #include "surface_lighting_common.glsl"
 #include "tidal_surface.glsl"
 #if defined(NANE_TRANSPARENT_PASS)
@@ -159,10 +162,20 @@ void main()
     inBaseColor = vec4(color.rgb, shellDepth ? color.a : meshAux.x);
     const uint inInstanceIndex = uint(material.w);
 #endif
+#ifdef NANE_COVERAGE_CLASS
+    // Match VulkanRenderer::OpaqueSurface. The covered variants specialize
+    // standard and foliage lighting, keeping skin in the generic path.
+    const uint foliageClass = 3u;
+    const uint model = opaqueSkinClass == regularOpaqueClass ? 0u :
+        (opaqueSkinClass == foliageClass ? 2u : inMaterialModel);
+    const uint profile = opaqueSkinClass == regularOpaqueClass ? 0u :
+        (opaqueSkinClass == foliageClass ? 4u : inSubsurfaceProfile);
+#else
     const uint model = opaqueSkinClass == regularOpaqueClass ? 0u :
         (opaqueSkinClass == skinOpaqueClass ? 2u : inMaterialModel);
     const uint profile = opaqueSkinClass == regularOpaqueClass ? 0u :
         (opaqueSkinClass == skinOpaqueClass ? 5u : inSubsurfaceProfile);
+#endif
 #ifdef NANE_TRANSPARENT_PASS
     if ((pushConstants.padding & (512u | 1024u)) != 0u) {
         vec4 water;

@@ -218,7 +218,7 @@ vec3 surfaceDiffuseAmbient(vec3 worldPosition, vec3 normal, out float skyVisibil
 }
 
 // The universal path also serves masked materials and dithered LOD transitions.
-#ifdef NANE_OPAQUE_EARLY_Z
+#if defined(NANE_OPAQUE_EARLY_Z) || defined(NANE_COVERAGE_CLASS)
 layout(constant_id = 9) const uint opaqueSkinClass = 0u;
 #else
 const uint opaqueSkinClass = 0u;

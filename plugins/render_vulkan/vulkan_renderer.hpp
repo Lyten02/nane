@@ -1,5 +1,6 @@
 #pragma once
 #include "nane_vegetation.h"
+#include "vegetation_wind.hpp"
 
 #include "snow_surface.hpp"
 #include "scene_draw_capacity.hpp"
@@ -163,13 +164,15 @@ public:
         return true;
     }
     [[nodiscard]] DepthPrepass depth_prepass_actual() const noexcept {
-        if (depth_prepass_ != DepthPrepass::off) {
+        if (depth_prepass_ != DepthPrepass::automatic) {
             return depth_prepass_;
         }
-        if (depth_prepass_override_) {
-            return DepthPrepass::off;
-        }
         if (mode_ != RunMode::instancing && mode_ != RunMode::gpu_saturation) {
+#if NANE_EDITOR_ENABLED
+            if (authored_scene_enabled_ && !wireframe_ &&
+                dense_foliage_prepass(foliage_card_instances_, is_msaa(anti_aliasing_.method)))
+                return DepthPrepass::full;
+#endif
             if (local_light_backend_actual() == LocalLightBackend::clustered
 #if NANE_EDITOR_ENABLED
                 && (!authored_scene_enabled_ ||
@@ -198,9 +201,9 @@ public:
     [[nodiscard]] bool set_depth_prepass(
         DepthPrepass mode, bool explicit_override = true) noexcept {
         if (mode != DepthPrepass::off && mode != DepthPrepass::partial &&
-            mode != DepthPrepass::full) return false;
-        depth_prepass_ = mode;
-        depth_prepass_override_ = explicit_override;
+            mode != DepthPrepass::full && mode != DepthPrepass::automatic) return false;
+        // Retain the original off + no override calling convention for hosts.
+        depth_prepass_ = mode == DepthPrepass::off && !explicit_override ? DepthPrepass::automatic : mode;
         return true;
     }
     // Display mapping runs after temporal reconstruction, so switching it does
@@ -716,6 +719,7 @@ private:
         VkDeviceSize gpu_bytes = 0U;
         std::uint32_t vertex_count = 0U;
         Bounds bounds{};
+        WindBounds wind{};
         bool ready = true;
 
         [[nodiscard]] bool is_skinned() const noexcept {
@@ -726,7 +730,7 @@ private:
     };
 
     // Values are shared with fragment specialization constant 9.
-    enum class OpaqueSurface : std::uint8_t { generic = 0, standard = 1, skin = 2 };
+    enum class OpaqueSurface : std::uint8_t { generic = 0, standard = 1, skin = 2, foliage = 3 };
 
     struct EditorModelDraw {
         bool mesh_shader_eligible = false;
@@ -989,8 +993,7 @@ private:
     SubsurfaceMode subsurface_mode_ = SubsurfaceMode::off;
     MotionBlurSettings motion_blur_settings_{};
     bool profile_hair_ = false;
-    DepthPrepass depth_prepass_ = DepthPrepass::off;
-    bool depth_prepass_override_ = false;
+    DepthPrepass depth_prepass_ = DepthPrepass::automatic;
     bool vegetation_aa_enabled_ = false;
     bool mesh_drawing_enabled_ = true;
     std::uint32_t mesh_draws_ = 0, mesh_terrain_draws_ = 0;
@@ -1003,7 +1006,7 @@ private:
         return model_shader_stages() | (mesh_shader_mode_ != MeshShaderMode::off ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0ULL);
     }
     bool has_local_aa_draws_ = false;
-    bool has_foliage_cards_ = false;
+    std::uint32_t foliage_card_instances_ = 0;
     glm::vec3 foliage_shadow_camera_{};
     LodFadePattern lod_fade_pattern_ = LodFadePattern::off;
     float lod_fade_seconds_ = 0.25F;
@@ -1265,6 +1268,9 @@ private:
     float previous_gpu_grass_wind_seconds_ = 0.0F;
     std::uint32_t gpu_grass_instances_ = 0;
     bool has_grass_waves_ = false;
+    WindBounds scene_wind_{};
+    glm::vec4 previous_wind_forcing_{}, previous_wind_pixel_plane_{};
+    std::array<double, 4> shadow_wind_clock_{};
     std::optional<ScreenshotCapture> completed_screenshot_{};
 #if NANE_EDITOR_ENABLED
     EditorViewportResources editor_viewport_{};

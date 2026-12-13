@@ -25,7 +25,8 @@ void main()
                                                        meshDraw.topology.data[h+6])), 1.0);
             vec4 world = vec4(dot(instance.modelRow0, localCenter), dot(instance.modelRow1, localCenter),
                               dot(instance.modelRow2, localCenter), 1.0);
-            float radius = uintBitsToFloat(meshDraw.topology.data[h+7]) *
+            float bend = grassWind.wave.w == 2.0 ? grassWind.wave.z : 0.0;
+            float radius = (uintBitsToFloat(meshDraw.topology.data[h+7]) + bend) *
                            lodTransformScale(instance.modelRow0.xyz, instance.modelRow1.xyz, instance.modelRow2.xyz);
             MeshFrustum frustum = MeshFrustum(meshDraw.frustumAddress);
             for (int i = 0; i < 6; ++i) {

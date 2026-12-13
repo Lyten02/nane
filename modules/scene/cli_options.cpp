@@ -1263,7 +1263,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --motion-blur-radius PX maximum radius, 1..64 (default: 32)\n"
                   "  --motion-blur-camera-fade-start M  optional camera fade start\n"
                   "  --motion-blur-camera-fade-end M    optional camera fade end\n"
-                  "  --depth-prepass MODE    off, partial, full (default: off)\n"
+                  "  --depth-prepass MODE    auto, off, partial, full (default: auto)\n"
                   "                          partial: terrain/primitives; full: all opaque\n"
                   "  --model-vertices MODE   auto, float, packed (model directions; default: auto)\n"
                   "  --local-lighting MODE   off, forward, clustered, auto (default: auto)\n"

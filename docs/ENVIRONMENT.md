@@ -31,7 +31,7 @@ A scene can store one room-sized `baked_probe_volume` alongside `lighting`. Set 
 
 ## Weather and water
 
-Open **Window → Weather**. **Enable cloud layer** controls cloud visibility. **Preview weather in Edit** advances the wind and weather simulation. Switching it off freezes the visible clouds and shadows at their current position. Changing parameters still updates the view. Save the scene to author weather for Play and the standalone game. Play starts at the authored initial phase. Pause holds it. Stop restores the editor snapshot. The day clock is independent.
+Open **Window → Weather**. **Enable cloud layer** controls cloud visibility. **Preview weather in Edit** advances the weather simulation. Switching it off freezes clouds and cloud shadows at their current position. Vegetation can still sway in Edit. Changing parameters updates the view. Save the scene to author weather for Play and the standalone game. Play starts at the authored weather phase. Pause holds it. Stop restores the editor snapshot. The day clock is independent.
 
 | Control | Effect |
 | --- | --- |
@@ -41,7 +41,7 @@ Open **Window → Weather**. **Enable cloud layer** controls cloud visibility. *
 | Gradient width and Edge blending | Width in meters and softness within that width. Edge blending defaults to 75%. |
 | Base altitude and Layer thickness | Vertical position and depth in meters. The camera can enter the layer. |
 | Varied formations and Variation range | Fraction of formations with individual variation and the maximum variation in size and density. |
-| Wind heading and Wind speed | Motion along the heading in m/s. A speed of zero holds the clouds still. |
+| Wind heading and Wind speed | 0° points along +X and 90° along +Z. Speed in m/s also drives [vegetation](GEOMETRY_LOD.md#wind-across-lods). Zero stops cloud drift and returns vegetation to rest. |
 | Shadow strength and Transition | Attenuation of direct sunlight and time in seconds to reach the target settings. |
 
 For a half-cloudy sky, raise the initial gradient, place its center at the camera and orient the heading toward clear sky. Set wind and preview the front crossing the camera. Use **Rain enabled** or the **Drizzle** and **Downpour** presets for precipitation. Intensity changes droplet count, rain haze and sound. Set fall speed, splashes and volume separately. A solid box collider following a roof shelters the area beneath it. The runtime accounts for up to eight nearby shelters and dries wet surfaces over time.

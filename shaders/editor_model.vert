@@ -33,6 +33,7 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
     vec4 skyAmbient;
     mat4 lightViewProjection;
     vec4 shadowMapParameters;
+    NANE_WIND_FRAME
 } frame;
 
 #include "model_instance_data.glsl"
@@ -105,11 +106,13 @@ void main()
     uint shadingModel = instance.shadingModel;
     uint subsurfaceProfile = instance.subsurfaceProfile;
     float subsurfaceStrength = instance.subsurfaceStrength;
+    GrassWaveSample wave = grassWave(inPosition, frame.globalRotation.z, instance.modelRow0,
+        instance.modelRow1, instance.modelRow2, frame.windForcing, frame.windPixelPlane);
     if (isGpuGrass)
     {
         const GrassVertexResult grass = evaluateProceduralGrassVertex(
             inUv,
-            frame.globalRotation.z,
+            frame.globalRotation.z, wave.legacy, frame.windForcing.xy,
             instance.modelRow0,
             instance.modelRow2, inPosition, inNormal, inTangent.xyz);
         sourcePosition = frame.globalRotation.z <= 0.0 ? inPosition : grass.localPosition;
@@ -123,7 +126,6 @@ void main()
             ? subsurfaceStrength
             : NANE_GRASS_DEFAULT_SSS_STRENGTH;
     }
-    GrassWaveSample wave = grassWave(inPosition, frame.globalRotation.z, instance.modelRow0, instance.modelRow2);
     sourcePosition.xz += wave.offsetXZ;
     sourceNormal.y -= dot(sourceNormal.xz, wave.slopeXZ);
     sourceTangent.xz += wave.slopeXZ * sourceTangent.y;

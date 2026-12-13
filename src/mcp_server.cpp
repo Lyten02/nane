@@ -652,10 +652,10 @@ void append_performance_tools(Json& tools) {
         false, false, true));
     tools.push_back(tool_definition(
         "render.set_depth_prepass", "Set depth prepass",
-        "Select off, terrain/primitive batches only (partial), or all opaque batches (full); "
-        "applies on the next frame using prewarmed pipelines.",
+        "Select auto for scene-based selection, off, terrain and primitive batches (partial), "
+        "or all opaque batches (full). Applies on the next frame.",
         object_schema(Json{{"mode", Json{{"type", "string"},
-            {"enum", Json::array({"off", "partial", "full"})}}}}, Json::array({"mode"})),
+            {"enum", Json::array({"auto", "off", "partial", "full"})}}}}, Json::array({"mode"})),
         false, false, true));
     tools.push_back(tool_definition(
         "render.set_lod_fade", "Set model LOD fade",
@@ -5268,12 +5268,12 @@ void append_performance_tools(Json& tools) {
     if (name == "render.set_depth_prepass") {
         if (arguments.size() != 1 || !arguments.contains("mode") ||
             !arguments["mode"].is_string()) {
-            error = "mode must be off, partial or full";
+            error = "mode must be auto, off, partial or full";
             return false;
         }
         const auto prepass = parse_depth_prepass(arguments["mode"].get<std::string_view>());
         if (!prepass) {
-            error = "mode must be off, partial or full";
+            error = "mode must be auto, off, partial or full";
             return false;
         }
         command.type = McpCommandType::render_set_depth_prepass;
