@@ -1,0 +1,11 @@
+# Hash only the targets selected by CMake, ignoring stale binaries in a reused build.
+get_filename_component(dir "${OUTPUT}" DIRECTORY)
+file(READ "${SPECS}" packages)
+string(JSON count LENGTH "${packages}")
+while(count GREATER 0)
+    math(EXPR count "${count} - 1")
+    string(JSON id MEMBER "${packages}" ${count})
+    file(SHA256 "${dir}/${id}/nane_${id}.dll" hash)
+    string(JSON packages SET "${packages}" "${id}" binary "\"${hash}\"")
+endwhile()
+file(CONFIGURE OUTPUT "${OUTPUT}" CONTENT "{\"format\":1,\"packages\":@packages@}\n" @ONLY)

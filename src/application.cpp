@@ -268,8 +268,8 @@ void Application::initialize(const CliOptions& options) {
     plugins_ = std::make_unique<FramePlugins>(FramePluginServices{
         scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
 #ifdef _WIN32
-    if (const auto root = find_runtime_asset_root(options_.project_path); root && root->project_owned)
-        plugins_->load_project(root->project_root, false);
+    const auto plugin_root = find_runtime_asset_root(options_.project_path);
+    plugins_->load_project(plugin_root ? plugin_root->project_root : std::filesystem::path{}, false);
 #endif
     renderer_.bind_project_services(plugins_->services());
     renderer_.reset_weather(scene_.weather);

@@ -157,6 +157,33 @@ void test_project_plugins(const std::filesystem::path& dir) {
     REQUIRE(active(shipped) == expected);
     std::ofstream(binary_path(dir, packages.at("c"))) << "corrupt";
     REQUIRE(rejected([&] { ship(dir, dir / "bad", dir); }));
+
+    // Missing engine files prune only their branch. Project pins always win.
+    Json specs = Json::object();
+    for (const auto& id : expected) {
+        auto p = packages.at(id);
+        p.erase("direct");
+        p.erase("enabled");
+        specs[id] = p;
+        const auto file = standard_binary(dir, id);
+        fs::create_directories(file.parent_path());
+        fs::copy_file(dir / id, file);
+    }
+    write_json(dir / standard_catalog, Json{{"format", 1}, {"packages", specs}});
+    REQUIRE(active(resolve({}, dir)) == expected);
+    ProjectLock selection;
+    selection.standard["b"] = false;
+    REQUIRE(active(resolve(selection, dir)) == std::vector<std::string>{"c"});
+    selection.standard.clear();
+    selection.packages["c"] = packages.at("c");
+    REQUIRE(active(resolve(selection, dir)).empty());
+    selection.packages["c"]["enabled"] = true;
+    REQUIRE(active(resolve(selection, dir)) == expected);
+    REQUIRE(!resolve(selection, dir).at("c").contains("standard"));
+    fs::remove(standard_binary(dir, "b"));
+    REQUIRE(active(resolve({}, dir)) == std::vector<std::string>{"c"});
+    fs::remove(dir / standard_catalog);
+    REQUIRE(resolve({}, dir).empty());
 }
 #endif
 

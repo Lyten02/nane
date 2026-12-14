@@ -26,7 +26,10 @@ The editor also accepts `{"action":"open"}` to display the panel.
 
 | Arguments | Effect |
 | --- | --- |
-| `{"action":"list"}` | Return the engine, registry, locked packages and active dependency order for the next start |
+| `{"action":"list"}` | Return the engine, registry, standard overrides, effective packages and active order for the next start |
+| `{"action":"disable-standard"}` | Disable all engine-supplied services for this project |
+| `{"action":"enable-standard"}` | Restore the engine defaults while keeping project pins |
+| `{"action":"enable","id":"storm"}` | Enable standard Storm and its standard dependencies |
 | `{"action":"versions","id":"hello"}` | List stable Git tags. A custom HTTPS `url` can replace the registry ID |
 | `{"action":"import","directory":"C:\\Downloads\\plugins","id":"rain"}` | Import DLLs and dependencies from an extracted ZIP. Omit id for all packages. New entries start disabled |
 | `{"action":"add","url":"https://github.com/nan-engine/nane-plugin-hello","version":"1.1.0"}` | Resolve a disabled package and its dependencies |
@@ -38,7 +41,8 @@ The editor also accepts `{"action":"open"}` to display the panel.
 | `{"action":"disable","id":"hello"}` | Disable without uninstalling |
 | `{"action":"remove","id":"hello"}` | Remove a direct package and unreferenced dependencies |
 
-Review all source URLs and commits before setting `trust`. Native plugins and CMake execute with the
+Engine entries have `standard:true` and use the installed DLLs.
+Review all external source URLs and commits before setting `trust`. Native plugins and CMake execute with the
 user's permissions. See [Project plugins](PROJECT_PLUGINS.md) for version and lifecycle rules.
 
 ## Runtime

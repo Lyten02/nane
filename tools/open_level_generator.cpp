@@ -78,14 +78,13 @@ int run(std::span<const std::filesystem::path> args, std::filesystem::path& gene
     nane::InputActionSystem input;
     nane::FramePluginServices services{document, session, input};
     nane::ProjectPluginHost host;
-    if (!project.empty()) {
-        try {
-            host.load(std::filesystem::canonical(project), services, true);
-            s.generator = nane_service<NaneLandscapeV1>(host.services(), "nane.landscape");
-        } catch (const std::exception& e) {
-            std::cerr << e.what() << '\n';
-            return 1;
-        }
+    try {
+        if (!project.empty()) project = std::filesystem::canonical(project);
+        host.load(project, services, true);
+        s.generator = nane_service<NaneLandscapeV1>(host.services(), "nane.landscape");
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
     }
 #endif
     std::string error;

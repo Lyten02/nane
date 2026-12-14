@@ -21,7 +21,7 @@ int simulate(const nane::RuntimeAssetRoot& root, std::uint32_t ticks) {
     nane::GameplaySession session;
     nane::FramePlugins plugins({scene, session, input});
 #ifdef _WIN32
-    if (root.project_owned) plugins.load_project(root.project_root, false);
+    plugins.load_project(root.project_root, false);
 #endif
     nane::LoadedGameModule module;
     session.set_content_asset_root(root.path);

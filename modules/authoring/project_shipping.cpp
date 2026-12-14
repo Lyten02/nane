@@ -1162,11 +1162,11 @@ bool ship_project(
             if (!regular_unlinked_file(source, from_utf8(manifest.icon_path), error)) return false;
             copy_runtime_file(inspection.icon_file_path, staging_path / from_utf8(manifest.icon_path));
         }
-        BundleProjectRuntimeResult bundled;
-        if (!bundle_project_runtime(staging_path, bundled, error, runtime)) return false;
 #ifdef _WIN32
         plugins::ship(source, staging_path, release_bin);
 #endif
+        BundleProjectRuntimeResult bundled;
+        if (!bundle_project_runtime(staging_path, bundled, error, runtime)) return false;
         // Bundle Runtime also supports development projects. Ship drops the SDK.
         std::filesystem::remove_all(staging_path / "engine/include");
         std::filesystem::remove_all(staging_path / "engine/lib");

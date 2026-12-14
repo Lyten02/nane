@@ -1,11 +1,72 @@
 # Project plugins on Windows x64
 
-Select **Plugins...** in a project's Launcher inspector or **File → Project plugins...** in the editor.
-Launch the updated Launcher once to make its built-in registry available to a standalone editor.
-Select an engine build that includes `bin/nane-plugin-host.json` and `bin/nane_plugin.h`.
-Use [Nane 0.1.8](https://github.com/nan-engine/nane/releases/tag/0.1.8) and
-[Launcher 0.1.5](https://github.com/nan-engine/nane-launcher/releases/tag/0.1.5) for services and binary import.
-Legacy v1 plugins such as Hello still work.
+## Standard plugins
+
+New projects use all available engine plugins. No import, network access or project-local build
+is needed. Select **File → Project plugins** in the editor or **Plugins...** in a matching Launcher.
+Choose **Disable all** under **Standard plugins** for a minimal project, or select individual entries.
+Reopen the project after changes. Run **Bundle Runtime** again to bring back DLLs omitted from
+an earlier standalone copy. Ship always uses the selected Release engine.
+
+| Standard service | Requires | CMake option |
+| --- | --- | --- |
+| [Jolt physics and hair](../plugins/jolt) | — | `NANE_PLUGIN_JOLT` |
+| [Weather](../plugins/weather) | — | `NANE_PLUGIN_WEATHER` |
+| [Clouds](../plugins/clouds) | Weather | `NANE_PLUGIN_CLOUDS` |
+| [Rain](../plugins/rain) | Weather | `NANE_PLUGIN_RAIN` |
+| [Snow](../plugins/snow) | Weather | `NANE_PLUGIN_SNOW` |
+| [Storm](../plugins/storm) | Clouds | `NANE_PLUGIN_STORM` |
+| [Vegetation](../plugins/vegetation) | — | `NANE_PLUGIN_VEGETATION` |
+| [Scatter](../plugins/scatter) | Vegetation | `NANE_PLUGIN_SCATTER` |
+| [Landscape](../plugins/landscape) | — | `NANE_PLUGIN_LANDSCAPE` |
+
+Disabling Weather stops all four dependent channels. Enabling Storm restores its standard
+dependencies. Individual choices such as a disabled Rain persist through a Weather toggle.
+**Enable all** resets the standard selection. Neither bulk operation changes external packages.
+See [what remains available](ENGINE_MODULES.md#project-services) with each service absent.
+
+The engine reads `bin/plugins/standard.json` and verifies SHA-256, engine compatibility and
+the exported plugin contract before starting each service. Missing DLLs and their dependent
+standard plugins are skipped. A present DLL with a mismatched hash is an error.
+Close the hosts and remove `bin/plugins/<id>` to uninstall a provider, or remove
+`bin/plugins` to uninstall all nine. This affects every project using that installation.
+
+For a source build, remove any of the nine source directories listed above or set its option
+to `OFF`. The renderer, frame plugins and White Box use separate build options.
+The following commands disable the entire standard set in a configured Release tree.
+
+```bat
+cmake -S . -B build/windows-release -DNANE_STANDARD_PLUGINS=OFF
+scripts\build_windows.cmd Release
+```
+
+Set the option back to `ON` to restore the available providers. Build selection controls the catalog
+and the DLLs installed in a fresh Engine or NaneTools package. Jolt is fetched only for its DLL.
+Use a fresh installation directory to exclude stale files from earlier builds.
+
+### Project selection and migration
+
+The first change creates or updates `nane.plugins.json`. This selection keeps Weather and Rain
+and turns off every other standard service.
+
+```json
+{"format":1,"packages":{},"standard":{"*":false,"weather":true,"rain":true}}
+```
+
+A missing `*` defaults to true. A nonempty legacy lock with no `standard` field preserves the
+old explicit selection until you enable standard services. Existing pins take precedence over
+engine copies, including disabled pins. Standard services never enable a disabled external DLL.
+To migrate a pinned plugin, remove its dependent packages and the project package first,
+then enable its standard entry. A project can still replace a service with a different provider.
+
+Bundle Runtime and Ship copy active standard services to `engine/plugins` beside the bundled
+renderer assets. The game uses this private catalog. Ship also copies the active external graph
+to `.nane/plugins/bin`. Both sets run independently of the engine installation.
+
+## External plugins
+
+The editor uses the Launcher's registry after its first launch. Select an engine with
+`bin/nane-plugin-host.json` and `bin/nane_plugin.h`. Hello remains an external example.
 
 ## Install prebuilt DLLs
 
@@ -25,12 +86,8 @@ nane_launcher.exe --plugins "C:\Games\MyProject" enable --id rain --trust
 ```
 
 Omit `--id` during import to install the entire archive. New entries start disabled.
-To migrate an existing project with all environment features, enable `storm`, `rain`, `snow`,
-`scatter` and `landscape`. These pull in `clouds`, `weather` and `vegetation`. Enable `jolt` if
-your game uses simulation worlds or hair guides. Rebuild native game modules against SDK 0.1.8.
-The [engine boundary table](ENGINE_MODULES.md#project-services) covers behavior without DLLs.
 
-## Editor tools in 0.1.9
+## Editor tools
 
 The editor uses the services that actually started for this project. Weather appears in Window,
 Renderer and the ocean inspector only when the Weather service is available. A saved open panel
@@ -131,7 +188,7 @@ SDK headers and ABI. The C service registry itself requires no engine import lib
 Publish `NanePhysicsV1` under `NANE_PHYSICS_SERVICE` from [nane_physics.h](../src/nane_physics.h).
 Implement worlds, boxes, balls, launch, stepping and position queries. Cloth functions are an optional
 pair. Hair is a separate `NaneHairV1` service. See the [alternative provider](../tests/provider_fixture.cpp)
-and [Jolt implementation](https://github.com/nan-engine/nane-plugin-jolt). Use a new manifest ID, disable
+and [Jolt implementation](../plugins/jolt). Use a new manifest ID, disable
 the existing provider and enable yours. Consumers that pin a specific package in their manifests must
 update those dependencies. Game modules can use the same [wrapper](../src/physics_simulation.hpp)
 with either implementation.
@@ -148,7 +205,7 @@ bool check_world(const nane::GameModuleHostContext& host) {
 
 ### Extend weather
 
-Start from [Rain](https://github.com/nan-engine/nane-plugin-rain) and keep its Weather dependency.
+Start from [Rain](../plugins/rain) and keep its Weather dependency.
 To replace Rain, implement `WeatherChannelV1` under `nane.weather.rain` and disable the original Rain.
 To add behavior alongside existing channels, give the package a unique ID such as `calm` and use
 the following source with manifest version `1.0.0`. Weather discovers named modifiers once and

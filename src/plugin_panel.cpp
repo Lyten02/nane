@@ -64,8 +64,8 @@ void Panel::start(Json request, std::uint64_t token) {
         std::lock_guard lock(worker_->mutex);
         auto ctx = ctx_;
         if (!token && !data_.empty() && operation_ != "list" && operation_ != "versions") {
-            ctx.reviewed = data_.at("packages");
-            for (auto& p : *ctx.reviewed)
+            ctx.reviewed = Json{{"packages", data_.at("packages")}, {"standard", data_.at("standard")}};
+            for (auto& p : ctx.reviewed->at("packages"))
                 for (const auto key : {"active", "built", "source", "error"})
                     p.erase(key);
         }
@@ -231,7 +231,11 @@ void Panel::draw_details() {
     ImGui::SameLine();
     ImGui::TextColored(enabled ? green : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s",
                        enabled ? "Enabled" : "Disabled");
-    ImGui::TextWrapped("%s", p.value("url", "Packaged plugin").c_str());
+    const bool standard = p.value("standard", false);
+    if (standard)
+        ImGui::TextWrapped("%s  /  Included with the engine", p.at("name").get_ref<const std::string&>().c_str());
+    else
+        ImGui::TextWrapped("%s", p.value("url", "Packaged plugin").c_str());
     ImGui::TextDisabled("nane %s   |   %s   |   %.10s", p.value("engine", "").c_str(),
                         built ? "Built" : "Not built", p.value("commit", "").c_str());
     if (p.value("ref", "").starts_with("refs/heads/"))
@@ -244,21 +248,30 @@ void Panel::draw_details() {
             ImGui::BulletText("%s   %s", dep.value("id", "").c_str(), dep.value("version", "").c_str());
     }
     ImGui::SeparatorText("Activation");
-    ImGui::BeginDisabled(!p.at("source").get<bool>() || p.contains("error"));
-    if (ImGui::Button("Build")) confirm("build");
-    ImGui::SameLine();
-    if (ImGui::Button("Rebuild")) confirm("rebuild");
-    ImGui::EndDisabled();
-    ImGui::SameLine();
+    if (standard) {
+        ImGui::TextWrapped("Disabling this service also turns off standard plugins that require it. "
+                           "Enabling it restores its standard dependencies.");
+    } else {
+        ImGui::BeginDisabled(!p.at("source").get<bool>() || p.contains("error"));
+        if (ImGui::Button("Build")) confirm("build");
+        ImGui::SameLine();
+        if (ImGui::Button("Rebuild")) confirm("rebuild");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+    }
     ImGui::BeginDisabled(!enabled && (!built || p.contains("error")));
     if (ImGui::Button(enabled ? "Disable" : "Enable")) {
-        if (enabled)
-            start({{"action", "disable"}, {"id", selected_}});
+        if (enabled || standard)
+            start({{"action", enabled ? "disable" : "enable"}, {"id", selected_}});
         else
             confirm("enable");
     }
     ImGui::EndDisabled();
-    if (direct) {
+    if (standard) {
+        ImGui::Spacing();
+        ImGui::TextWrapped("To remove it from the installation, close the engine and delete bin/plugins/%s. "
+                           "This affects all projects using this installation.", selected_.c_str());
+    } else if (direct) {
         ImGui::SeparatorText("Source");
         version_input(p.value("url", ""));
         ImGui::Spacing();
@@ -328,6 +341,12 @@ void Panel::draw() {
         if (ImGui::BeginChild("##installed", {(std::min)(245.f, ImGui::GetContentRegionAvail().x * 0.34f), height},
                               ImGuiChildFlags_Borders)) {
             if (ImGui::Button("+  Add plugin", {-1, 0})) choose({});
+            if (std::ranges::any_of(all, [](const Json& p) { return p.value("standard", false); })) {
+                ImGui::SeparatorText("Standard plugins");
+                if (ImGui::Button("Enable all")) start({{"action", "enable-standard"}});
+                ImGui::SameLine();
+                if (ImGui::Button("Disable all")) start({{"action", "disable-standard"}});
+            }
             ImGui::SeparatorText("Installed");
             if (all.empty()) ImGui::TextDisabled("No plugins yet");
             for (const auto& [id, item] : all.items()) {
@@ -335,7 +354,7 @@ void Panel::draw() {
                 ImGui::TextColored(
                     item.at("active").get<bool>() ? green : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
                     "%s  %s%s", item.value("version", "").c_str(), item.at("active") == true ? "On" : "Off",
-                    item.at("direct") == true ? "" : "  /  Required");
+                    item.contains("standard") ? "  /  Standard" : (item.at("direct") == true ? "" : "  /  Required"));
             }
         }
         ImGui::EndChild();

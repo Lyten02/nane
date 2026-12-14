@@ -1,5 +1,7 @@
 #include "project_plugin_host.hpp"
 #include "project_plugins.hpp"
+#include "runtime_assets.hpp"
+#include <set>
 #include "physics_simulation.hpp"
 #include "gameplay_session.hpp"
 #include "input_actions.hpp"
@@ -72,15 +74,66 @@ struct Project {
     }
     void save() const { write_json(root / lock_name, Json{{"format", 1}, {"packages", packages}}); }
 };
+
+void test_standard(FramePluginServices& frame, const std::set<std::string>& expected) {
+    Project project;
+    const auto bin = executable_directory().value();
+    const auto packages = resolve(read_project(project.root), bin);
+    require(packages.size() == expected.size() && active(packages).size() == expected.size());
+    {
+        ProjectPluginHost host;
+        host.load(project.root, frame, true);
+        const auto s = host.services();
+        const auto has = [&](const char* name) { return s.find && s.find(s.context, name, 1, 1); };
+        for (const auto& id : expected) {
+            require(packages.at(id).at("standard") == true);
+            require(digest(standard_binary(bin, id)) == packages.at(id).at("binary").get<std::string>());
+            if (id == "jolt") {
+                require(has("nane.physics") && has("nane.hair"));
+                test_simulation(s);
+            } else if (id == "scatter") {
+                require(has("nane.vegetation.scatter"));
+            } else {
+                const auto service = (id == "weather" || id == "vegetation" || id == "landscape"
+                                      ? "nane." : "nane.weather.") + id;
+                require(has(service.c_str()));
+            }
+        }
+        require(!s.at || !s.at(s.context, static_cast<uint32_t>(expected.size() + expected.count("jolt"))));
+    }
+    require(!fs::exists(project.root / lock_name));
+    const auto select = [&](const Json& prefs) {
+        write_json(project.root / lock_name, Json{{"format", 1}, {"packages", Json::object()}, {"standard", prefs}});
+    };
+    select({{"weather", false}, {"vegetation", false}});
+    {
+        ProjectPluginHost host;
+        host.load(project.root, frame, false);
+        const auto s = host.services();
+        require(!s.find || (!s.find(s.context, "nane.weather", 1, 1) &&
+                            !s.find(s.context, "nane.weather.storm", 1, 1) &&
+                            !s.find(s.context, "nane.vegetation.scatter", 1, 1)));
+        require(bool(s.find && s.find(s.context, "nane.landscape", 1, 1)) == expected.contains("landscape"));
+    }
+    select({{"*", false}});
+    ProjectPluginHost empty;
+    empty.load(project.root, frame, false);
+    require(!empty.services().find);
+}
 }
 
 int main(int argc, char** argv) try {
     using namespace nane;
-    require(argc >= 3);
+    require(argc >= 2);
     SceneDocument scene;
     GameplaySession session;
     InputActionSystem input;
     FramePluginServices frame{scene, session, input};
+    if (std::string_view(argv[1]) == "--standard") {
+        test_standard(frame, std::set<std::string>(argv + 2, argv + argc));
+        return 0;
+    }
+    require(argc >= 3);
     Project fixture;
     auto rejected = [&] {
         ProjectPluginHost host;

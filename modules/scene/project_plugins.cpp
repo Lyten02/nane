@@ -165,15 +165,26 @@ fs::path binary_path(const fs::path& root, const Json& package) {
     return checked_child(root, fs::path(".nane/plugins/bin") / (hash + ".dll"));
 }
 
-Json read_lock(const fs::path& root) {
+ProjectLock read_project(const fs::path& root) {
+    if (root.empty()) return {};
     const auto file = checked_child(root, lock_name);
-    if (!fs::exists(file)) return Json::object();
+    if (!fs::exists(file)) return {};
     const auto doc = read_json(file);
     if (doc.at("format") != 1 || !doc.at("packages").is_object() || doc.at("packages").size() > max_packages)
         throw runtime_error("Invalid project plugin lock");
     const auto& packages = doc.at("packages");
+    // Old nonempty locks describe the entire selection, possibly including
+    // replacement services. Do not silently activate competing providers.
+    auto standard = doc.value("standard", packages.empty() ? Json::object() : Json{{"*", false}});
+    if (!standard.is_object() || standard.size() > max_packages + 1)
+        throw runtime_error("Invalid standard plugin settings");
+    for (const auto& [id, enabled] : standard.items()) {
+        if (id != "*") check_id(id);
+        if (!enabled.is_boolean()) throw runtime_error("Expected a boolean for standard plugin " + id);
+    }
     for (const auto& [id, p] : packages.items()) {
         check_id(id);
+        if (p.contains("standard")) throw runtime_error(id + ": reserved package field");
         if (!version(p.at("version").get<std::string>()) || !p.at("engine").is_string() ||
             !p.at("dependencies").is_array() || !p.at("enabled").is_boolean() || !p.at("direct").is_boolean())
             throw runtime_error(id + ": invalid package");
@@ -187,6 +198,56 @@ Json read_lock(const fs::path& root) {
         if (p.contains("binary")) check_digest(p.at("binary").get<std::string>(), 64);
     }
     order(packages);
+    return {packages, std::move(standard)};
+}
+
+Json read_lock(const fs::path& root) {
+    return read_project(root).packages;
+}
+
+fs::path standard_binary(const fs::path& bin, const std::string& id) {
+    check_id(id);
+    return checked_child(bin, fs::path("plugins") / id / ("nane_" + id + ".dll"));
+}
+
+Json resolve(const ProjectLock& project, const fs::path& bin) {
+    auto packages = project.packages;
+    if (bin.empty()) return packages;
+    const auto file = checked_child(bin, standard_catalog);
+    if (!fs::is_regular_file(file)) return packages;
+    const auto doc = read_json(file);
+    const auto& catalog = doc.at("packages");
+    if (doc.at("format") != 1 || !catalog.is_object() || catalog.size() > max_packages)
+        throw runtime_error("Invalid standard plugin catalog");
+
+    // A project pin takes precedence, even when disabled. Only supplement it
+    // with compatible defaults. A default must never activate local code.
+    const auto local = active(packages);
+    std::set<std::string> running(local.begin(), local.end());
+    const bool defaults = project.standard.value("*", true);
+    std::set<std::string> visited;
+    const auto include = [&](auto&& self, const std::string& id) -> void {
+        if (packages.contains(id) || !catalog.contains(id) || !visited.insert(id).second) return;
+        if (!fs::is_regular_file(standard_binary(bin, id))) return;
+        const auto& spec = catalog.at(id);
+        check_digest(spec.at("binary").get_ref<const std::string&>(), 64);
+        if (!version(spec.at("version").get_ref<const std::string&>()) || !spec.at("engine").is_string() ||
+            !spec.at("dependencies").is_array())
+            throw runtime_error(id + ": invalid standard plugin");
+        bool enabled = project.standard.value(id, defaults);
+        for (const auto& dep : spec.at("dependencies")) {
+            const auto& name = dep.at("id").get_ref<const std::string&>();
+            self(self, name);
+            if (!packages.contains(name) || packages.at(name).at("version") != dep.at("version")) return;
+            enabled = enabled && running.contains(name);
+        }
+        packages[id] = Json{{"standard", true}, {"direct", true}, {"enabled", enabled},
+                            {"name", spec.value("name", id)}, {"version", spec.at("version")},
+                            {"engine", spec.at("engine")}, {"binary", spec.at("binary")},
+                            {"dependencies", spec.at("dependencies")}};
+        if (enabled) running.insert(id);
+    };
+    for (auto it = catalog.begin(); it != catalog.end(); ++it) include(include, it.key());
     return packages;
 }
 
@@ -237,13 +298,20 @@ void check_engine(const Json& packages, const std::vector<std::string>& ids, std
 }
 
 void ship(const fs::path& root, const fs::path& destination, const fs::path& bin) {
-    const auto packages = read_lock(root);
+    const auto project = read_project(root);
+    const auto packages = resolve(project, bin);
     const auto ids = active(packages);
-    if (ids.empty()) return;
-    check_engine(packages, ids, host_version(bin));
+    if (ids.empty() && packages.empty() && project.standard.empty()) return;
+    if (!ids.empty()) check_engine(packages, ids, host_version(bin));
     Json shipped = Json::object();
+    Json standard{{"*", false}};
     for (const auto& id : ids) {
         auto p = packages.at(id);
+        if (p.value("standard", false)) {
+            // The runtime bundler stages these from the selected Release bin.
+            standard[id] = true;
+            continue;
+        }
         const auto src = binary_path(root, p);
         const auto dst = binary_path(destination, p);
         fs::create_directories(dst.parent_path());
@@ -256,6 +324,6 @@ void ship(const fs::path& root, const fs::path& destination, const fs::path& bin
             dep.erase("url");
         shipped[id] = std::move(p);
     }
-    write_json(destination / lock_name, Json{{"format", 1}, {"packages", std::move(shipped)}});
+    write_json(destination / lock_name, Json{{"format", 1}, {"packages", std::move(shipped)}, {"standard", standard}});
 }
 } // namespace nane::plugins

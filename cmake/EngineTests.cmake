@@ -351,4 +351,16 @@ if(WIN32 AND NANE_HAS_gameplay)
     add_dependencies(nane_provider_tests nane_provider_fixture nane_provider_consumer)
     add_test(NAME nane_provider_tests COMMAND nane_provider_tests
         $<TARGET_FILE:nane_provider_fixture> $<TARGET_FILE:nane_provider_consumer>)
+    add_test(NAME nane_standard_plugins COMMAND nane_provider_tests --standard ${NANE_STANDARD_IDS})
+    if(TARGET nane_plugin_jolt AND TARGET nane_plugin_weather)
+        add_test(NAME nane_provider_replacement COMMAND nane_provider_tests
+            $<TARGET_FILE:nane_provider_fixture> $<TARGET_FILE:nane_provider_consumer>
+            $<TARGET_FILE:nane_plugin_jolt> $<TARGET_FILE:nane_plugin_weather>)
+    endif()
+    if(TARGET nane_core_tests AND TARGET nane_plugin_scatter)
+        add_test(NAME nane_standard_scatter COMMAND nane_core_tests --plugins "${CMAKE_BINARY_DIR}/bin/plugins")
+    endif()
+    if(TARGET nane_lighting_tests AND TARGET nane_plugin_storm AND TARGET nane_plugin_rain AND TARGET nane_plugin_snow)
+        add_test(NAME nane_standard_weather COMMAND nane_lighting_tests --plugins "${CMAKE_BINARY_DIR}/bin/plugins")
+    endif()
 endif()

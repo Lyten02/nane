@@ -1,4 +1,7 @@
 #include "project_system.hpp"
+#ifdef _WIN32
+#include "project_plugins.hpp"
+#endif
 
 #include "cooked_model_asset.hpp"
 #include "icon_system.hpp"
@@ -3079,6 +3082,33 @@ bool bundle_project_runtime(
         std::filesystem::remove(inspection.project_directory / "engine" / render_manifest_name, ec);
         if (ec) { error = "Unable to retire previous renderer manifest: " + ec.message(); return false; }
     }
+
+#ifdef _WIN32
+    try {
+        const auto& project = inspection.project_directory;
+        const auto destination = plugins::checked_child(project, "engine");
+        const auto catalog = plugins::checked_child(destination, plugins::standard_catalog);
+        const auto packages = plugins::resolve(plugins::read_project(project), exe_dir);
+        Json specs = Json::object();
+        for (const auto& id : plugins::active(packages)) {
+            auto p = packages.at(id);
+            if (!p.value("standard", false)) continue;
+            const auto src = plugins::standard_binary(exe_dir, id);
+            const auto dst = plugins::standard_binary(destination, id);
+            if (plugins::digest(src) != p.at("binary").get_ref<const std::string&>())
+                throw std::runtime_error(id + ": standard DLL checksum mismatch");
+            if (!copy_file_atomically(src, dst, error)) return false;
+            for (auto key : {"standard", "direct", "enabled"}) p.erase(key);
+            specs[id] = std::move(p);
+        }
+        // Publish the selection last. A previous bundle may contain stale DLLs.
+        if (!specs.empty() || std::filesystem::exists(catalog))
+            plugins::write_json(catalog, Json{{"format", 1}, {"packages", std::move(specs)}});
+    } catch (const std::exception& e) {
+        error = std::string("Bundle standard plugins: ") + e.what();
+        return false;
+    }
+#endif
 
     // 5. Copy LICENSES if available.
     std::filesystem::path licenses_src = exe_dir / "LICENSES";

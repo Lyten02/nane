@@ -21,8 +21,9 @@ With audio output disabled, hosts can still read audio assets. To build a simula
 Windows x64 projects select [native DLLs](PROJECT_PLUGINS.md) independently of the build-time options.
 The core owns serialized scene data, editor controls, asset formats, GPU resources, draw submission,
 Vulkan passes and shaders including mesh shaders. Service implementations live in the
-[plugin repositories](https://github.com/nan-engine/nane-plugins). A project with no active packages
-starts without loading any project DLLs.
+[plugins directory](../plugins). The nine [standard providers](PROJECT_PLUGINS.md#standard-plugins)
+are enabled by default. Set `NANE_STANDARD_PLUGINS=OFF` to omit them all at build time.
+A project with no active packages starts without loading any service DLLs.
 
 | Domain | Optional services | What remains available without them |
 | --- | --- | --- |
@@ -32,7 +33,7 @@ starts without loading any project DLLs.
 | Landscape | Landscape generates mountain heights, overview colors and detail texture. | Cooked landscapes, heightfield collision, PNG import, asset cooking and the Landscape panel remain. |
 
 For command-line generation use `nane_open_level --plugins <project> --assets <project>/assets --name <level>`
-with Landscape enabled. The project directory supplies the plugin lock and binaries. Generated content
+with Landscape enabled. Omit `--plugins` to use the engine defaults. Generated content
 can subsequently ship without the generator.
 
 ## Rendering and extensions

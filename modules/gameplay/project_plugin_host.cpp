@@ -1,5 +1,6 @@
 #include "project_plugin_host.hpp"
 #include "project_plugins.hpp"
+#include "runtime_assets.hpp"
 #define NANE_PLUGIN_HOST
 #include "nane_plugin.h"
 
@@ -88,8 +89,10 @@ ProjectPluginHost::~ProjectPluginHost() noexcept = default;
 
 void ProjectPluginHost::load(const std::filesystem::path& root, FramePluginServices& services, bool editor) {
     if (state_) throw std::logic_error("Stop project services before loading another project");
-    if (root.empty()) return;
-    const auto packages = plugins::read_lock(root);
+    auto bin = executable_directory().value_or(std::filesystem::path{});
+    if (!root.empty() && !bin.empty() && std::filesystem::exists(root) && std::filesystem::equivalent(root, bin))
+        bin = plugins::checked_child(bin, "engine");
+    const auto packages = plugins::resolve(plugins::read_project(root), bin);
     const auto ids = plugins::active(packages);
     if (ids.empty()) return;
     plugins::check_engine(packages, ids, NANE_PLUGIN_ENGINE_VERSION);
@@ -100,7 +103,7 @@ void ProjectPluginHost::load(const std::filesystem::path& root, FramePluginServi
     for (const auto& id : ids) {
         const auto& p = packages.at(id);
         if (!p.contains("binary")) throw std::runtime_error(id + ": build the plugin before startup");
-        const auto dll = plugins::binary_path(root, p);
+        const auto dll = p.value("standard", false) ? plugins::standard_binary(bin, id) : plugins::binary_path(root, p);
         if (plugins::digest(dll) != p.at("binary").get_ref<const std::string&>())
             throw std::runtime_error(id + ": DLL checksum mismatch");
         Library lib(LoadLibraryExW(dll.c_str(), nullptr,

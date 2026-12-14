@@ -7,6 +7,7 @@ if(CMAKE_CXX_FLAGS MATCHES "fsanitize" OR CMAKE_CXX_FLAGS_RELEASE MATCHES "fsani
 endif()
 if(WIN32)
     set(platform windows-x64)
+    nane_install_standard_plugins(bin Engine)
     install(FILES "${CMAKE_BINARY_DIR}/bin/nane-plugin-host.json" "${CMAKE_BINARY_DIR}/bin/nane_plugin.h"
         src/nane_services.h src/nane_physics.h src/nane_weather.hpp src/ocean_settings.hpp src/nane_vegetation.h src/nane_landscape.h
         DESTINATION bin COMPONENT Engine)

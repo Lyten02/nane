@@ -129,6 +129,16 @@ def playtest(participant):
                 shutil.copy2(dll, output.parent / dll.name)
             if output.name != module.name:
                 shutil.copy2(module, output)
+        # A playtest must honor disabled engine services without staging
+        # unreviewed project DLLs. Keep shadowed IDs out of the defaults too.
+        lock = source.parent / "nane.plugins.json"
+        if source.exists() and lock.is_file():
+            selection = json.loads(lock.read_text(encoding="utf-8-sig"))
+            pins = selection["packages"]
+            standard = selection.get("standard", {"*": False} if pins else {})
+            standard.update({key: False for key in pins})
+            (stage / lock.name).write_text(json.dumps(
+                {"format": 1, "packages": {}, "standard": standard}), encoding="utf-8")
         (stage / "project.naneproject.json").write_text(json.dumps(manifest), encoding="utf-8")
         code = run_private([runtime, "--project", stage, "--mcp-stdio", "--no-audio"], stage)
         if code:

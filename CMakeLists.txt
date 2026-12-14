@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(nane VERSION 0.1.10 LANGUAGES C CXX)
+project(nane VERSION 0.1.11 LANGUAGES C CXX)
 
 include(FetchContent)
 include(ExternalProject)
@@ -349,8 +349,9 @@ if(NANE_HAS_gameplay)
     include(cmake/NaneFramePlugins.cmake)
     nane_build_frame_plugins()
     if(WIN32)
+        include(cmake/NaneStandardPlugins.cmake)
         file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/bin/nane-plugin-host.json"
-            CONTENT "{\"abi\":1,\"services\":2,\"version\":\"${PROJECT_VERSION}\"}\n")
+            CONTENT "{\"abi\":1,\"services\":2,\"standard\":true,\"version\":\"${PROJECT_VERSION}\"}\n")
         foreach(header IN ITEMS nane_services.h nane_physics.h nane_weather.hpp ocean_settings.hpp nane_vegetation.h nane_landscape.h)
             configure_file(src/${header} "${CMAKE_BINARY_DIR}/bin/${header}" COPYONLY)
         endforeach()

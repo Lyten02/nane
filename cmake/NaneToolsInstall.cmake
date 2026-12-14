@@ -1,4 +1,5 @@
 # Install each configuration to a separate prefix to preserve the MSVC ABI.
+nane_install_standard_plugins(runtime NaneTools)
 foreach(lib IN ITEMS nane_studio nane_render_gui nane_render_vulkan meshoptimizer nane_imgui_vk nane_volk nane_imgui nane_window_icon)
     install(FILES "$<TARGET_FILE:${lib}>" DESTINATION lib COMPONENT NaneTools)
 endforeach()

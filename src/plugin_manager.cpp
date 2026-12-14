@@ -415,7 +415,7 @@ Json manage(const Context& ctx, const Json& request) {
         read_json(ctx.root / project_manifest_filename).value("format", "") != project_manifest_format)
         throw runtime_error("Open a Nane project first");
     const auto registry = registry_path();
-    const auto catalog = fs::is_regular_file(registry) ? read_json(registry) : Json::object();
+    auto catalog = fs::is_regular_file(registry) ? read_json(registry) : Json::object();
     if (!catalog.is_object()) throw runtime_error("Invalid plugin registry");
     for (const auto& [key, entry] : catalog.items()) {
         check_id(key);
@@ -445,22 +445,48 @@ Json manage(const Context& ctx, const Json& request) {
         if (handle == INVALID_HANDLE_VALUE) throw runtime_error("Project plugins are busy or read-only");
         guard.reset(handle);
     }
-    auto packages = read_lock(ctx.root);
-    const auto initial = packages;
+    auto project = read_project(ctx.root);
+    auto& packages = project.packages;
+    const auto initial = project;
+    const auto before = resolve(project, ctx.bin);
+    const bool bulk = action == "enable-standard" || action == "disable-standard";
+    const bool bundled = before.contains(id) && !packages.contains(id) && action != "import" && action != "add";
     std::optional<Cleanup> cleanup;
     if (edit) {
-        if (ctx.reviewed && *ctx.reviewed != initial)
+        if (ctx.reviewed && *ctx.reviewed != Json{{"packages", before}, {"standard", project.standard}})
             throw runtime_error("Project plugins changed in another window. Refresh and review before continuing.");
-        cleanup.emplace(ctx.root, initial, packages, false);
+        if (!bulk && !bundled) cleanup.emplace(ctx.root, initial.packages, packages, false);
     }
     std::string engine, diagnostic;
     try {
         engine = host_version(ctx.bin);
     } catch (const std::exception& e) {
-        if (edit && action != "remove" && action != "disable" && action != "restore") throw;
+        if (edit && action != "remove" && action != "disable" && action != "disable-standard" &&
+            action != "restore") throw;
         diagnostic = e.what();
     }
-    if (action == "import") {
+    if (bulk) {
+        if (!id.empty()) throw runtime_error("Omit id when changing all standard plugins");
+        project.standard = action == "enable-standard" ? Json::object() : Json{{"*", false}};
+    } else if (bundled) {
+        if (action == "disable") {
+            project.standard[id] = false;
+        } else if (action == "enable") {
+            const auto ids = order(before, std::vector{id});
+            check_engine(before, ids, engine);
+            const auto running = active(before);
+            for (const auto& name : ids) {
+                if (packages.contains(name)) {
+                    if (std::ranges::find(running, name) == running.end())
+                        throw runtime_error("Enable the project dependency first: " + name);
+                } else {
+                    project.standard[name] = true;
+                }
+            }
+        } else {
+            throw runtime_error(id + " is supplied by the engine. Disable it here or remove it from the engine.");
+        }
+    } else if (action == "import") {
         const auto path = request.at("directory").get<std::string>();
         if (path.empty()) throw runtime_error("Choose the extracted plugin directory");
         const auto dir = fs::canonical(fs::path(std::u8string(path.begin(), path.end())));
@@ -526,7 +552,7 @@ Json manage(const Context& ctx, const Json& request) {
         std::set<std::string> changed;
         for (const auto& name : order(packages)) {
             auto& item = packages.at(name);
-            if (!initial.contains(name) || item.at("commit") != initial.at(name).at("commit") ||
+            if (!initial.packages.contains(name) || item.at("commit") != initial.packages.at(name).at("commit") ||
                 std::ranges::any_of(item.at("dependencies"), [&](const Json& dep) {
                     return changed.contains(dep.at("id").get<std::string>());
                 })) {
@@ -578,28 +604,46 @@ Json manage(const Context& ctx, const Json& request) {
             throw runtime_error("Unknown plugin action");
         }
     }
-    const auto enabled = active(packages);
+    auto effective = edit ? resolve(project, ctx.bin) : before;
+    if (action == "remove") {
+        // Removing a pin must not implicitly enable a different copy.
+        for (const auto& [name, p] : initial.packages.items())
+            if (!packages.contains(name) && effective.contains(name)) project.standard[name] = false;
+        effective = resolve(project, ctx.bin);
+    }
+    const auto enabled = active(effective);
+    const bool changed = packages != initial.packages || project.standard != initial.standard;
+    for (const auto& [name, p] : effective.items())
+        if (p.value("standard", false)) catalog.erase(name);
     Json result{{"engine", engine},
                 {"diagnostic", diagnostic},
                 {"registry", catalog},
                 {"active", enabled},
-                {"packages", packages},
+                {"packages", effective},
+                {"standard", project.standard},
                 {"id", id},
-                {"changed", packages != initial}};
-    for (const auto& [name, p] : packages.items()) {
+                {"changed", changed}};
+    for (const auto& [name, p] : effective.items()) {
         auto& view = result.at("packages").at(name);
         view["active"] = std::ranges::find(enabled, name) != enabled.end();
-        view["built"] = p.contains("binary") && fs::is_regular_file(binary_path(ctx.root, p));
+        const bool standard = p.value("standard", false);
+        view["built"] = standard || (p.contains("binary") && fs::is_regular_file(binary_path(ctx.root, p)));
+        if (standard && view["active"] == true && (action == "enable" || action == "enable-standard")) {
+            check_engine(effective, {name}, engine);
+            if (digest(standard_binary(ctx.bin, name)) != p.at("binary").get_ref<const std::string&>())
+                throw runtime_error(name + ": corrupt standard DLL");
+        }
         view["source"] =
             p.contains("commit") &&
             fs::is_regular_file(source(ctx.root, p.at("commit").get<std::string>()) / "nane.plugin.json");
         try {
-            check_engine(packages, order(packages, std::vector{name}), engine);
+            check_engine(effective, order(effective, std::vector{name}), engine);
         } catch (const std::exception& e) {
             view["error"] = e.what();
         }
     }
-    if (edit && initial != packages) write_json(ctx.root / lock_name, Json{{"format", 1}, {"packages", packages}});
+    if (edit && changed)
+        write_json(ctx.root / lock_name, Json{{"format", 1}, {"packages", packages}, {"standard", project.standard}});
     if (cleanup) cleanup->committed = true;
     return result;
 }
@@ -612,7 +656,8 @@ Json tool_schema() {
          "import takes an extracted package directory, verifies DLL hashes and installs disabled. "
          "versions/add use registry id or HTTPS url. add installs disabled. update with no version selects latest. "
          "pull follows the current branch or verifies a pinned tag. restore fetches locked sources. "
-         "build/rebuild/enable require trust=true after reviewing all sources. Restart the host to apply changes."},
+         "Use enable/disable for individual plugins, enable-standard/disable-standard for engine defaults. "
+         "Project builds and activation require trust=true. Restart the host to apply changes."},
         {"inputSchema",
          {{"type", "object"},
           {"required", {"action"}},
@@ -622,7 +667,7 @@ Json tool_schema() {
              {{"type", "string"},
               {"enum",
                {"list", "versions", "add", "import", "update", "pull", "restore", "build", "rebuild", "enable", "disable",
-                "remove"}}}},
+                "remove", "enable-standard", "disable-standard"}}}},
             {"id", {{"type", "string"}, {"maxLength", 64}}},
             {"url", {{"type", "string"}, {"maxLength", 600}}},
             {"directory", {{"type", "string"}}},
