@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(nane VERSION 0.1.11 LANGUAGES C CXX)
+project(nane VERSION 0.1.12 LANGUAGES C CXX)
 
 include(FetchContent)
 include(ExternalProject)
@@ -359,7 +359,7 @@ if(NANE_HAS_gameplay)
     endif()
 endif()
 
-if(NANE_HAS_gameplay AND NOT NANE_RENDER_PROVIDER)
+if(NANE_HAS_gameplay AND (NOT NANE_RENDER_PROVIDER OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_executable(nane_headless src/headless_main.cpp)
     target_link_libraries(nane_headless PRIVATE nane::engine nane_frame_plugins)
     nane_apply_cxx_warning_flags(nane_headless)

@@ -8,6 +8,14 @@ Open [nane Launcher](https://github.com/nan-engine/nane-launcher) to install an 
 
 In launcher 0.1.2 or later, choose **Engines and studios → Prebuilt release → Refresh releases**, select a version and click **Download and use**. The same Windows x64 and Linux x86-64 ZIPs are available from [GitHub Releases](https://github.com/nan-engine/nane/releases). Extract the complete ZIP and start the editor from `bin`. The editor and runtime require a Vulkan 1.3 driver.
 
+The Linux x86-64 ZIP also includes `bin/nane_headless`. It runs a project's simulation without a display, audio output or Vulkan driver. The following command advances the project by 120 fixed steps of 1/60 second and exits.
+
+```sh
+./bin/nane_headless --project /path/to/my_game --ticks 120
+```
+
+Keep `libnane_engine.so` beside the executable. Projects with native game code need a Linux game module built against the matching SDK.
+
 The Windows x64 engine ships with nine [standard plugins](docs/PROJECT_PLUGINS.md#standard-plugins).
 New projects start with Jolt, Weather, Clouds, Rain, Snow, Storm, Vegetation, Scatter and Landscape enabled.
 Use **File → Project plugins** to disable individual services or the full set. Reopen the project to apply changes.

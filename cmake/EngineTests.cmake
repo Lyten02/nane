@@ -15,6 +15,12 @@ if(TARGET nane_editor)
     add_test(NAME nane_editor_workspace_tests COMMAND nane_editor_workspace_tests)
 endif()
 
+if(TARGET nane_headless AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME nane_headless_smoke
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/headless_smoke.sh" "$<TARGET_FILE:nane_headless>")
+    set_tests_properties(nane_headless_smoke PROPERTIES TIMEOUT 30)
+endif()
+
 if(NANE_HAS_physics)
     add_executable(nane_gameplay_tests tests/gameplay_tests.cpp)
     target_link_libraries(nane_gameplay_tests PRIVATE nane_engine glm::glm)

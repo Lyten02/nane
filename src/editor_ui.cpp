@@ -5238,7 +5238,7 @@ void EditorUi::build_inspector(
                     "%.2f m  (%u / %zu)",
                     arc.total_length,
                     edited_spline.point_count,
-                    max_spline_control_points);
+                    static_cast<std::size_t>(max_spline_control_points));
 
                 ui_kit_.property_row("Component");
                 if (ImGui::SmallButton("Remove 3D Spline")) {
@@ -12793,8 +12793,8 @@ void EditorUi::build_navigation_ai_panel(
         active_nav.polygons.size(),
         active_nav.portals.size(),
         active_nav.off_mesh_links.size(),
-        scene.npc_ais().size(),
-        scene.nav_obstacles().size());
+        static_cast<std::size_t>(scene.npc_ais().size()),
+        static_cast<std::size_t>(scene.nav_obstacles().size()));
 
     if (!st.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 110, 110, 255));

@@ -14,7 +14,9 @@ Each `NANE_MODULE_<NAME>` CMake option accepts `builtin`, `OFF`, or a directory 
 | GAMEPLAY | Simulation, input, UI, navigation and game DLLs | Physics and audio content |
 | AUTHORING | Editing, import, publication and shipping | Gameplay |
 
-With audio output disabled, hosts can still read audio assets. To build a simulation-only host, enable gameplay and set `NANE_RENDER_PROVIDER=OFF`. Run `nane_headless.exe --project <game> --ticks 120` to advance it by 120 fixed steps of 1/60 second.
+With audio output disabled, hosts can still read audio assets. The standard Linux build and release include `bin/nane_headless` alongside the graphical hosts. Run `bin/nane_headless --project <game> --ticks 120` to advance the simulation by 120 fixed steps of 1/60 second and exit. Omitting `--ticks` runs one step.
+
+For a simulation-only build, enable gameplay and set `NANE_RENDER_PROVIDER=OFF`. The Windows executable is `nane_headless.exe`.
 
 ## Project services
 
