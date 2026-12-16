@@ -340,6 +340,7 @@ PbrLightingComponents evaluatePbrLightingSubsurfaceComponents(
     vec3 backDiffuseAmbient,
     vec3 environmentRadiance,
     float directVisibility,
+    float directSpecularVisibility,
     float transmissionVisibility,
     float dielectricF0,
     uint materialModel,
@@ -365,6 +366,7 @@ PbrLightingComponents evaluatePbrLightingSubsurfaceComponents(
         materialModel,
         subsurfaceProfile,
         subsurfaceStrength);
+    result.specular *= directSpecularVisibility;
 
     const vec3 ambientFresnel =
         fresnelSchlickRoughness(normalDotView, reflectanceAtNormal, roughness);

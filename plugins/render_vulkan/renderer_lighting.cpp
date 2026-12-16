@@ -1,6 +1,7 @@
 #include "image_barrier.hpp"
 #include "vulkan_renderer.hpp"
 #include "camera_projection.hpp"
+#include "shadow_coverage.hpp"
 #include "cloud_noise.hpp"
 #include "scene_transform.hpp"
 #include <algorithm>
@@ -891,8 +892,17 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         if (moonlight > 0)
             direction = glm::vec3(evaluate_moon(weather_.moon(), direction).direction_radius);
         const auto tile_resolution = shadow_map_.width() / 2;
-        const auto matrices = shadow_cascades(view, aspect, direction,
-                                               tile_resolution, vertical_fov_degrees_);
+        auto matrices = shadow_cascades(view, aspect, direction, tile_resolution, vertical_fov_degrees_);
+#if NANE_EDITOR_ENABLED
+        // CPU visibility can choose camera-dependent caster LODs.
+        if (stabilize_shadow_cascades_ && lighting_shadow_initialized_ &&
+            lighting_shadow_hour_ == shadow_hour && lighting_shadow_moon_phase_ == shadow_phase &&
+            lighting_shadow_aspect_ == aspect && lighting_shadow_fov_ == vertical_fov_degrees_ &&
+            shadow_gpu_visibility_active()) {
+            retain_covered_shadow_cascades(matrices, u.shadow_matrices, view, aspect,
+                                           vertical_fov_degrees_, tile_resolution);
+        }
+#endif
         if (!lighting_shadow_initialized_ || matrices != u.shadow_matrices) {
             for (unsigned i = 0; i < matrices.size(); ++i) {
                 if (!lighting_settings_.cascade_cache || !lighting_shadow_initialized_ ||

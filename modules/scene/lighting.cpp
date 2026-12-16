@@ -1,4 +1,5 @@
 #include "lighting.hpp"
+#include "shadow_coverage.hpp"
 #include "weather.hpp"
 #include <algorithm>
 #include <bit>
@@ -394,7 +395,7 @@ std::array<glm::mat4, 4> shadow_cascades(const glm::mat4 &view, float aspect, gl
                                          float vertical_fov_degrees) noexcept {
     assert(tile_resolution > 8);
     const glm::mat4 inverse = glm::inverse(view);
-    constexpr std::array<float, 5> splits{0.1F, 12, 32, 80, 192};
+    constexpr auto& splits = shadow_split_depths;
     std::array<glm::mat4, 4> result{};
     const glm::vec3 up = std::abs(direction.y) > 0.98F ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0);
     const float clamped_fov = std::isfinite(vertical_fov_degrees)
@@ -420,9 +421,9 @@ std::array<glm::mat4, 4> shadow_cascades(const glm::mat4 &view, float aspect, gl
         light_center = glm::round(light_center / texel) * texel;
         auto light_view = light_rotation;
         light_view[3] =
-            glm::vec4(-light_center.x, -light_center.y, -light_center.z - radius - 192.0F, 1);
+            glm::vec4(-light_center.x, -light_center.y, -light_center.z - radius - shadow_caster_padding, 1);
         auto projection =
-            glm::ortho(-radius, radius, -radius, radius, 0.1F, 2.0F * radius + 384.0F);
+            glm::ortho(-radius, radius, -radius, radius, 0.1F, 2.0F * radius + 2.0F * shadow_caster_padding);
         projection[1][1] *= -1;
         result[cascade] = projection * light_view;
     }

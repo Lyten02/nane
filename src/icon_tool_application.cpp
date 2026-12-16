@@ -27,6 +27,11 @@ namespace {
 
 using Json = nlohmann::json;
 
+[[nodiscard]] bool has_game_executable(const ProjectInspection& project) {
+    std::error_code error;
+    return std::filesystem::is_regular_file(project.executable_path, error);
+}
+
 [[nodiscard]] std::string path_to_utf8_str(const std::filesystem::path& path) {
     const std::u8string u8 = path.u8string();
     std::string out(u8.size(), '\0');
@@ -574,7 +579,7 @@ int IconToolApplication::run_cli_action(
 
     const ProjectInspection insp = inspect_project_directory(project_dir);
     std::uint32_t frame_count = 0U;
-    if (insp.runtime_bundled) {
+    if (has_game_executable(insp)) {
         std::string pe_err;
         static_cast<void>(read_pe_executable_icon_frame_count(
             insp.executable_path, frame_count, pe_err));
@@ -873,7 +878,7 @@ void IconToolApplication::refresh_target_inspection() {
     }
 
     target_inspection_ = inspect_project_directory(target_project_dir_);
-    if (target_inspection_.runtime_bundled) {
+    if (has_game_executable(target_inspection_)) {
         std::string pe_err;
         if (!read_pe_executable_icon_frame_count(
                 target_inspection_.executable_path,
@@ -972,7 +977,7 @@ void IconToolApplication::apply_candidate_to_project() {
             status_tone_ = EditorTone::danger;
             return;
         }
-        if (target_inspection_.runtime_bundled) {
+        if (has_game_executable(target_inspection_)) {
             if (!apply_ico_to_pe_executable(
                     target_inspection_.executable_path, ico_bytes, err)) {
                 status_message_ =
@@ -997,9 +1002,9 @@ void IconToolApplication::apply_candidate_to_project() {
     }
 
     refresh_target_inspection();
-    status_message_ = target_inspection_.runtime_bundled
-        ? "Applied icon to project icon.ico and standalone .exe!"
-        : "Applied icon.ico to project (bundle game .exe to embed into executable).";
+    status_message_ = has_game_executable(target_inspection_)
+        ? "Applied icon to project icon.ico and game .exe!"
+        : "Applied icon.ico to project (build game .exe to embed into executable).";
     status_tone_ = EditorTone::success;
 }
 
@@ -1039,9 +1044,9 @@ void IconToolApplication::bundle_target_project_runtime() {
     }
     refresh_target_inspection();
     status_message_ =
-        "Bundled standalone executable '" +
+        "Built game executable '" +
         path_to_utf8_str(res.executable_path.filename()) +
-        "' (" + std::to_string(res.copied_shaders) + " SPIR-V shaders).";
+        "'.";
     status_tone_ = EditorTone::success;
 }
 
@@ -1051,9 +1056,9 @@ void IconToolApplication::launch_target_game() {
         status_tone_ = EditorTone::danger;
         return;
     }
-    if (!target_inspection_.runtime_bundled) {
+    if (!has_game_executable(target_inspection_)) {
         bundle_target_project_runtime();
-        if (!target_inspection_.runtime_bundled) {
+        if (!has_game_executable(target_inspection_)) {
             return;
         }
     }
@@ -1265,8 +1270,8 @@ void IconToolApplication::build_left_panel() {
             ImGui::TextUnformatted(item.entry.name.c_str());
             ImGui::SameLine(0.0F, 8.0F);
             ui_kit_.badge(
-                item.inspection.runtime_bundled ? "EXE" : "NO EXE",
-                item.inspection.runtime_bundled
+                has_game_executable(item.inspection) ? "EXE" : "NO EXE",
+                has_game_executable(item.inspection)
                     ? EditorTone::success
                     : EditorTone::warning);
             ImGui::SetCursorScreenPos(ImVec2(row_min.x + 8.0F, row_min.y + 22.0F));
@@ -1303,7 +1308,7 @@ void IconToolApplication::build_right_panel() {
     ui_kit_.panel_header(
         EditorIcon::cube,
         "Project Packaging & Icon Editor",
-        "Inspect standalone game executable and apply custom multi-size icons");
+        "Inspect game executable and apply custom multi-size icons");
 
     if (target_project_dir_.empty()) {
         ui_kit_.empty_state(
@@ -1333,12 +1338,12 @@ void IconToolApplication::build_right_panel() {
                 target_inspection_.manifest.executable.c_str());
             ImGui::SameLine(0.0F, 8.0F);
             ui_kit_.badge(
-                target_inspection_.runtime_bundled ? "BUNDLED" : "NOT BUNDLED",
-                target_inspection_.runtime_bundled
+                has_game_executable(target_inspection_) ? "READY" : "NOT BUILT",
+                has_game_executable(target_inspection_)
                     ? EditorTone::success
                     : EditorTone::warning);
 
-            if (target_inspection_.runtime_bundled) {
+            if (has_game_executable(target_inspection_)) {
                 ui_kit_.property_row("Embedded PE Icons");
                 ImGui::Text("%u frame(s)", target_pe_icon_frames_);
                 if (!target_pe_diagnostic_.empty()) {
@@ -1371,9 +1376,9 @@ void IconToolApplication::build_right_panel() {
         if (ui_kit_.action_button(
                 "BuildUpdateExeBtn",
                 EditorIcon::cube,
-                target_inspection_.runtime_bundled
-                    ? "Update Standalone Game (.exe)"
-                    : "Build Standalone Game (.exe)",
+                has_game_executable(target_inspection_)
+                    ? "Update Game (.exe)"
+                    : "Build Game (.exe)",
                 EditorButtonStyle::secondary,
                 true)) {
             bundle_target_project_runtime();
@@ -1384,7 +1389,7 @@ void IconToolApplication::build_right_panel() {
                 EditorIcon::play,
                 "Launch Game",
                 EditorButtonStyle::primary,
-                target_inspection_.runtime_bundled)) {
+                has_game_executable(target_inspection_))) {
             launch_target_game();
         }
         ImGui::SameLine(0.0F, 8.0F);

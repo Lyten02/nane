@@ -281,13 +281,15 @@ private:
 [[nodiscard]] std::optional<std::filesystem::path>
 find_packable_engine_runtime_binary();
 
-// Stages the executable, engine SDK, selected renderer payload and licenses.
-// The project icon is embedded into the bundled executable.
+// Windows development builds bind to the selected Release, even when an
+// explicit executable is given. Only Ship stages an engine in its output.
+enum class ProjectRuntimeTarget { development, ship };
 [[nodiscard]] bool bundle_project_runtime(
     const std::filesystem::path& project_directory,
     BundleProjectRuntimeResult& output,
     std::string& error,
-    const std::filesystem::path& explicit_engine_exe = {});
+    const std::filesystem::path& explicit_engine_exe = {},
+    ProjectRuntimeTarget target = ProjectRuntimeTarget::development);
 
 // Configures and compiles <project>/CMakeLists.txt into <project>/build/windows-<cfg>
 // using native CMake + Ninja + MSVC, producing the project game DLL.

@@ -44,7 +44,17 @@ build/linux-release/bin/nane_editor --project ../projects/my_game
 
 The script configures `build/linux-release` once, builds it and runs the tests. The renderer test needs a graphical session. Executables have no `.exe` suffix. They find `libnane_engine.so` and `libSDL3.so.0` beside themselves. Game modules build as `bin/<name>_game.so`. The manifest keeps its Windows names, for example `bin/<name>_game.dll` and `<name>.exe`, and Linux maps them. To use the build from nane Launcher, choose **Attach local bin** with `build/linux-release/bin`, or run `nane-launcher --catalog-attach nane <bin-directory>`. Linux supports Release builds only. FSR 3, icons embedded in executables and the `--playtest` agent adapter are Windows-only.
 
-To deliver a game, select **Ship** in nane Launcher and choose a new output directory. The equivalent command is `nane_launcher.exe --ship <project-directory> --output <new-directory>`. **Bundle Runtime** prepares a project for local game-module development. **Ship** produces a standalone game for distribution.
+To deliver a game, select **Ship** in nane Launcher and choose a new output directory. The equivalent command is `nane_launcher.exe --ship <project-directory> --output <new-directory>`. **Build Game** prepares a project for local game-module development. **Ship** produces a standalone game for distribution.
+
+### Windows development builds
+
+Build Game binds the project's small EXE to the selected Release `bin` in
+`.nane/engine-bin.txt`. The game module links against the SDK import library.
+Rebuilding the Release at that path updates both the engine and renderer on the next
+launch, without copying runtime DLLs or shaders to any working project. Keep this
+machine-specific path out of source control. To pin a compatible local core, place
+`nane_engine.dll` in the project root. Remove it to use the selected Release again.
+Only Ship stages the full runtime in a separate standalone output folder.
 
 ## Guides
 

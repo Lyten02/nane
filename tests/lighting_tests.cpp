@@ -1,5 +1,6 @@
 #include "provider_project.hpp"
 #include "lighting.hpp"
+#include "shadow_coverage.hpp"
 #include "snow_surface.hpp"
 #include "weather_json.hpp"
 #include "ocean_spectrum.hpp"
@@ -396,6 +397,30 @@ int main(int argc, char** argv) {
             }
         const auto direction = glm::normalize(glm::vec3(1, 2, -1));
         const auto reference = shadow_cascades(view, 16.0F / 9, direction, tile);
+        auto held = reference;
+        for (int step = 1; step <= 200; ++step) {
+            const auto shifted_view = glm::translate(view, glm::vec3(-0.1F * step, 0, 0));
+            auto fresh = shadow_cascades(shifted_view, 16.0F / 9, direction, tile);
+            retain_covered_shadow_cascades(fresh, held, shifted_view, 16.0F / 9, 65, tile);
+            if (step == 1) expect(fresh == reference, "small camera step retains covered maps");
+            for (int c = 0; c < 4; ++c) {
+                const auto m = fresh[c] * glm::inverse(shifted_view);
+                for (float z : {c ? depths[c] * 0.9F : depths[0], depths[c + 1]})
+                    for (float x : {-1.0F, 1.0F})
+                        for (float y : {-1.0F, 1.0F}) {
+                            const float h = z * std::tan(glm::radians(32.5F));
+                            const auto p = m * glm::vec4(x * h * 16 / 9, y * h, -z, 1);
+                            expect(std::abs(p.x) <= 1 - 4.0F / tile && std::abs(p.y) <= 1 - 4.0F / tile &&
+                                       p.z > 0 && p.z < 1, "retained tile covers overlap and PCF");
+                        }
+            }
+            held = fresh;
+        }
+        expect(held.front() != reference.front(), "crossing coverage boundary refreshes near map");
+        const auto rotated = shadow_cascades(view, 16.0F / 9, -direction, tile);
+        auto changed = rotated;
+        retain_covered_shadow_cascades(changed, reference, view, 16.0F / 9, 65, tile);
+        expect(changed == rotated, "never reuse after a light basis change");
         for (unsigned pose = 0; pose < 100; ++pose) {
             const auto position =
                 glm::vec3(static_cast<float>(pose) * 2.17F, 7, -static_cast<float>(pose));

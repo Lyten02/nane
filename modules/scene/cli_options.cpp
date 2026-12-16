@@ -557,6 +557,27 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             result.options.bloom = value == "on";
             continue;
         }
+        if (argument.name == "--fog-sun-directionality") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            std::uint32_t percent = 0;
+            if (!parse_u32(value, percent) || percent > 90) {
+                result.error = invalid_value(argument.name, value);
+                return result;
+            }
+            result.options.fog.sun_directionality = static_cast<std::uint8_t>(percent);
+            result.options.fog_overrides.sun_directionality = true;
+            continue;
+        }
+        if (argument.name == "--fog-filter-shafts") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            if (value != "on" && value != "off") {
+                result.error = invalid_value(argument.name, value);
+                return result;
+            }
+            result.options.fog.filter_light_shafts = value == "on";
+            result.options.fog_overrides.filter_light_shafts = true;
+            continue;
+        }
         if (argument.name == "--fog") {
             if (!take_value(argument, index, argc, argv, value, result.error)) return result;
             if (value != "off" && value != "height") {
@@ -1204,6 +1225,8 @@ FogSettings resolve_scene_fog(
     if (overrides.start_distance) result.start_distance = options.fog.start_distance;
     if (overrides.maximum_distance) result.maximum_distance = options.fog.maximum_distance;
     if (overrides.sun_scattering) result.sun_scattering = options.fog.sun_scattering;
+    if (overrides.sun_directionality) result.sun_directionality = options.fog.sun_directionality;
+    if (overrides.filter_light_shafts) result.filter_light_shafts = options.fog.filter_light_shafts;
     if (overrides.maximum_opacity) result.maximum_opacity = options.fog.maximum_opacity;
     for (std::size_t channel = 0U; channel < overrides.color.size(); ++channel) {
         if (overrides.color[channel]) result.color[channel] = options.fog.color[channel];
@@ -1314,6 +1337,8 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --fog-start N              Clear distance from camera (10)\n"
                   "  --fog-distance N           Maximum ray distance, > start (1000)\n"
                   "  --fog-sun-scattering 0..8  Shadowed directional in-scattering (0)\n"
+                  "  --fog-sun-directionality 0..90  Forward scattering in percent (62)\n"
+                  "  --fog-filter-shafts on|off      Depth-aware light shaft filtering (off)\n"
                   "  --fog-max-opacity 0..1     Maximum fog opacity (0.95)\n"
                   "  --fog-color-r/g/b 0..16    Linear HDR color channels (0.55/0.65/0.8)\n"
                   "  --gi voxel|off             Dynamic diffuse GI (voxel by default)\n"

@@ -234,7 +234,12 @@ template <typename T>
     if (source.contains("color")) {
         if (!read_float_array(source["color"], settings.color)) return false;
     }
-    return read_setting(source, "density", settings.density, 0.0, 1.0) &&
+    if (source.contains("filter_light_shafts")) {
+        if (!source["filter_light_shafts"].is_boolean()) return false;
+        settings.filter_light_shafts = source["filter_light_shafts"].get<bool>();
+    }
+    return read_setting(source, "sun_directionality", settings.sun_directionality, 0, 90) &&
+        read_setting(source, "density", settings.density, 0.0, 1.0) &&
         read_setting(source, "height_falloff", settings.height_falloff, 0.0, 10.0) &&
         read_setting(source, "base_height", settings.base_height, -100'000.0, 100'000.0) &&
         read_setting(source, "start_distance", settings.start_distance, 0.0, 100'000.0) &&
@@ -255,6 +260,8 @@ template <typename T>
         {"maximum_distance", settings.maximum_distance},
         {"maximum_opacity", settings.maximum_opacity},
         {"sun_scattering", settings.sun_scattering},
+        {"sun_directionality", settings.sun_directionality},
+        {"filter_light_shafts", settings.filter_light_shafts},
     };
 }
 

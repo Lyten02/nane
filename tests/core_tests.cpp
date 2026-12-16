@@ -155,7 +155,8 @@ int main(int argc, char** argv) {
         const char* args[]{"nane", "--fog=height", "--fog-density", "0.01",
             "--fog-base-height=-20", "--fog-height-falloff=0.1", "--fog-start=25",
             "--fog-distance=500", "--fog-max-opacity=0.7", "--fog-color-r=2",
-            "--fog-color-g=0.3", "--fog-color-b=0.4", "--fog-sun-scattering=1.25", "--aa=msaa4x"};
+            "--fog-color-g=0.3", "--fog-color-b=0.4", "--fog-sun-scattering=1.25",
+            "--fog-sun-directionality=79", "--fog-filter-shafts=on", "--aa=msaa4x"};
         const auto parsed = nane::parse_cli_options(static_cast<int>(std::size(args)), args);
         expect(parsed && parsed.options.fog.enabled &&
                    parsed.options.fog.density == 0.01F &&
@@ -165,6 +166,7 @@ int main(int argc, char** argv) {
                    parsed.options.fog.maximum_distance == 500.0F &&
                    parsed.options.fog.maximum_opacity == 0.7F &&
                    parsed.options.fog.sun_scattering == 1.25F &&
+                   parsed.options.fog.sun_directionality == 79 && parsed.options.fog.filter_light_shafts &&
                    parsed.options.fog.color == std::array{2.0F, 0.3F, 0.4F},
                "height fog accepts explicit HDR, distance and height parameters with MSAA");
         for (const char* invalid : {"--fog=on", "--fog=", "--fog-density=-1",
@@ -172,6 +174,7 @@ int main(int argc, char** argv) {
                                    "--fog-height-falloff=-1", "--fog-height-falloff=11",
                                    "--fog-base-height=100001", "--fog-distance=0",
                                    "--fog-start=1000", "--fog-max-opacity=1.1", "--fog-sun-scattering=8.01",
+                                   "--fog-sun-directionality=91", "--fog-filter-shafts=auto",
                                    "--fog-color-r=-1", "--fog-color-g=inf", "--fog-color-b=17"}) {
             const char* bad[]{"nane", invalid};
             expect(!nane::parse_cli_options(2, bad), "invalid fog options are rejected");
@@ -2326,6 +2329,8 @@ int main(int argc, char** argv) {
         source_scene.diagnostic_hud = false;
         source_scene.fog = nane::FogSettings{
             .enabled = true,
+            .sun_directionality = 78,
+            .filter_light_shafts = true,
             .color = {1.5F, 0.4F, 0.2F},
             .density = 0.015F,
             .height_falloff = 0.12F,
@@ -2398,6 +2403,7 @@ int main(int argc, char** argv) {
                 loaded_scene.fog->color == std::array{1.5F, 0.4F, 0.2F} &&
                 loaded_scene.fog->density == 0.015F &&
                 loaded_scene.fog->maximum_distance == 640.0F &&
+                loaded_scene.fog->sun_directionality == 78 && loaded_scene.fog->filter_light_shafts &&
                 loaded_scene.fog->sun_scattering == 2.35F && !loaded_scene.diagnostic_hud,
             "scene JSON preserves hierarchy, materials, lights and rendering settings");
 

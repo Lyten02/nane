@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "game_host_path.hpp"
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -89,7 +90,8 @@ ProjectPluginHost::~ProjectPluginHost() noexcept = default;
 
 void ProjectPluginHost::load(const std::filesystem::path& root, FramePluginServices& services, bool editor) {
     if (state_) throw std::logic_error("Stop project services before loading another project");
-    auto bin = executable_directory().value_or(std::filesystem::path{});
+    auto bin = game_host_directory();
+    if (bin.empty()) bin = executable_directory().value_or(std::filesystem::path{});
     if (!root.empty() && !bin.empty() && std::filesystem::exists(root) && std::filesystem::equivalent(root, bin))
         bin = plugins::checked_child(bin, "engine");
     const auto packages = plugins::resolve(plugins::read_project(root), bin);

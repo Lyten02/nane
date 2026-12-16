@@ -985,7 +985,7 @@ void test_project_bundle_and_icon_workflow(const std::filesystem::path& temp) {
     nane::BundleProjectRuntimeResult bundle_res{};
     REQUIRE_MSG(
         nane::bundle_project_runtime(
-            created.project_directory, bundle_res, error, fake_engine_exe),
+            created.project_directory, bundle_res, error, fake_engine_exe, nane::ProjectRuntimeTarget::ship),
         error);
     REQUIRE(bundle_res.copied_engine_dll);
     REQUIRE(bundle_res.copied_fsr3_dll);
@@ -1023,7 +1023,7 @@ void test_project_bundle_and_icon_workflow(const std::filesystem::path& temp) {
 
     REQUIRE_MSG(
         nane::bundle_project_runtime(
-            created.project_directory, bundle_res, error, fake_engine_exe),
+            created.project_directory, bundle_res, error, fake_engine_exe, nane::ProjectRuntimeTarget::ship),
         error);
     const nane::ProjectInspection restored_bundle =
         nane::inspect_project_directory(created.project_directory);
@@ -1036,7 +1036,7 @@ void test_project_bundle_and_icon_workflow(const std::filesystem::path& temp) {
         "files":["runtime/frame.bin"],"libraries":["fixture.dll"]})");
     write_text_file(fake_bin / "runtime/frame.bin", "RENDER_DATA");
     write_text_file(fake_bin / "fixture.dll", "RENDER_LIBRARY");
-    REQUIRE_MSG(nane::bundle_project_runtime(created.project_directory, bundle_res, error, fake_engine_exe), error);
+    REQUIRE_MSG(nane::bundle_project_runtime(created.project_directory, bundle_res, error, fake_engine_exe, nane::ProjectRuntimeTarget::ship), error);
     REQUIRE(bundle_res.copied_shaders == 0 && !bundle_res.copied_fsr3_dll);
     REQUIRE(std::filesystem::is_regular_file(created.project_directory / "engine/runtime/frame.bin"));
     REQUIRE(nane::inspect_project_directory(created.project_directory).runtime_bundled);
@@ -1047,7 +1047,7 @@ void test_project_bundle_and_icon_workflow(const std::filesystem::path& temp) {
     std::filesystem::remove(created.project_directory / "fixture.dll");
     REQUIRE(!nane::inspect_project_directory(created.project_directory).runtime_bundled);
     write_text_file(render_manifest, R"({"version":1,"provider":"fixture","files":["runtime/../outside"],"libraries":[]})");
-    REQUIRE(!nane::bundle_project_runtime(created.project_directory, bundle_res, error, fake_engine_exe));
+    REQUIRE(!nane::bundle_project_runtime(created.project_directory, bundle_res, error, fake_engine_exe, nane::ProjectRuntimeTarget::ship));
     std::filesystem::remove(render_manifest);
 
     nane::AssetBrowser browser;
@@ -1176,7 +1176,7 @@ void test_cpp_module_project_and_manifest_round_trip(const std::filesystem::path
             REQUIRE(std::filesystem::is_regular_file(
                 created.project_directory / "build" / "windows-debug" / "bin" /
                     "my_cpp_game_game.dll"));
-            REQUIRE(std::filesystem::is_regular_file(
+            REQUIRE(!std::filesystem::exists(
                 created.project_directory / "build" / "windows-debug" / "bin" /
                     "nane_engined.dll"));
             // Debug module builds must never clobber the Release <project>/bin/ DLL.
@@ -1201,18 +1201,18 @@ void test_cpp_module_project_and_manifest_round_trip(const std::filesystem::path
                 nane::bundle_project_runtime(
                     created.project_directory, cpp_bundle, error, release_exe),
                 error);
-            REQUIRE(std::filesystem::is_regular_file(
-                created.project_directory / "my_cpp_game.exe"));
-            REQUIRE(std::filesystem::is_regular_file(
-                created.project_directory / "nane_engine.dll"));
-            REQUIRE(std::filesystem::is_regular_file(
-                created.project_directory / "engine" / "lib" / "nane_engine.lib"));
-            REQUIRE(std::filesystem::is_regular_file(
-                created.project_directory / "engine" / "cmake" / "NaneEngineSdk.cmake"));
-            REQUIRE(std::filesystem::is_regular_file(
-                created.project_directory / "engine" / "include" / "game_module_api.hpp"));
-            REQUIRE(std::filesystem::is_regular_file(
-                created.project_directory / "engine" / "include" / "gameplay_session.hpp"));
+            const auto& root = created.project_directory;
+            REQUIRE(std::filesystem::is_regular_file(root / "my_cpp_game.exe"));
+            REQUIRE(std::filesystem::is_regular_file(root / ".nane/engine-bin.txt"));
+            REQUIRE(!cpp_bundle.copied_engine_dll);
+            REQUIRE(!std::filesystem::exists(root / "nane_engine.dll"));
+            REQUIRE(!std::filesystem::exists(root / "nane_game_host.dll"));
+            REQUIRE(std::filesystem::is_regular_file(root / "engine/cmake/NaneEngineSdk.cmake"));
+            write_text_file(root / "nane_engine.dll", "manual override");
+            const auto original = read_binary_file(root / "nane_engine.dll");
+            REQUIRE_MSG(nane::bundle_project_runtime(root, cpp_bundle, error, release_exe), error);
+            REQUIRE(read_binary_file(root / "nane_engine.dll") == original);
+            REQUIRE(cpp_bundle.engine_dll_path == root / "nane_engine.dll");
 
             nane::CompileProjectModuleResult release_res{};
             REQUIRE_MSG(
@@ -1220,6 +1220,8 @@ void test_cpp_module_project_and_manifest_round_trip(const std::filesystem::path
                     created.project_directory, release_res, error, "Release"),
                 error);
             REQUIRE(release_res.built);
+            REQUIRE(!std::filesystem::exists(root / "build/windows-release/bin/nane_engine.dll"));
+            REQUIRE(read_binary_file(root / "nane_engine.dll") == original);
             REQUIRE(std::filesystem::is_regular_file(
                 created.project_directory / "build" / "windows-release" /
                     "bin" / "my_cpp_game_game.dll"));

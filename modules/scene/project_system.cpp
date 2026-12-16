@@ -767,7 +767,7 @@ void build_flat_plane_geometry(
         "elseif(EXISTS \"${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/NaneEngineSdk.cmake\")\n"
         "    include(\"${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/NaneEngineSdk.cmake\")\n"
         "else()\n"
-        "    message(FATAL_ERROR \"NaneEngineSdk.cmake not found. Update Engine (.exe + .dll) or set -DNANE_ENGINE_ROOT=...\")\n"
+        "    message(FATAL_ERROR \"NaneEngineSdk.cmake not found. Build the game from Launcher or set -DNANE_ENGINE_ROOT=...\")\n"
         "endif()\n\n"
         "nane_add_game_module(" + module_target + "\n"
         "    SOURCES\n"
@@ -1660,7 +1660,7 @@ bool create_project_on_disk(
         std::string bundle_err;
         if (bundle_project_runtime(
                 output.project_directory, bundle_res, bundle_err)) {
-            output.runtime_bundled = true;
+            output.runtime_bundled = bundle_res.copied_engine_dll;
             if (options.template_kind == ProjectTemplateKind::cpp_module) {
                 CompileProjectModuleResult compile_res{};
                 std::string compile_err;
@@ -2858,7 +2858,8 @@ bool bundle_project_runtime(
     const std::filesystem::path& project_directory,
     BundleProjectRuntimeResult& output,
     std::string& error,
-    const std::filesystem::path& explicit_engine_exe) {
+    const std::filesystem::path& explicit_engine_exe,
+    [[maybe_unused]] ProjectRuntimeTarget target) {
     output = BundleProjectRuntimeResult{};
     error.clear();
 
@@ -2951,6 +2952,45 @@ bool bundle_project_runtime(
                 path_to_utf8(engine_exe) + ".";
         return false;
     }
+
+#if defined(_WIN32)
+    // A developer-supplied DLL is an override, never a build output.
+    if (target == ProjectRuntimeTarget::development) {
+        if (!std::filesystem::is_regular_file(exe_dir / "nane_game_host.dll", ec)) {
+            error = "Select a Release engine with nane_game_host.dll before building a linked project.";
+            return false;
+        }
+        const auto binding = inspection.project_directory / ".nane" / "engine-bin.txt";
+        const auto helper = std::filesystem::path("cmake") / "NaneEngineSdk.cmake";
+        const auto sdk = workspace && std::filesystem::is_regular_file(*workspace / helper, ec)
+            ? *workspace / helper : exe_dir.parent_path() / helper;
+        if (!payload_path_within(inspection.project_directory, ".nane/engine-bin.txt") ||
+            !payload_path_within(inspection.project_directory, "engine/cmake/NaneEngineSdk.cmake")) {
+            error = "Invalid project engine binding or SDK path";
+            return false;
+        }
+        if (inspection.has_cpp_code &&
+            !copy_file_atomically(sdk, inspection.project_directory / "engine" / helper, error))
+            return false;
+        std::filesystem::create_directories(binding.parent_path(), ec);
+        if (ec) { error = ec.message(); return false; }
+        if (!std::filesystem::is_regular_file(target_icon, ec) &&
+            !write_builtin_ico_file(BuiltinIconKind::project_default, target_icon, error))
+            return false;
+        std::vector<std::uint8_t> ico;
+        if (!read_binary_file(target_icon, ico, error) ||
+            !copy_file_atomically(engine_exe, target_exe, error) ||
+            !apply_ico_to_pe_executable(target_exe, ico, error) ||
+            !atomic_write_text(binding, path_to_utf8(normalize_project_path(exe_dir)) + "\n", error))
+            return false;
+        output.project_directory = inspection.project_directory;
+        output.executable_path = target_exe;
+        output.engine_dll_path = inspection.engine_dll_exists ? target_engine_dll : engine_dll_src;
+        output.icon_path = target_icon;
+        output.icon_embedded = true;
+        return true;
+    }
+#endif
 
     // 1. Copy the engine runtime executable and shared core engine DLL.
 #if !defined(_WIN32)

@@ -17,6 +17,7 @@
 #include "vulkan_common.hpp"
 
 #include <SDL3/SDL.h>
+#include "game_host_path.hpp"
 
 #include <array>
 #include <algorithm>
@@ -70,6 +71,7 @@ struct Vertex {
 };
 
 [[nodiscard]] std::filesystem::path sdl_base_directory() {
+    if (auto host = game_host_directory(); !host.empty()) return host;
     const char* const base_path = SDL_GetBasePath();
     if (base_path == nullptr) {
         fatal(SDL_GetError());
@@ -254,8 +256,10 @@ struct alignas(16) FogPushConstants {
     glm::vec4 color_density{};
     glm::vec4 height_distance{};
     glm::vec4 viewport_opacity{};
+    glm::vec4 sun_phase{};
 };
-static_assert(sizeof(FogPushConstants) == 48U);
+static_assert(sizeof(FogPushConstants) == display_push_constant_bytes);
+static_assert(offsetof(FogPushConstants, sun_phase) == 48U);
 static_assert(offsetof(FogPushConstants, height_distance) == 16U);
 static_assert(offsetof(FogPushConstants, viewport_opacity) == 32U);
 
@@ -867,6 +871,7 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
         return !value || std::string_view(value) != "0";
     };
     enable_static_shadows_ = enabled("NANE_STATIC_SHADOWS");
+    stabilize_shadow_cascades_ = enabled("NANE_STABLE_CASCADES");
     enable_skin_ranges_ = enabled("NANE_SKIN_RANGES");
     enable_spom_visibility_ = enabled("NANE_SPOM_VISIBILITY");
     const char* hair_profile = SDL_getenv("NANE_PROFILE_HAIR");
@@ -12478,6 +12483,7 @@ void VulkanRenderer::record_commands(
         if (fog_active()) {
             const auto& [red, green, blue] = fog_settings_.color;
             const glm::vec3 illumination = fog_illumination(lighting_uniforms_);
+            const float g = static_cast<float>(fog_settings_.sun_directionality) / 100.0F;
             const FogPushConstants push{
                 .color_density = glm::vec4(glm::vec3(red, green, blue) * illumination, fog_settings_.density),
                 .height_distance = glm::vec4(
@@ -12487,6 +12493,8 @@ void VulkanRenderer::record_commands(
                     1.0F / static_cast<float>(current_render_extent_.width),
                     1.0F / static_cast<float>(current_render_extent_.height), fog_settings_.maximum_opacity,
                     lighting_settings_.dynamic ? fog_settings_.sun_scattering : 0.0F),
+                .sun_phase = glm::vec4(1.0F - g * g, 1.0F + g * g, 2.0F * g,
+                    fog_settings_.filter_light_shafts ? 1.0F : 0.0F),
             };
             const auto constants = std::as_bytes(std::span{&push, 1U});
             const VkExtent2D shadow_extent{(current_render_extent_.width + 3U) / 4U,

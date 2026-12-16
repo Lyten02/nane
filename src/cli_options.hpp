@@ -73,6 +73,8 @@ struct FogOverrides {
     bool maximum_distance = false;
     bool maximum_opacity = false;
     bool sun_scattering = false;
+    bool sun_directionality = false;
+    bool filter_light_shafts = false;
     std::array<bool, 3> color{};
 };
 

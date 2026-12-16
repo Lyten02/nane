@@ -325,10 +325,16 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         * smoothstep(0.22, 0.52, roughness) * (1.0 - wet);
     const float skyAccess = clamp(skyVisibility, 0.0, 1.0);
     const float cavity = clamp(materialParameters.z, 0.0, 1.0);
-    const float exposure = drySkyExposure(skyAccess, rawVisibility, dot(geomNormal, lightDirection));
-    const float reflectanceVisibility = mix(0.28, 0.0, dryDielectric);
-    const float specularAccess = skyAccess * mix(1.0, exposure * cavity, dryDielectric)
-        * mix(reflectanceVisibility, 1.0, horizon);
+    // A perturbed normal can face the sun when the underlying wall faces
+    // away, or face away from the eye at grazing angles. In the latter case
+    // the BRDF clamps N.V to epsilon and would produce a bright Fresnel rim.
+    const float geometricLight = dot(geomNormal, lightDirection);
+    const float sunMask = smoothstep(0.0, 0.08, geometricLight);
+    const float eyeMask = smoothstep(0.0, 0.12, dot(normal, viewDirection));
+    const float exposure = drySkyExposure(skyAccess, rawVisibility, geometricLight);
+    const float dryHorizon = smoothstep(0.0, 0.22, dot(geomNormal, reflected));
+    const float specularAccess = skyAccess * mix(mix(0.28, 1.0, horizon),
+        exposure * cavity * dryHorizon * eyeMask, dryDielectric);
     const vec3 environmentRadiance =
         sampleEnvironment(normal, viewDirection, roughness)
         * (frame.skyAmbient.a * specularAccess);
@@ -343,6 +349,7 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         backDiffuseAmbient,
         environmentRadiance,
         rawVisibility,
+        mix(1.0, sunMask * eyeMask, materialModel == 0u ? dryDielectric : 0.0),
         transmissionVisibility,
         dielectricF0,
         materialModel,

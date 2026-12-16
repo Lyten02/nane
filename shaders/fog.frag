@@ -29,6 +29,7 @@ layout(push_constant) uniform FogPushConstants
     vec4 colorDensity;       // linear RGB, extinction per scene unit.
     vec4 heightDistance;     // base height, falloff, start distance, maximum distance.
     vec4 viewportOpacity;   // inverse render extent XY, maximum opacity, sun scattering.
+    vec4 sunPhase;          // 1 - g^2, 1 + g^2, 2g, depth-aware filtering.
 } fog;
 
 #include "medium_shadow.glsl"
@@ -70,6 +71,24 @@ float fogSunVisibility(vec2 uv, vec3 direction, float viewCos, float start, floa
     // four such columns needs neither the loss gather nor another shadow march.
     if (all(greaterThanEqual(ranges, vec4(max(0.5 * endRange, endRange - tolerance))))) return 1.0;
     vec4 losses = textureGather(fogVisibility, lookup, 0);
+    if (fog.sunPhase.w > 0.5) {
+        // Neighboring traces carry independent jitter. Blend those hitting
+        // the same surface even when a shaft crosses the footprint. Reject
+        // depth discontinuities and trace an isolated silhouette directly.
+        float span = (marchEnd - start) / fog.heightDistance.w;
+        vec4 delta = abs(ranges) - endRange;
+        float radius = max(0.06 * span, 0.001 * endRange);
+        vec4 accepted = 1.0 - smoothstep(vec4(0.25 * radius), vec4(radius), abs(delta));
+        float support = weatherBilinear(accepted, weight);
+        if (support > 0.125) {
+            // Convert integrated loss to this pixel's column length. Limit
+            // the correction for rays grazing the clear start plane.
+            vec4 corrected = losses * (span / max(vec4(0.9 * span), span + delta));
+            float loss = weatherBilinear(corrected * accepted, weight) / support;
+            return clamp(1.0 - loss / opacity, 0.0, 1.0);
+        }
+        return clamp(1.0 - fogShadowLoss(direction, viewCos, start, marchEnd, pixel) / opacity, 0.0, 1.0);
+    }
     float variation = max(max(losses.x, losses.y), max(losses.z, losses.w))
                     - min(min(losses.x, losses.y), min(losses.z, losses.w));
     // Geometry beyond the last cascade can change extinction but casts no further
@@ -117,9 +136,11 @@ void main()
     float opacity = 1.0 - exp(-opticalDepth);
     outColor.a = min(opacity, fog.viewportOpacity.z);
     if (fog.viewportOpacity.w > 0.0 && lighting.sunDirectionIntensity.w > 0.0 && opacity > 0.0001) {
-        const float g = 0.62;
-        float cosTheta = dot(direction, lighting.sunDirectionIntensity.xyz);
-        float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cosTheta, 1.5);
+        // Henyey-Greenstein, normalized to unit mean. The CPU limits g to
+        // 0.90 so the denominator is positive even looking into the sun.
+        float cosTheta = clamp(dot(direction, lighting.sunDirectionIntensity.xyz), -1.0, 1.0);
+        float inv = inversesqrt(fog.sunPhase.y - fog.sunPhase.z * cosTheta);
+        float phase = fog.sunPhase.x * inv * inv * inv;
         const float viewCos = -(lighting.cameraView * vec4(direction, 0.0)).z;
         const float marchEnd = min(distance, lighting.shadowSplits.w / max(0.001, viewCos));
         float lit = fogSunVisibility(uv, direction, viewCos, start, marchEnd, opacity, pixel);

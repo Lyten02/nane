@@ -4,6 +4,7 @@
 #include "camera_projection.hpp"
 
 #include <SDL3/SDL.h>
+#include "game_host_path.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -66,11 +67,12 @@ void Fsr3Upscaler::initialize(
         return;
     }
     const std::string_view base_sv(base_path);
+    const auto host = game_host_directory();
     const std::filesystem::path library_path =
-        std::filesystem::path(
+        (host.empty() ? std::filesystem::path(
             std::u8string_view(
                 reinterpret_cast<const char8_t*>(base_sv.data()),
-                base_sv.size())) /
+                base_sv.size())) : host) /
         "amd_fidelityfx_vk.dll";
     const auto library_u8 = library_path.u8string();
     const std::string library_path_utf8(

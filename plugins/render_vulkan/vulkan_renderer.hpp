@@ -1258,6 +1258,7 @@ private:
     std::uint32_t static_shadow_seen_ = 0;
     bool static_shadow_copy_ = false;
     bool enable_static_shadows_ = true;
+    bool stabilize_shadow_cascades_ = true;
     bool moving_shadow_casters_ = false;
     bool enable_skin_ranges_ = true;
     bool enable_spom_visibility_ = true;

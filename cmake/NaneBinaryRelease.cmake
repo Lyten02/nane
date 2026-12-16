@@ -8,6 +8,7 @@ endif()
 if(WIN32)
     set(platform windows-x64)
     nane_install_standard_plugins(bin Engine)
+    install(FILES "$<TARGET_FILE:nane_game_host>" DESTINATION bin COMPONENT Engine)
     install(FILES "${CMAKE_BINARY_DIR}/bin/nane-plugin-host.json" "${CMAKE_BINARY_DIR}/bin/nane_plugin.h"
         src/nane_services.h src/nane_physics.h src/nane_weather.hpp src/ocean_settings.hpp src/nane_vegetation.h src/nane_landscape.h
         DESTINATION bin COMPONENT Engine)

@@ -2,6 +2,30 @@ include_guard(GLOBAL)
 
 cmake_minimum_required(VERSION 3.22)
 
+# Launcher sets NANE_ENGINE_BIN for a prebuilt SDK. A fresh IDE configure
+# can also resolve the exact Release selected by Build Game. Do not cache
+# the derived paths, so changing the binding takes effect on reconfigure.
+if(WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(_nane_binding "${CMAKE_SOURCE_DIR}/.nane/engine-bin.txt")
+    if(DEFINED ENV{NANE_ENGINE_BIN} AND EXISTS "$ENV{NANE_ENGINE_BIN}/nane-release.json")
+        file(TO_CMAKE_PATH "$ENV{NANE_ENGINE_BIN}" _nane_bound_bin)
+    elseif(NOT NANE_ENGINE_ROOT AND NOT NANE_ENGINE_SDK_BUILD_DIR AND
+           NOT DEFINED ENV{NANE_ENGINE_ROOT} AND EXISTS "${_nane_binding}")
+        file(STRINGS "${_nane_binding}" _nane_bound_bin LIMIT_COUNT 1 ENCODING UTF-8)
+        file(TO_CMAKE_PATH "${_nane_bound_bin}" _nane_bound_bin)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_nane_binding}")
+    endif()
+    if(_nane_bound_bin)
+        get_filename_component(_nane_tree "${_nane_bound_bin}" DIRECTORY)
+        if(EXISTS "${_nane_bound_bin}/nane-release.json")
+            set(NANE_ENGINE_ROOT "${_nane_tree}")
+        else()
+            get_filename_component(NANE_ENGINE_ROOT "${_nane_tree}/../.." ABSOLUTE)
+        endif()
+        set(NANE_ENGINE_SDK_BUILD_DIR "${_nane_tree}")
+    endif()
+endif()
+
 if(NOT DEFINED NANE_ENGINE_ROOT OR "${NANE_ENGINE_ROOT}" STREQUAL "")
     if(DEFINED ENV{NANE_ENGINE_ROOT} AND NOT "$ENV{NANE_ENGINE_ROOT}" STREQUAL "")
         set(_nane_candidate_root "$ENV{NANE_ENGINE_ROOT}")
@@ -355,14 +379,7 @@ function(nane_add_game_module target_name)
             -Wall -Wextra -Wpedantic -Wconversion -Wshadow -fno-rtti
         )
     endif()
-    if(WIN32)
-        add_custom_command(TARGET ${target_name} POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                "$<TARGET_FILE:nane::engine>"
-                "$<TARGET_FILE_DIR:${target_name}>/$<TARGET_FILE_NAME:nane::engine>"
-            COMMENT "Staging $<TARGET_FILE_NAME:nane::engine> beside $<TARGET_FILE_NAME:${target_name}>"
-        )
-    endif()
+    # Only Ship installs engine DLLs. Module builds stage the game code alone.
     if(NANE_STAGE_MODULE_TO_PROJECT_BIN)
         add_custom_command(TARGET ${target_name} POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_SOURCE_DIR}/bin"

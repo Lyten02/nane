@@ -8,7 +8,7 @@ foreach(lib IN ITEMS nane_engine SDL3-shared)
     install(FILES "$<TARGET_FILE:${lib}>" DESTINATION runtime COMPONENT NaneTools)
 endforeach()
 install(FILES "${CMAKE_BINARY_DIR}/bin/amd_fidelityfx_vk.dll" DESTINATION runtime COMPONENT NaneTools OPTIONAL)
-install(FILES "${CMAKE_BINARY_DIR}/bin/render_runtime.json"
+install(FILES "${CMAKE_BINARY_DIR}/tools/render_runtime.json"
     DESTINATION runtime COMPONENT NaneTools)
 install(DIRECTORY "${CMAKE_BINARY_DIR}/bin/assets" "${CMAKE_BINARY_DIR}/bin/shaders" "${CMAKE_BINARY_DIR}/bin/LICENSES"
     DESTINATION runtime COMPONENT NaneTools)

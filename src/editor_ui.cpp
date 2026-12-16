@@ -2807,7 +2807,7 @@ void EditorUi::build_main_menu(
                 if (bundle_project_runtime(
                         project_root_, bundle_res, bundle_err)) {
                     scene_file_status_ =
-                        "Built standalone game: " +
+                        "Updated game executable: " +
                         bundle_res.executable_path.filename().string();
                 } else {
                     scene_file_status_ = "Game build failed: " + bundle_err;
@@ -13100,6 +13100,15 @@ void EditorUi::build_performance(
             "%.1f", ImGuiSliderFlags_AlwaysClamp);
         fog_changed |= ImGui::SliderFloat("Sun scattering", &fog.sun_scattering,
             0.0F, 8.0F, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("Volumetric light from the sun or moon. Set fog start distance below the distance to the subject.");
+        int directionality = fog.sun_directionality;
+        if (ImGui::SliderInt("Sun directionality", &directionality, 0, 90, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+            fog.sun_directionality = static_cast<std::uint8_t>(directionality);
+            fog_changed = true;
+        }
+        ImGui::SetItemTooltip("Higher values concentrate shafts toward the sun. Lower values spread light across the view.");
+        fog_changed |= ImGui::Checkbox("Filter light shafts", &fog.filter_light_shafts);
+        ImGui::SetItemTooltip("Blend nearby rays at similar depths to reduce grain and GPU cost. Thin beams may look softer.");
         fog_changed |= ImGui::SliderFloat("Fog maximum opacity", &fog.maximum_opacity,
             0.0F, 1.0F, "%.2f", ImGuiSliderFlags_AlwaysClamp);
     }

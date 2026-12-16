@@ -80,6 +80,11 @@ int main() {
         }
     }
     nane::FogSettings settings;
+    expect(settings.sun_directionality == 62 && !settings.filter_light_shafts,
+           "legacy scenes keep the previous scattering phase and reconstruction");
+    settings.sun_directionality = 91;
+    expect(!nane::valid_fog_settings(settings), "reject singular or excessively narrow phases");
+    settings.sun_directionality = 90;
     settings.start_distance = settings.maximum_distance;
     expect(!nane::valid_fog_settings(settings), "empty fog interval is rejected");
     settings.start_distance = 0.0F;

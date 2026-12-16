@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 namespace nane {
 
@@ -9,6 +10,10 @@ namespace nane {
 // Density is constant below base_height and decays exponentially above it.
 struct FogSettings {
     bool enabled = false;
+    // Phase asymmetry g expressed as a percentage. Keep the existing offsets
+    // of color and extinction in the public game SDK.
+    std::uint8_t sun_directionality = 62;
+    bool filter_light_shafts = false;
     std::array<float, 3> color{0.55F, 0.65F, 0.80F};
     float density = 0.002F;
     float height_falloff = 0.05F;
@@ -25,7 +30,7 @@ struct FogSettings {
     for (const float channel : settings.color) {
         if (!std::isfinite(channel) || channel < 0.0F || channel > 16.0F) return false;
     }
-    return std::isfinite(settings.density) &&
+    return settings.sun_directionality <= 90 && std::isfinite(settings.density) &&
         settings.density >= 0.0F && settings.density <= 1.0F &&
         std::isfinite(settings.height_falloff) &&
         settings.height_falloff >= 0.0F && settings.height_falloff <= 10.0F &&

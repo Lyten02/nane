@@ -1166,7 +1166,7 @@ bool ship_project(
         plugins::ship(source, staging_path, release_bin);
 #endif
         BundleProjectRuntimeResult bundled;
-        if (!bundle_project_runtime(staging_path, bundled, error, runtime)) return false;
+        if (!bundle_project_runtime(staging_path, bundled, error, runtime, ProjectRuntimeTarget::ship)) return false;
         // Bundle Runtime also supports development projects. Ship drops the SDK.
         std::filesystem::remove_all(staging_path / "engine/include");
         std::filesystem::remove_all(staging_path / "engine/lib");
