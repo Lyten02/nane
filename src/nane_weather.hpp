@@ -3,6 +3,7 @@
 #include "ocean_settings.hpp"
 #include "nane_services.h"
 #include <type_traits>
+#include <cstdint>
 
 #include <algorithm>
 #include <array>
@@ -66,6 +67,15 @@ struct MoonSettings {
     friend bool operator==(const MoonSettings&, const MoonSettings&) = default;
 };
 
+// Whole percentages fit the three former padding bytes after starlight.
+// Keep WeatherV1 offsets stable for projects with separately installed plugins.
+struct StarLevels {
+    std::uint8_t fill = 100;
+    std::uint8_t brightness = 100;
+    std::uint8_t milky_way = 100;
+    friend bool operator==(const StarLevels&, const StarLevels&) = default;
+};
+
 struct WeatherSettings {
     CloudSettings clouds{};
     float transition_seconds = 0.0F;
@@ -75,8 +85,11 @@ struct WeatherSettings {
     SnowSettings snow{};
     MoonSettings moon{};
     bool starlight = true;
+    StarLevels stars{};
     friend bool operator==(const WeatherSettings&, const WeatherSettings&) = default;
 };
+
+static_assert(sizeof(WeatherSettings) == 156);
 
 inline bool valid_weather(const WeatherSettings& weather) noexcept {
     const auto& c = weather.clouds;
@@ -84,7 +97,8 @@ inline bool valid_weather(const WeatherSettings& weather) noexcept {
     const auto& s = weather.storm;
     const auto& r = weather.rain;
     const auto& m = weather.moon;
-    return within(m.phase, 0, 1) && within(m.diameter_degrees, 0.1F, 45) &&
+    return weather.stars.fill <= 100 && weather.stars.brightness <= 100 && weather.stars.milky_way <= 100 &&
+        within(m.phase, 0, 1) && within(m.diameter_degrees, 0.1F, 45) &&
         within(m.intensity, 0, 16) &&
         std::ranges::all_of(m.color, [&](float v) { return within(v, 0, 1); }) &&
         within(weather.snow.intensity, 0, 1) && within(weather.snow.blizzard, 0, 1) &&

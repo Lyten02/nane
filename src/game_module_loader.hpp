@@ -26,6 +26,9 @@ public:
         bool shadow_copy_dll,
         std::string& error);
 
+    [[nodiscard]] bool load_lighting_preview(const std::filesystem::path& dll_path, std::string& error);
+    [[nodiscard]] const GameLightingPreview* lighting_preview() const noexcept { return preview_; }
+
     void unload(GameplaySession* session = nullptr) noexcept;
 
     [[nodiscard]] bool is_loaded() const noexcept {
@@ -41,6 +44,8 @@ public:
     }
 
 private:
+    [[nodiscard]] bool open(const std::filesystem::path& dll_path, bool shadow_copy_dll, std::string& error);
+    const GameLightingPreview* preview_ = nullptr; // observer, valid until DLL unload
     void* library_handle_ = nullptr;
     const NaneGameModuleApi* api_ = nullptr;
     GameModuleInstanceId instance_id_ = 0U;

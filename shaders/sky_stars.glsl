@@ -75,7 +75,7 @@ vec3 proceduralStars(vec3 g, float pixel, float density, float glare) {
 }
 
 vec3 addNightStars(vec3 sky, vec3 ray) {
-    if (lighting.galacticCenterStars.w <= 0.0) return sky;
+    if (lighting.galacticCenterStars.w <= 0.0 && lighting.galacticLongitude90Band.w <= 0.0) return sky;
     float pixel = max(length(dFdx(ray)),length(dFdy(ray)));
     if (ray.y <= 0.0) return sky;
     vec3 g = vec3(dot(ray,lighting.galacticCenterStars.xyz),

@@ -52,6 +52,18 @@ struct LocalLightStatistics {
     std::uint32_t dropped_lights = 0U;
 };
 
+// An optional game-supplied batch, independent of authored scene lights.
+// Each emitter has six shadow faces. Intensities are in linear scene space.
+inline constexpr std::uint32_t max_runtime_point_lights = 96;
+struct RuntimePointLight {
+    glm::vec3 position{};
+    float range = 5.F;
+    glm::vec3 color{1.F};
+    float intensity_candela = 12.F;
+    float source_radius = 0.15F;
+    float scattering = 0.F;
+};
+
 struct PunctualLight {
     glm::vec3 color{1.0F};
     float intensity_candela = 100.0F;
@@ -69,7 +81,8 @@ struct alignas(16) GpuPunctualLight {
     // XYZ is normalized world direction; W is 0 for point and 1 for spot.
     glm::vec4 direction_type{};
     glm::vec4 color_intensity{};
-    // x/y are the spot angular scale/offset; z marks a night-only source.
+    // Authored: XY spot angular scale/offset, Z night-only, W zero.
+    // Runtime points: X near plane, Y volume scattering, Z zero, W cube index + 1.
     glm::vec4 spot_scale_offset{};
 };
 

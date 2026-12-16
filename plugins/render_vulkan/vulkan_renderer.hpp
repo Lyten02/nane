@@ -114,6 +114,7 @@ public:
     [[nodiscard]] const LightingStatistics &lighting_statistics() const noexcept {
         return lighting_statistics_;
     }
+    [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
     [[nodiscard]] std::uint32_t local_light_count() const noexcept {
         return static_cast<std::uint32_t>(local_lights_.size());
     }
@@ -1089,6 +1090,8 @@ private:
     std::vector<LocalLightBinding> local_light_bindings_{};
     std::vector<GpuPunctualLight> local_lights_{};
     std::vector<GpuPunctualLight> local_lights_upload_{};
+    std::uint32_t runtime_light_count_ = 0;
+    float runtime_emission_ = 0.F;
     std::uint64_t local_light_revision_ = 1U;
     LocalLightBackend local_light_backend_ = LocalLightBackend::automatic;
     LocalLightStatistics local_light_statistics_{};
@@ -1251,6 +1254,18 @@ private:
     SkyPanorama sky_panorama_{};
     GpuTexture sky_texture_{};
     GpuTexture shadow_map_{};
+    // A fixed grid of six adjacent faces per point emitter. The depth atlas
+    // persists between frames. Only tiles with moving casters are refreshed.
+    static constexpr unsigned point_shadow_grid = 24;
+    static_assert(point_shadow_grid * point_shadow_grid == max_runtime_point_lights * 6);
+    GpuTexture point_shadow_map_{};
+    VkImageLayout point_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::array<bool, max_runtime_point_lights> point_shadow_valid_{};
+    std::array<std::uint64_t, 3> point_shadow_revisions_{};
+    std::array<std::uint8_t, max_runtime_point_lights> point_shadow_dynamic_{};
+    GraphicsPipeline* point_shadow_pipeline_{};
+    GraphicsPipeline* point_volume_pipeline_{};
+    void record_point_shadows(VkCommandBuffer command, FrameContext& frame);
     // Same depth format and light-space grid as the live atlas. Only rigid
     // model draws without runtime transforms may contribute to these tiles.
     GpuTexture static_shadow_map_{};
@@ -1460,6 +1475,14 @@ private:
         editor_model_asset_lookup_{};
     std::vector<EditorModelDraw> editor_model_draws_{};
     std::vector<std::uint32_t> transparent_model_draw_indices_{};
+    struct PointCaster {
+        glm::mat4 model;
+        Bounds bounds;
+        std::uint32_t draw;
+        bool moving;
+    };
+    std::vector<PointCaster> point_casters_{};
+    std::vector<std::uint32_t> point_candidates_{};
     std::vector<std::uint32_t> shadow_model_draw_order_{};
     std::vector<std::uint32_t> opaque_model_draw_order_{};
     std::vector<std::uint32_t> spom_opaque_model_draw_order_{};

@@ -97,7 +97,9 @@ inline nlohmann::json weather_json(const WeatherSettings& settings) {
     for (const auto& f : cloud_fields) clouds[f.key] = settings.clouds.*f.member;
     return {{"clouds", std::move(clouds)}, {"transition_seconds", settings.transition_seconds}, {"sea_state", settings.sea_state},
             {"storm", storm_json(settings.storm)}, {"rain", rain_json(settings.rain)}, {"snow", snow_json(settings.snow)},
-            {"moon", moon_json(settings.moon)}, {"starlight", settings.starlight}};
+            {"moon", moon_json(settings.moon)}, {"starlight", settings.starlight},
+            {"starlight_percent", settings.stars.fill}, {"star_brightness_percent", settings.stars.brightness},
+            {"milky_way_percent", settings.stars.milky_way}};
 }
 
 template<class Settings, class Fields>
@@ -143,6 +145,12 @@ inline bool read_weather(const nlohmann::json& source, WeatherSettings& target) 
         } else if (key == "starlight") {
             if (!value.is_boolean()) return false;
             next.starlight = value.get<bool>();
+        } else if (key == "starlight_percent" || key == "star_brightness_percent" || key == "milky_way_percent") {
+            if (!value.is_number_integer() || value < 0 || value > 100) return false;
+            const auto percent = value.get<std::uint8_t>();
+            if (key == "starlight_percent") next.stars.fill = percent;
+            else if (key == "star_brightness_percent") next.stars.brightness = percent;
+            else next.stars.milky_way = percent;
         } else if (key == "clouds" && value.is_object()) {
             if (!read_weather_fields(value, next.clouds, cloud_fields)) return false;
         } else if (key == "moon" && value.is_object()) {

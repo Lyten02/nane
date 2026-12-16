@@ -137,7 +137,7 @@ PbrLightingComponents evaluateHairPunctualLight(
         }
         angular = cone * cone;
     }
-    const vec3 rad = light.colorIntensity.rgb * (light.colorIntensity.w * atten * angular);
+    const vec3 rad = light.colorIntensity.rgb * (light.colorIntensity.w * atten * angular * pointAttenuation(light, toLight));
     return evaluateHairDirectLight(
         baseColor, roughness, ao, fiberTangent, cylinderNormal,
         viewDirection, lDir, rad, 1.0, tanVar);

@@ -32,7 +32,36 @@ layout(push_constant) uniform FogPushConstants
     vec4 sunPhase;          // 1 - g^2, 1 + g^2, 2g, depth-aware filtering.
 } fog;
 
-#include "medium_shadow.glsl"
+#ifndef NANE_FOG_TRACE
+#define CLOUD_NOISE_BINDING 20
+#define CLOUD_SHADOW_BINDING 21
+#include "cloud_density.glsl"
+
+// The directional shadow march ends at the last geometry cascade. Clouds
+// attenuate the entire column, including the sky beyond that split. Integrate
+// in optical depth so a tall sky ray samples the dense air near the camera.
+float fogCloudVisibility(vec3 direction, float start, float distance, float opticalDepth)
+{
+    if (lighting.cloudLayer.z <= 0.0 || lighting.cloudWindShadow.z <= 0.0) return 1.0;
+    vec3 sun = lighting.sunDirectionIntensity.xyz;
+    float span = distance - start;
+    float slope = direction.y * fog.heightDistance.y;
+    float aboveBase = frame.cameraPosition.y + start * direction.y - fog.heightDistance.x;
+    float uniformSpan = direction.y > 0.0 ? clamp(-aboveBase / direction.y, 0.0, span) : 0.0;
+    float depth = min(opticalDepth, 12.0);
+    float weightedSpan = span / (1.0 + 0.5 * depth);
+    if (slope > 0.00001)
+        weightedSpan = min(weightedSpan, uniformSpan + 2.0 / slope);
+    vec3 p = frame.cameraPosition.xyz + direction * start;
+    vec3 delta = direction * weightedSpan;
+    float center = cloudSunVisibility(p + delta * 0.5, sun);
+    // Nearly parallel view and light rays project onto the same shadow texel.
+    if (weightedSpan < 16.0 || dot(direction, sun) > 0.9998) return center;
+    float nearLight = cloudSunVisibility(p + delta * (1.0 / 6.0), sun);
+    float farLight = cloudSunVisibility(p + delta * (5.0 / 6.0), sun);
+    return (nearLight + center + farLight) * (1.0 / 3.0);
+}
+#endif
 
 // Integrate the directional source over the same bounded column as the analytic extinction.
 // Smaller intervals near the eye resolve individual gaps in a nearby canopy.
@@ -172,6 +201,7 @@ void main()
         const float viewCos = -(lighting.cameraView * vec4(direction, 0.0)).z;
         const float marchEnd = min(distance, lighting.shadowSplits.w / max(0.001, viewCos));
         float lit = fogSunVisibility(uv, direction, viewCos, start, marchEnd, opacity, pixel);
+        lit *= fogCloudVisibility(direction, start, distance, opticalDepth);
         outColor.rgb += lighting.sunColor.rgb * lighting.sunDirectionIntensity.w *
             (fog.viewportOpacity.w * 0.15 * phase * lit);
     }

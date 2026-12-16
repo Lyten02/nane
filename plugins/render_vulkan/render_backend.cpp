@@ -92,6 +92,10 @@ const LightingStatistics &Renderer::lighting_statistics() const noexcept {
     return state_->renderer.lighting_statistics();
 }
 
+bool Renderer::set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept {
+    return state_->renderer.set_runtime_lights(lights, scale);
+}
+
 std::uint32_t Renderer::local_light_count() const noexcept {
     return state_->renderer.local_light_count();
 }

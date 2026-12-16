@@ -12,6 +12,42 @@
 #include <glm/gtc/bitfield.hpp>
 
 namespace nane {
+bool VulkanRenderer::set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept {
+    const auto base = local_lights_.size() - runtime_light_count_;
+    if (!std::isfinite(scale) || scale < 0.F || scale > 1.F || lights.size() > max_runtime_point_lights ||
+        base + lights.size() > maximum_local_lights || base + lights.size() > local_lights_.capacity()) return false;
+    for (const auto& p : lights) {
+        for (int k = 0; k < 3; ++k) {
+            if (!std::isfinite(p.position[k]) || !(p.color[k] >= 0.F && p.color[k] <= 1.F)) return false;
+        }
+        if (!(p.range > p.source_radius * 2.F && p.range <= 1000.F) ||
+            !(p.source_radius >= .02F && p.intensity_candela >= 0.F && p.intensity_candela <= 1.e6F) ||
+            !(p.scattering >= 0.F && p.scattering <= 1.F)) return false;
+    }
+    if (scale == 0.F) lights = {};
+    bool changed = lights.size() != runtime_light_count_;
+    local_lights_.resize(base + lights.size());
+    for (std::size_t i = 0; i < lights.size(); ++i) {
+        const auto& p = lights[i];
+        auto& dst = local_lights_[base + i];
+        const glm::vec4 bounds(p.position, p.range);
+        const glm::vec4 energy(p.color, p.intensity_candela * scale);
+        // Point lights have no cone. Store the shadow near plane, volume
+        // strength and one-based cube index in the unused lanes.
+        const glm::vec4 params(p.source_radius, p.scattering, 0.F, static_cast<float>(i + 1));
+        if (i >= runtime_light_count_ || dst.position_range != bounds || dst.spot_scale_offset.x != params.x)
+            point_shadow_valid_[i] = false;
+        if (dst.position_range != bounds || dst.color_intensity != energy || dst.spot_scale_offset != params) {
+            dst = GpuPunctualLight{bounds, {}, energy, params};
+            changed = true;
+        }
+    }
+    runtime_light_count_ = static_cast<std::uint32_t>(lights.size());
+    runtime_emission_ = scale;
+    if (changed && ++local_light_revision_ == 0U) ++local_light_revision_;
+    return true;
+}
+
 bool VulkanRenderer::set_lod_fade(LodFadePattern pattern, float seconds) noexcept {
     if ((pattern != LodFadePattern::off && pattern != LodFadePattern::bayer4 &&
          pattern != LodFadePattern::bayer8) || !std::isfinite(seconds) ||
@@ -61,6 +97,7 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
                 if (draw.static_caster) {
                     draw.static_caster = false;
                     moving_shadow_casters_ = true;
+                    point_shadow_valid_.fill(false);
                     static_shadow_valid_ = static_shadow_clean_live_mask_ = 0;
                 }
             }
@@ -86,6 +123,7 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
         (settings.foliage_alpha.mode == FoliageAlphaMode::distance && settings.foliage_alpha.distance_m != previous_alpha.distance_m))
         invalidate_temporal_history();
     static_shadow_valid_ = static_shadow_clean_live_mask_ = 0;
+    point_shadow_valid_.fill(false);
     visibility_settings_ = settings;
     hiz_valid_ = false;
     packet_document_revision_ = 0;

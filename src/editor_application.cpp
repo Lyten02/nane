@@ -1149,6 +1149,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             update_scene_snapshot();
         }
 
+        if (ui_.play_state() == EditorPlayState::edit) update_light_preview();
         FrameTimings timings{};
         const std::uint64_t viewport_generation_before =
             renderer_.editor_viewport_generation();
@@ -1383,7 +1384,13 @@ void EditorApplication::synchronize_gameplay_state() {
             options_.camera_z_explicit
                 ? std::optional<double>(options_.camera_z)
                 : std::nullopt);
+        if (loaded_game_module_.lighting_preview()) {
+            static_cast<void>(renderer_.set_runtime_lights({}, 0.F));
+            preview_light_scale_.reset();
+            preview_light_count_ = 0;
+        }
         loaded_game_module_.unload(&gameplay_);
+        preview_load_pending_ = true;
         loaded_module_project_root_.clear();
         loaded_module_asset_root_.clear();
         gameplay_.set_content_asset_root(ui_.asset_root());
@@ -1918,6 +1925,8 @@ void EditorApplication::execute_mcp_command(
                      edit_animator_preview_.active_node_count()},
                 }},
                 {"local_light_count", scene_.local_light_count()},
+                {"rendered_local_light_count", renderer_.local_light_count()},
+                {"light_preview_scale", preview_light_scale_.value_or(0.F)},
                 {"local_light_backend_requested",
                  to_token(renderer_.local_light_backend())},
                 {"local_light_backend_actual",
@@ -4292,6 +4301,42 @@ void EditorApplication::update_scene_snapshot() {
     }
     submitted_scene_instance_id_ = scene_.instance_id();
     submitted_scene_revision_ = view.revision;
+    if (ui_.play_state() != EditorPlayState::edit) return;
+    // A new snapshot replaces the renderer's light list. Rebuild from the
+    // visible world transforms while the model spans are still valid.
+    if (preview_load_pending_) {
+        preview_load_pending_ = false;
+        const auto project = inspect_project_directory(ui_.asset_root().parent_path());
+        if (project.state == ProjectDiskState::ready && project.manifest.editor_light_preview) {
+            std::string error;
+            if (!loaded_game_module_.load_lighting_preview(resolve_project_game_module_path(project), error))
+                ui_.report_asset_error(std::move(error));
+        }
+    }
+    if (const auto* preview = loaded_game_module_.lighting_preview()) {
+        preview_light_scale_.reset();
+        preview_light_count_ = preview->collect(view.models, preview_lights_);
+        if (preview_light_count_ > preview_lights_.size()) {
+            preview_light_count_ = 0;
+            ui_.report_asset_error("Project lighting preview exceeds the runtime light budget.");
+        }
+    }
+}
+
+void EditorApplication::update_light_preview() {
+    const auto* preview = loaded_game_module_.lighting_preview();
+    if (!preview) return;
+    const float scale = preview_light_count_ ? preview->scale(renderer_.lighting_settings().hour) : 0.F;
+    if (preview_light_scale_ == scale) return;
+    const auto lights = std::span{preview_lights_}.first(preview_light_count_);
+    if (!renderer_.set_runtime_lights(lights, scale)) {
+        static_cast<void>(renderer_.set_runtime_lights({}, 0.F));
+        preview_light_count_ = 0;
+        preview_light_scale_ = 0.F;
+        ui_.report_asset_error("Project lighting preview returned invalid lights or exceeded the scene budget.");
+        return;
+    }
+    preview_light_scale_ = scale;
 }
 
 void EditorApplication::update_window_title() {

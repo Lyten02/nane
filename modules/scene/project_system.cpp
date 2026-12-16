@@ -1213,6 +1213,13 @@ bool save_project_manifest(
     if (!manifest.game_module.empty()) {
         encoded["game_module"] = manifest.game_module;
     }
+    if (manifest.editor_light_preview) {
+        if (manifest.game_module.empty()) {
+            error = "Editor light preview requires a game module.";
+            return false;
+        }
+        encoded["editor_light_preview"] = true;
+    }
     if (manifest.project_keyboard_shortcuts) encoded["project_keyboard_shortcuts"] = true;
     if (!manifest.ocean_shader.empty()) encoded["ocean_shader"] = manifest.ocean_shader;
     if (!std::isfinite(manifest.cluster_error_pixels) || manifest.cluster_error_pixels < .1F || manifest.cluster_error_pixels > 8.F) {
@@ -1394,6 +1401,13 @@ bool load_project_manifest(
             error = "Project manifest game_module path is invalid.";
             return false;
         }
+    }
+    if (const auto flag = root.find("editor_light_preview"); flag != root.end()) {
+        if (!flag->is_boolean() || (flag->get<bool>() && parsed.game_module.empty())) {
+            error = "editor_light_preview must be a boolean and requires a game module when enabled.";
+            return false;
+        }
+        parsed.editor_light_preview = flag->get<bool>();
     }
     if (root.contains("created_utc") && root["created_utc"].is_string()) {
         parsed.created_utc = root["created_utc"].get<std::string>();

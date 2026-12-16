@@ -2322,7 +2322,7 @@ int main(int argc, char** argv) {
                       .flash_strength = 0.4F, .thunder_volume = 0.6F, .thunder_duration = 7.0F},
             .rain = {.enabled = true, .intensity = .43F, .fall_speed = 12, .splashes = .3F, .volume = .8F},
             .moon = {.enabled = true, .phase = .71F, .diameter_degrees = 6, .intensity = 3.2F,
-                     .color = {.7F, .4F, .25F}}, .starlight = false};
+                     .color = {.7F, .4F, .25F}}, .starlight = false, .stars = {52, 14, 0}};
         source_scene.lighting.emplace();
         source_scene.lighting->sun_tint = {1.1F, 0.8F, 0.5F};
         source_scene.lighting->sky_tint = {0.95F, 1.0F, 0.75F};

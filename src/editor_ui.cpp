@@ -11264,6 +11264,21 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
         changed |= ImGui::Checkbox("Starlight", &weather.starlight);
         ImGui::SetItemTooltip("Let stars and the Milky Way light surfaces and fog. The stars stay visible when off.");
         constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
+        const auto star_slider = [&](const char* label, std::uint8_t& level) {
+            int percent = level;
+            if (ImGui::SliderInt(label, &percent, 0, 100, "%d%%", clamp)) {
+                level = static_cast<std::uint8_t>(percent);
+                changed = true;
+            }
+        };
+        ImGui::BeginDisabled(!weather.starlight);
+        star_slider("Starlight intensity", weather.stars.fill);
+        ImGui::SetItemTooltip("Stellar light on surfaces and fog. Leaves the visible sky and moon unchanged.");
+        ImGui::EndDisabled();
+        star_slider("Star brightness", weather.stars.brightness);
+        ImGui::SetItemTooltip("Brightness of individual stars in the sky.");
+        star_slider("Milky Way", weather.stars.milky_way);
+        ImGui::SetItemTooltip("Brightness of the galactic band. Set to zero for a city sky.");
         ImGui::SeparatorText("Moon");
         auto& moon = weather.moon;
         changed |= ImGui::Checkbox("Show moon", &moon.enabled);

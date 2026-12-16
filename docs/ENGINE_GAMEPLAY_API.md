@@ -72,7 +72,7 @@ Headers: [`src/animated_character.hpp`](../src/animated_character.hpp), [`src/sk
 
 Game modules can edit `SceneDocument::weather.moon` (`MoonSettings`) during play. The daylight clock and the selected phase determine position and tilt. The phase stays fixed across midnight. The editor and runtime expose the same controls via [weather.set and weather.get](ENVIRONMENT.md#moon). Rebuild native game modules against the updated SDK because the scene layout changed.
 
-`SceneDocument::weather.starlight` controls the contribution of stars and the Milky Way to surface and fog lighting. It defaults to `true`. Setting it to `false` keeps the visible night sky and moonlight.
+`SceneDocument::weather.starlight` controls the contribution of stars and the Milky Way to surface and fog lighting. It defaults to `true`. Setting it to `false` keeps the visible night sky and moonlight. `weather.stars.fill` scales this illumination when enabled. `weather.stars.brightness` and `weather.stars.milky_way` control the visible star field and the galactic band independently of the lighting switch. Each level is a whole percentage from 0 to 100 and defaults to 100.
 
 ### Snow contact
 

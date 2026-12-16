@@ -13,11 +13,21 @@ public:
     [[nodiscard]] bool available() const noexcept { return api_ != nullptr; }
     [[nodiscard]] const WeatherChannels& channels() const noexcept { return channels_; }
     void reset(const WeatherSettings& settings) noexcept {
-        if (api_) api_->reset(*this, active(settings));
+        const auto next = api_ ? active(settings) : settings;
+        if (!valid_weather(next)) return;
+        if (api_) api_->reset(*this, next);
         else water_clock_ = 0;
+        // Older WeatherV1 providers only copy the original fields.
+        target_.stars = next.stars;
     }
     void set(const WeatherSettings& settings) noexcept {
-        if (api_) api_->set(*this, active(settings));
+        const auto next = api_ ? active(settings) : settings;
+        if (next.stars != target_.stars) {
+            if (!valid_weather(next)) return;
+            // Slider changes are immediate and must not restart cloud or moon blends.
+            target_.stars = next.stars;
+        }
+        if (api_) api_->set(*this, next);
     }
     void advance(double dt) noexcept {
         if (paused_ || !std::isfinite(dt) || dt <= 0) return;

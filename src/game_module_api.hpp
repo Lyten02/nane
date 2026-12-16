@@ -8,6 +8,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,6 +40,18 @@ inline constexpr const char* nane_game_module_entry_symbol =
     stamp |= (static_cast<std::uint32_t>(sizeof(std::filesystem::path)) & 0xFFU) << 16U;
     return stamp;
 }
+
+// Optional export, independent of gameplay instantiation and the v2 API layout.
+// Both spans are borrowed for this call only. Return a count above capacity to
+// reject the whole batch. The editor evaluates the scale on live clock changes.
+struct RuntimePointLight;
+struct SceneModelInstance;
+struct GameLightingPreview {
+    std::size_t (*collect)(std::span<const SceneModelInstance>, std::span<RuntimePointLight>) noexcept;
+    float (*scale)(double hour) noexcept;
+};
+inline constexpr const char* game_lighting_preview_symbol = "nane_get_lighting_preview_v1";
+using GetGameLightingPreviewFn = const GameLightingPreview* (*)() noexcept;
 
 using GameModuleInstanceId = std::uint64_t;
 

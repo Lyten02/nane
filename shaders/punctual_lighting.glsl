@@ -1,6 +1,8 @@
 #ifndef NANE_PUNCTUAL_LIGHTING_GLSL
 #define NANE_PUNCTUAL_LIGHTING_GLSL
 
+#include "point_visibility.glsl"
+
 struct GpuPunctualLight
 {
     vec4 positionRange;
@@ -18,6 +20,21 @@ layout(set = LIGHTING_SET, binding = 8, std430) readonly buffer LocalLightCluste
 {
     uint clusterData[];
 };
+
+#ifdef NANE_SPOM
+// Per-fragment correction from the relief hit to the reference mesh rendered
+// into the point shadow atlas. Directional shadows trace their own relief.
+vec3 pointReceiverOffset = vec3(0.0);
+#endif
+
+float pointAttenuation(GpuPunctualLight light, vec3 toLight) {
+    if (light.spotScaleOffset.w <= 0.0) return 1.0;
+    vec3 receiver = -toLight;
+#ifdef NANE_SPOM
+    receiver += pointReceiverOffset;
+#endif
+    return pointVisibility(receiver, light.spotScaleOffset.x, light.positionRange.w, light.spotScaleOffset.w);
+}
 
 float punctualDistanceAttenuation(float distanceSquared, float range)
 {
@@ -70,7 +87,7 @@ PbrLightingComponents evaluatePunctualLightComponents(
         }
         const vec3 radiance =
             light.colorIntensity.rgb * light.colorIntensity.w
-            * attenuation * angular;
+            * attenuation * angular * pointAttenuation(light, toLight);
         return evaluatePbrDirectComponents(
             baseColor,
             materialParameters,
@@ -199,7 +216,7 @@ PbrLightingComponents evaluatePunctualLightFast(
             + surface.alphaSquared);
         const float visibility = 0.5 / max(viewTerm + lightTerm, 1.0e-6);
         const vec3 incident =
-            light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * angular * normalDotLight);
+            light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * angular * pointAttenuation(light, toLight) * normalDotLight);
         direct.diffuse = (vec3(1.0) - fresnel) * surface.diffuseBrdf * incident;
         direct.specular = (distribution * visibility) * fresnel * incident
             * smoothstep(0.02, 0.18, viewDotHalf);
@@ -334,7 +351,7 @@ bool skinLightIncident(uint index, vec3 worldPosition, vec3 normal,
     }
 
     radiance =
-        light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * angular);
+        light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * angular * pointAttenuation(light, toLight));
     return true;
 }
 
@@ -376,7 +393,7 @@ PbrLightingComponents evaluatePunctualLightUnified(
     }
 
     const vec3 radiance =
-        light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * angular);
+        light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * angular * pointAttenuation(light, toLight));
     const float clampedNdotL = max(normalDotLight, 0.0);
     if (clampedNdotL > 0.0)
     {

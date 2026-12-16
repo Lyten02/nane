@@ -1139,6 +1139,15 @@ void test_cpp_module_project_and_manifest_round_trip(const std::filesystem::path
             error),
         error);
     REQUIRE(loaded.game_module == "bin/my_cpp_game_game.dll");
+    REQUIRE(!loaded.editor_light_preview);
+    const auto preview_manifest = temp / "preview.json";
+    loaded.editor_light_preview = true;
+    REQUIRE_MSG(nane::save_project_manifest(loaded, preview_manifest, error), error);
+    nane::ProjectManifest preview{};
+    REQUIRE_MSG(nane::load_project_manifest(preview_manifest, preview, error), error);
+    REQUIRE(preview.editor_light_preview);
+    preview.game_module.clear();
+    REQUIRE(!nane::save_project_manifest(preview, preview_manifest, error));
 
 #if defined(_WIN32)
     const std::filesystem::path workspace_root{NANE_TEST_ENGINE_ROOT};
@@ -1302,6 +1311,9 @@ void test_game_module_loader_hardening(const std::filesystem::path& temp) {
     };
 
     std::string error;
+    REQUIRE(!mod.load_lighting_preview(temp / "does_not_exist_game.dll", error));
+    REQUIRE(!mod.lighting_preview());
+    REQUIRE(!mod.is_loaded());
     REQUIRE(!mod.load(temp / "does_not_exist_game.dll", host, false, error));
     REQUIRE(!mod.is_loaded());
     REQUIRE(!error.empty());

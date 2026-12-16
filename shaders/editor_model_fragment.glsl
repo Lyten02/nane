@@ -91,6 +91,7 @@ layout(set = 1, binding = 5, std140) uniform MaterialEmission
 {
     vec3 emissiveFactor;
     float normalXYEncoding; // RGB = 0, unsigned XY = 1, signed XY = -1.
+    layout(offset = 80) float runtimeEmission;
 } materialEmission;
 
 vec3 safeNormalize(vec3 value, vec3 fallback)
@@ -329,6 +330,10 @@ void main()
 #endif
     materialSampleUv = hit.uv;
     lightingPosition = hit.world;
+    // Keep the lateral parallax shift. Undo only the layer displacement for
+    // point-shadow comparison, including bottom-entry and nonuniform scales.
+    float baseDepth = inLayer.w > 0.0 ? 1.0 - pushConstants.relief.y : pushConstants.relief.y;
+    pointReceiverOffset = inLayer.xyz * (hit.depth - baseDepth);
 #ifdef NANE_SSS_TEMPORAL
     vec4 currentHitClip = inCurrentClip + frame.unjitteredViewProjection * vec4(hit.world - inWorldPosition, 0.0);
     vec4 previousHitClip = inPreviousClip + dFdx(inPreviousClip) * hit.pixelOffset.x
@@ -481,6 +486,8 @@ void main()
     if (any(greaterThan(materialEmission.emissiveFactor.rgb, vec3(0.0)))) {
         emittedRadiance = textureGrad(materialEmissiveTexture, materialSampleUv, uvDx, uvDy).rgb
             * materialEmission.emissiveFactor.rgb;
+        if (materialEmission.runtimeEmission > 0.5)
+            emittedRadiance *= uintBitsToFloat(lighting.localLightCounts.w);
     }
 
 #ifdef NANE_TRANSPARENT_PASS

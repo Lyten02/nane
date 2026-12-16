@@ -227,6 +227,18 @@ void extract_matrix_basis(
 
 } // namespace
 
+double GameplayUpdateContext::lighting_hour() const noexcept {
+    return renderer_bridge && renderer_bridge->lighting_hour
+        ? renderer_bridge->lighting_hour(renderer_bridge->context)
+        : (scene.lighting ? scene.lighting->hour : LightingSettings{}.hour);
+}
+
+bool GameplayUpdateContext::set_runtime_lights(
+    std::span<const RuntimePointLight> lights, float scale) const noexcept {
+    return renderer_bridge && renderer_bridge->set_runtime_lights &&
+        renderer_bridge->set_runtime_lights(renderer_bridge->context, lights, scale);
+}
+
 void GameplayUpdateContext::set_camera_pose(
     const glm::vec3& position,
     const glm::vec3& forward) noexcept {
@@ -1930,6 +1942,8 @@ void GameplaySession::stop(
         if (renderer_bridge->clear_skinned_poses != nullptr) {
             renderer_bridge->clear_skinned_poses(renderer_bridge->context);
         }
+        if (renderer_bridge->set_runtime_lights)
+            renderer_bridge->set_runtime_lights(renderer_bridge->context, {}, 0.F);
         if (renderer_bridge->clear_particle_bursts != nullptr) {
             renderer_bridge->clear_particle_bursts(renderer_bridge->context);
         }

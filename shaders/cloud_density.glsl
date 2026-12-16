@@ -262,7 +262,10 @@ float cloudSunTransmission(vec3 origin, vec3 sun) {
 float cloudShadowHeightStep() { return clamp(0.025 * lighting.cloudLayer.y, 12.0, 160.0); }
 
 #if !defined(CLOUD_BAKE) && !defined(CLOUD_VIEW)
-layout(set=LIGHTING_SET,binding=13) uniform sampler2D cloudShadowMap;
+#ifndef CLOUD_SHADOW_BINDING
+#define CLOUD_SHADOW_BINDING 13
+#endif
+layout(set=LIGHTING_SET,binding=CLOUD_SHADOW_BINDING) uniform sampler2D cloudShadowMap;
 
 float cloudSunVisibility(vec3 origin, vec3 sun) {
     if (lighting.cloudLayer.z <= 0.0 || sun.y <= 0.0 || lighting.cloudWindShadow.z <= 0.0 ||

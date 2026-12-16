@@ -124,6 +124,7 @@ public:
     void record_metrics(const FrameTimings& timings) noexcept;
     [[nodiscard]] const LightingSettings &lighting_settings() const noexcept;
     [[nodiscard]] const LightingStatistics &lighting_statistics() const noexcept;
+    [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
     [[nodiscard]] std::uint32_t local_light_count() const noexcept;
     [[nodiscard]] bool set_local_light_backend(LocalLightBackend backend) noexcept;
     [[nodiscard]] LocalLightBackend local_light_backend() const noexcept;

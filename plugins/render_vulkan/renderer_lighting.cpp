@@ -6,6 +6,7 @@
 #include "scene_transform.hpp"
 #include <algorithm>
 #include <cassert>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <glm/gtc/matrix_transform.hpp>
@@ -254,6 +255,7 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
         VkDescriptorSetLayoutBinding{16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         VkDescriptorSetLayoutBinding{18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     const VkDescriptorSetLayoutCreateInfo layout{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
@@ -267,7 +269,7 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
 void VulkanRenderer::create_lighting_pipelines() {
     const std::array sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12U},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
     };
@@ -308,7 +310,12 @@ void VulkanRenderer::create_lighting_pipelines() {
             VkDescriptorImageInfo{VK_NULL_HANDLE, voxel_storage_view_.get(),
                                   VK_IMAGE_LAYOUT_GENERAL},
         };
-        std::array<VkWriteDescriptorSet, 16> writes{};
+        std::array<VkWriteDescriptorSet, 17> writes{};
+        const VkDescriptorImageInfo point_depth{point_shadow_map_.sampler(), point_shadow_map_.view(),
+            VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
+        writes[16] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = frame.lighting_descriptor_set, .dstBinding = 19, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &point_depth};
         const VkDescriptorBufferInfo baked_info{frame.baked_probe_buffer.handle(), 0, frame.baked_probe_buffer.size()};
         writes[15] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = frame.lighting_descriptor_set, .dstBinding = 18, .descriptorCount = 1,
@@ -806,8 +813,8 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         active_local_lights,
         local_backend == LocalLightBackend::clustered ? 2U
             : local_backend == LocalLightBackend::forward ? 1U : 0U,
-        0U,
-        0U);
+        active_local_lights ? runtime_light_count_ : 0U,
+        std::bit_cast<std::uint32_t>(runtime_emission_));
     const std::uint32_t viewport_width = std::max(extent.width, 1U);
     const std::uint32_t viewport_height = std::max(extent.height, 1U);
     const float aspect =
@@ -870,7 +877,12 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     u.sky_zenith = sun.sky_zenith * sky_tint;
     u.sky_horizon = sun.sky_horizon * sky_tint;
     u.sky_zenith.w = lighting_settings_.sky_intensity;
-    if (weather_.starlight()) u.sky_zenith.w *= starlight_gain(sun, u.stars, u.cloud_layer);
+    // Evaluate the indirect contribution before scaling the visible sky.
+    const auto levels = weather_.target_.stars;
+    if (weather_.starlight() && levels.fill != 0U)
+        u.sky_zenith.w *= std::lerp(1.F, starlight_gain(sun, u.stars, u.cloud_layer), levels.fill * .01F);
+    u.stars.center_stars.w *= levels.brightness * .01F;
+    u.stars.longitude90_band.w *= levels.milky_way * .01F;
     if (authored_scene_enabled_ && !editor_sun_visible_)
         u.sun_direction_intensity.w = 0;
     const float moonlight = u.moon.night_weight();
@@ -1425,6 +1437,8 @@ void VulkanRenderer::destroy_lighting() noexcept {
     lighting_shadow_initialized_ = false;
     local_light_bindings_.clear();
     local_lights_.clear();
+    runtime_light_count_ = 0;
+    runtime_emission_ = 0.F;
     local_lights_upload_.clear();
     local_light_revision_ = 1U;
     local_light_statistics_ = {};

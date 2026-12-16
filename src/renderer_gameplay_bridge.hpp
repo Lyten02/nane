@@ -149,6 +149,12 @@ namespace nane {
         .press_snow = +[](void* ctx, glm::vec3 sole, glm::vec2 forward, float pressure) noexcept {
             return static_cast<Renderer*>(ctx)->press_snow(sole, forward, pressure);
         },
+        .lighting_hour = +[](const void* ctx) noexcept -> double {
+            return static_cast<const Renderer*>(ctx)->lighting_settings().hour;
+        },
+        .set_runtime_lights = +[](void* ctx, std::span<const RuntimePointLight> lights, float scale) noexcept {
+            return static_cast<Renderer*>(ctx)->set_runtime_lights(lights, scale);
+        },
     };
 #else
     (void)renderer;

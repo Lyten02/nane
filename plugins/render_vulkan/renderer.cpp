@@ -1395,7 +1395,7 @@ bool VulkanRenderer::prepare_editor_viewport(VkExtent2D extent) {
 void VulkanRenderer::create_editor_material_resources() {
     const auto& limits = context_->properties().limits;
     const auto alignment = std::max(limits.minUniformBufferOffsetAlignment, limits.nonCoherentAtomSize);
-    const VkDeviceSize record_size = 3 * sizeof(glm::vec4) + sizeof(GrassWindUniform);
+    const VkDeviceSize record_size = 4 * sizeof(glm::vec4) + sizeof(GrassWindUniform);
     editor_material_emissive_stride_ = (record_size + alignment - 1) / alignment * alignment;
     if (editor_material_emissive_stride_ > 16U * 1024U ||
         limits.maxPerStageDescriptorUniformBuffers < 3U ||
@@ -1672,7 +1672,8 @@ VulkanRenderer::create_editor_material_descriptor(
     if (normal.format() == VK_FORMAT_BC5_SNORM_BLOCK) normal_xy_encoding = -1.0F;
     const glm::vec4 material_factors{glm::vec3(emissive_factor),
         emissive_factor.w > 0.F ? emissive_factor.w : normal_xy_encoding};
-    const std::array record{material_factors, grass_wind.wave, grass_wind.response, impostor[0], impostor[1]};
+    const std::array record{material_factors, grass_wind.wave, grass_wind.response, impostor[0], impostor[1],
+                            glm::vec4(emissive_factor.w < 0.F ? 1.F : 0.F, 0.F, 0.F, 0.F)};
     editor_material_emissive_factors_.write(std::as_bytes(std::span{record}), factor_offset);
     const VkDescriptorBufferInfo emission_info{
         .buffer = editor_material_emissive_factors_.handle(),
@@ -3625,6 +3626,9 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     alpha_masked_model_instances_ = 0U;
     scene_metadata_.clear();
     local_lights_.clear();
+    runtime_light_count_ = 0;
+    runtime_emission_ = 0.F;
+    point_shadow_valid_.fill(false);
     local_light_bindings_.clear();
     for (const ScenePunctualLight& light : view.local_lights) {
         if (light.id) local_light_bindings_.push_back({light.id, local_lights_.size()});
@@ -4024,6 +4028,9 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
 }
 
 void VulkanRenderer::rebuild_editor_model_draw_orders() {
+    point_casters_.reserve(editor_scene_instances_.size());
+    point_candidates_.reserve(editor_scene_instances_.size());
+    point_shadow_valid_.fill(false);
     shadow_model_draw_order_.clear();
     opaque_model_draw_order_.clear();
     spom_opaque_model_draw_order_.clear();
@@ -4171,6 +4178,7 @@ bool VulkanRenderer::apply_editor_material(
                                         submesh.material.metallic != material.metallic)) gi_scene_revision_ = 0U;
                 submesh.material = material;
                 submesh.tessellation = tessellation;
+                point_shadow_valid_.fill(false);
                 static_shadow_valid_ = static_shadow_clean_live_mask_ = 0;
                 shadow_dirty_ = true;
                 const auto updated_coverage = coverage.value_or(submesh.coverage) |
@@ -5083,6 +5091,12 @@ void VulkanRenderer::create_shadow_map() {
                           copy_support.maxExtent.height >= max_shadow_resolution_;
     shadow_map_.create_shadow_map(*context_, resolution, resolution, shadow_map_format_,
                                   "sun shadow map", static_shadow_copy_);
+    const auto face = authored_scene_enabled_ ? 96U : 1U;
+    point_shadow_map_.create_shadow_map(*context_, face * point_shadow_grid, face * point_shadow_grid,
+        shadow_map_format_, "Point shadow atlas", false);
+    point_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    point_shadow_valid_.fill(false);
+    point_shadow_dynamic_.fill(0);
     allocate_static_shadows(resolution);
 }
 
@@ -5704,6 +5718,8 @@ void VulkanRenderer::destroy_scene_resources() noexcept {
     }
     static_shadow_map_.destroy();
     shadow_map_.destroy();
+    point_shadow_map_.destroy();
+    point_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     shadow_map_format_ = VK_FORMAT_UNDEFINED;
     shadow_map_linear_ = false;
     max_shadow_resolution_ = 0;
@@ -6253,7 +6269,21 @@ void VulkanRenderer::create_anti_aliasing_descriptors() {
             resources.fog_set = sets[max_frames_in_flight + index];
             const VkDescriptorImageInfo atlas{shadow_map_.sampler(), shadow_map_.view(),
                 VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
-            std::array fog_writes{writes[5], writes[13], writes[18], writes[19], writes[18]};
+            // The medium pass samples projected cloud transmission instead of the density volume.
+            const VkDescriptorImageInfo cloud_visibility{cloud_shadow_cache_.sampler(), cloud_shadow_cache_.view(),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            auto cloud_write = writes[21];
+            cloud_write.pImageInfo = &cloud_visibility;
+            const auto& locals = frames_[index].local_light_buffer;
+            const VkDescriptorBufferInfo lights{locals.handle(), 0, locals.size()};
+            auto lights_write = writes[8];
+            lights_write.pBufferInfo = &lights;
+            const VkDescriptorImageInfo points{point_shadow_map_.sampler(), point_shadow_map_.view(),
+                VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
+            auto point_write = writes[6];
+            point_write.pImageInfo = &points;
+            std::array fog_writes{writes[5], writes[13], writes[18], writes[19], writes[20], cloud_write,
+                                  lights_write, point_write, writes[18]};
             fog_writes.back().dstBinding = 4;
             fog_writes.back().pImageInfo = &atlas;
             for (auto& write : fog_writes) write.dstSet = resources.fog_set;
@@ -6367,6 +6397,165 @@ std::uint32_t VulkanRenderer::shadow_update_mask() const noexcept {
     const auto all = lighting_settings_.dynamic ? 15U : 1U;
     return shadow_dirty_ || !lighting_settings_.cascade_cache || shadow_layout_ == VK_IMAGE_LAYOUT_UNDEFINED
         ? all : shadow_matrix_dirty_mask_ & all;
+}
+
+void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext& frame) {
+    constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    constexpr auto read = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+    constexpr auto write = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    constexpr auto sample = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    const bool first = point_shadow_layout_ == VK_IMAGE_LAYOUT_UNDEFINED;
+    const VkExtent2D size{point_shadow_map_.width(), point_shadow_map_.height()};
+    const auto begin = [&] {
+        transition_image(command, point_shadow_map_.image(), VK_IMAGE_ASPECT_DEPTH_BIT, point_shadow_layout_, write,
+            first ? VK_PIPELINE_STAGE_2_NONE : sample, first ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        point_shadow_layout_ = write;
+        const VkRenderingAttachmentInfo depth{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = point_shadow_map_.view(), .imageLayout = write,
+            .loadOp = first ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = {.depthStencil = {1.F, 0}}};
+        const VkRenderingInfo info{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, size}, .layerCount = 1, .pDepthAttachment = &depth};
+        vkCmdBeginRendering(command, &info);
+    };
+    if (first) begin();
+#if NANE_EDITOR_ENABLED
+    const auto count = lighting_uniforms_.local_light_counts.z;
+    if (count && point_shadow_pipeline_ && editor_scene_instances_.size() == scene_metadata_.size()) {
+        const ViewFrustum camera(frame.rendered_view_projection);
+        // A skinned model in the editor can be in bind pose for thousands of
+        // frames. Cube depths depend on actual transforms and poses, not the
+        // camera or emission scale. Check for newly visible lights first.
+        const std::array<std::uint64_t, 3> revisions{
+            runtime_transforms_.revision(), skin_palette_revision_, skinned_draw_revision_};
+        if (!first && revisions == point_shadow_revisions_) {
+            bool complete = true;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (point_shadow_valid_[i]) continue;
+                const auto& sphere = local_lights_[local_lights_.size() - count + i].position_range;
+                if (camera.intersects(Bounds{glm::vec3(sphere), glm::vec3(sphere.w)})) {
+                    complete = false;
+                    break;
+                }
+            }
+            if (complete) return;
+        }
+        point_shadow_revisions_ = revisions;
+        const auto tile = size.width / point_shadow_grid;
+        const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            (mesh_shader_mode_ != MeshShaderMode::off ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : 0U);
+        point_casters_.clear();
+        for (const auto index : shadow_model_draw_order_) {
+            const auto& draw = editor_model_draws_[index];
+            const auto& mesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
+            if (mesh.material.model == MaterialModel::gpu_grass || mesh.material.model == MaterialModel::strand_hair)
+                continue;
+            for (auto src = draw.first_instance; src < draw.first_instance + draw.instance_count; ++src) {
+                const auto& instance = editor_scene_instances_[src];
+                const auto id = scene_metadata_[src].id;
+                const bool transformed = id && runtime_transforms_.contains(id);
+                const auto rows = transformed ? runtime_transforms_.current(id)
+                    : TransformRows{instance.model_row_0, instance.model_row_1, instance.model_row_2};
+                const auto local = src < visibility_sources_.size()
+                    ? Bounds{glm::vec3(visibility_sources_[src].center), glm::vec3(visibility_sources_[src].extent)}
+                    : scene_metadata_[src].local_bounds;
+                const auto world = transform_bounds(local, rows.x, rows.y, rows.z);
+                const auto model = glm::transpose(glm::mat4(rows.x, rows.y, rows.z, glm::vec4(0, 0, 0, 1)));
+                // Every authored node has a transform slot. A rigid draw is
+                // promoted by set_runtime_transform only on actual motion.
+                point_casters_.push_back({model, world, index, !draw.static_caster});
+            }
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto& light = local_lights_[local_lights_.size() - count + i];
+            const glm::vec3 eye(light.position_range);
+            const float radius = light.position_range.w;
+            if (!camera.intersects(Bounds{eye, glm::vec3(radius)})) {
+                point_shadow_valid_[i] = false;
+                continue;
+            }
+            point_candidates_.clear();
+            bool moving = false;
+            for (std::uint32_t c = 0; c < point_casters_.size(); ++c) {
+                const auto& caster = point_casters_[c];
+                const auto delta = glm::max(glm::abs(caster.bounds.center - eye) - caster.bounds.extent, glm::vec3(0));
+                if (glm::dot(delta, delta) > radius * radius) continue;
+                point_candidates_.push_back(c);
+                moving |= caster.moving;
+            }
+            // Refresh once more when the last moving object leaves this volume.
+            if (point_shadow_valid_[i] && !moving && !point_shadow_dynamic_[i]) continue;
+            std::uint8_t moving_faces = 0;
+            const int x = static_cast<int>((i * 6U % point_shadow_grid) * tile);
+            const int y = static_cast<int>((i * 6U / point_shadow_grid) * tile);
+            const float near_z = light.spot_scale_offset.x;
+            const float q = radius / (radius - near_z);
+            for (int face = 0; face < 6; ++face) {
+                const int axis = face / 2, u = (axis + 1) % 3, v = (axis + 2) % 3;
+                const float sign = (face & 1) ? -1.F : 1.F;
+                // Same axis order and two percent guard band as point_visibility.glsl.
+                glm::mat4 p(0.F);
+                p[u][0] = .96F;
+                p[v][1] = .96F;
+                p[axis][2] = sign * q;
+                p[axis][3] = sign;
+                p[3] = glm::vec4(-.96F * eye[u], -.96F * eye[v], (-sign * eye[axis] - near_z) * q,
+                                 -sign * eye[axis]);
+                const ViewFrustum frustum(p);
+                const auto bit = static_cast<std::uint8_t>(1U << face);
+                if (moving && std::ranges::any_of(point_candidates_, [&](std::uint32_t index) {
+                    const auto& caster = point_casters_[index];
+                    return caster.moving && frustum.intersects(caster.bounds);
+                })) moving_faces |= bit;
+                if (point_shadow_valid_[i] && ((moving_faces | point_shadow_dynamic_[i]) & bit) == 0)
+                    continue;
+                if (point_shadow_layout_ != write) begin();
+                point_shadow_pipeline_->bind(command);
+                vkCmdSetCullMode(command, VK_CULL_MODE_NONE);
+                const VkRect2D scissor{{x + face * static_cast<int>(tile), y}, {tile, tile}};
+                if (!first) {
+                    const VkClearAttachment clear{.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                        .clearValue = {.depthStencil = {1.F, 0}}};
+                    const VkClearRect rect{scissor, 0, 1};
+                    vkCmdClearAttachments(command, 1, &clear, 1, &rect);
+                }
+                const VkViewport viewport{static_cast<float>(scissor.offset.x), static_cast<float>(y),
+                    static_cast<float>(tile), static_cast<float>(tile), 0.F, 1.F};
+                vkCmdSetViewport(command, 0, 1, &viewport);
+                vkCmdSetScissor(command, 0, 1, &scissor);
+                for (const auto c : point_candidates_) {
+                    const auto& caster = point_casters_[c];
+                    if (!frustum.intersects(caster.bounds)) continue;
+                    const auto& draw = editor_model_draws_[caster.draw];
+                    const auto& asset = editor_model_assets_[draw.asset_index];
+                    const auto mvp = p * caster.model;
+                    vkCmdPushConstants(command, pipeline_layout_, stages, 16, sizeof(mvp), &mvp);
+                    vkCmdPushConstants(command, pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       12, sizeof(draw.coverage), &draw.coverage);
+                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_,
+                        1, 1, &draw.material_descriptor_set, 0, nullptr);
+                    const VkBuffer vertices = draw.uses_skinned_pool && skinned_vertex_pool_[0].handle() != VK_NULL_HANDLE
+                        ? skinned_vertex_pool_[skinning_pool_parity_].handle() : asset.vertex_buffer.handle();
+                    constexpr VkDeviceSize offset = 0;
+                    vkCmdBindVertexBuffers(command, 0, 1, &vertices, &offset);
+                    vkCmdBindIndexBuffer(command, asset.index_buffer.handle(), 0, VK_INDEX_TYPE_UINT32);
+                    vkCmdDrawIndexed(command, draw.index_count, 1, draw.first_index, draw.vertex_offset, 0);
+                }
+            }
+            point_shadow_dynamic_[i] = moving_faces;
+            point_shadow_valid_[i] = true;
+        }
+    }
+#else
+    (void)frame;
+#endif
+    if (point_shadow_layout_ != write) return;
+    vkCmdEndRendering(command);
+    transition_image(command, point_shadow_map_.image(), VK_IMAGE_ASPECT_DEPTH_BIT, write, read, tests,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, sample, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    point_shadow_layout_ = read;
 }
 
 void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameContext &frame) {
@@ -7528,7 +7717,7 @@ void VulkanRenderer::record_depth_effect(
         pipeline->bind(command_buffer);
         vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             post_process_pipeline_layout_, 0U, 1U,
-            (pipeline == fog_pipeline_ || pipeline == fog_trace_pipeline_ || pipeline == fog_resolve_pipeline_)
+            (pipeline == point_volume_pipeline_ || pipeline == fog_pipeline_ || pipeline == fog_trace_pipeline_ || pipeline == fog_resolve_pipeline_)
                 ? &resources.fog_set : &resources.descriptor_set, 0U, nullptr);
         if (!constants.empty()) vkCmdPushConstants(command_buffer, post_process_pipeline_layout_,
             VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0U, static_cast<std::uint32_t>(constants.size()), constants.data());
@@ -8174,6 +8363,7 @@ void VulkanRenderer::create_pipeline() {
         .descriptorCount = 1U,
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
     };
+    anti_aliasing_bindings[6].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
     for (std::uint32_t binding = 7U; binding <= 8U; ++binding) {
         anti_aliasing_bindings[binding] = VkDescriptorSetLayoutBinding{
             .binding = binding,
@@ -9890,6 +10080,12 @@ void VulkanRenderer::create_pipeline() {
     model_shadow_info.pDynamicState = &model_dynamic_state;
     model_shadow_pipeline_ = define_geometry(model_shadow_info, "imported model shadow pipeline");
     if (authored_scene_enabled_) {
+        auto point_stages = model_shadow_stages;
+        point_stages[0].module = cached_shader("point_shadow.vert.spv");
+        point_stages[1].module = cached_shader("point_shadow.frag.spv");
+        auto point_info = model_shadow_info;
+        point_info.pStages = point_stages.data();
+        point_shadow_pipeline_ = define_pipeline(point_info, "Omnidirectional shadow faces");
         auto relief_stages = model_shadow_stages;
         relief_stages[0].module = cached_shader("spom_shadow.vert.spv");
         relief_stages[1].module = cached_shader("spom_shadow.frag.spv");
@@ -10036,6 +10232,11 @@ void VulkanRenderer::create_pipeline() {
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven snow", cached_shader("snowfall.vert.spv"));
         rain_pipeline_ = create_fullscreen_pipeline("rain.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven rain", cached_shader("rain.vert.spv"));
+        auto additive = cloud_blend;
+        additive.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        point_volume_pipeline_ = create_fullscreen_pipeline("point_volume.frag.spv", aa_color_format,
+                post_process_pipeline_layout_, additive, VK_FORMAT_UNDEFINED,
+                "Point light scattering", cached_shader("point_volume.vert.spv"));
         fog_trace_pipeline_ = create_fullscreen_pipeline("fog_trace.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 post_blend_attachment, VK_FORMAT_UNDEFINED, "Fog sun visibility");
         fog_resolve_pipeline_ = create_fullscreen_pipeline("fog_resolve.frag.spv", aa_color_format, post_process_pipeline_layout_,
@@ -10366,6 +10567,8 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     cloud_resolve_pipeline_ = nullptr;
     rain_pipeline_ = nullptr;
     snow_pipeline_ = nullptr;
+    point_shadow_pipeline_ = nullptr;
+    point_volume_pipeline_ = nullptr;
     fog_pipeline_ = nullptr;
     fog_trace_pipeline_ = nullptr;
     fog_resolve_pipeline_ = nullptr;
@@ -11209,6 +11412,7 @@ void VulkanRenderer::record_commands(
         }
     }
 #endif
+    record_point_shadows(command_buffer, frame);
     record_cloud_cache(command_buffer, frame);
     const bool geometry_update = gi_provisioned_ && lighting_settings_.dynamic && voxel_job_active_ &&
                                  lighting_settings_.voxel_gi && mode_ != RunMode::instancing;
@@ -12148,7 +12352,8 @@ void VulkanRenderer::record_commands(
         !is_temporal_smaa(anti_aliasing_) && motion_blur_mode_actual() == MotionBlurMode::off &&
         subsurface_mode_actual() != SubsurfaceMode::full_resolution;
 #endif
-    const bool sample_scene_depth = clouds_active() || rain_active() || snow_active() || fog_active() || lens_active || scene_effects_active || weighted_transparency;
+    const auto volume_count = fog_supported_ && mode_ == RunMode::scene ? lighting_uniforms_.local_light_counts.z : 0U;
+    const bool sample_scene_depth = volume_count != 0U || clouds_active() || rain_active() || snow_active() || fog_active() || lens_active || scene_effects_active || weighted_transparency;
     const bool motion_blur_active =
         motion_blur_mode_actual() != MotionBlurMode::off;
     const bool motion_blur_before_smaa =
@@ -12844,7 +13049,7 @@ void VulkanRenderer::record_commands(
 
         const bool has_color_depth_effects =
             wboit_recorded || scene_effects_active || clouds_active() ||
-            fog_active() || snow_active() || rain_active();
+            volume_count != 0U || fog_active() || snow_active() || rain_active();
         if (subsurface_active) {
             record_subsurface(
                 command_buffer, frame, aa_resources, current_render_extent_,
@@ -12940,6 +13145,10 @@ void VulkanRenderer::record_commands(
             }
             record_depth_effect(command_buffer, aa_resources, current_render_extent_,
                 trace_sun ? fog_resolve_pipeline_ : fog_pipeline_, constants, false, 3, 1, true);
+        }
+        if (volume_count != 0U) {
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_,
+                point_volume_pipeline_, {}, false, 6, volume_count, true);
         }
         if (snow_active()) {
             const auto flakes = static_cast<std::uint32_t>(12'000.0F * weather_.snowfall());

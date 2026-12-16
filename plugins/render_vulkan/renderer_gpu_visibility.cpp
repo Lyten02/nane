@@ -762,7 +762,8 @@ bool VulkanRenderer::should_use_hiz_occlusion() const noexcept {
         scene_metadata_.size() < visibility_settings_.occlusion_threshold) {
         return false;
     }
-    const bool sampled_effect_depth = clouds_active() || rain_active() || snow_active() || fog_active() || has_scene_effects() || (lens_supported_ &&
+    const bool sampled_effect_depth = (fog_supported_ && lighting_uniforms_.local_light_counts.z != 0U) ||
+        clouds_active() || rain_active() || snow_active() || fog_active() || has_scene_effects() || (lens_supported_ &&
         (bloom_enabled_ || camera_focus_state_.active || ocean_reflections_active() || (authored_scene_enabled_ && editor_ocean_visible_ &&
             frames_[frame_index_].rendered_camera_position.y < editor_ocean_height_)));
     if (is_msaa(anti_aliasing_.method) && (!hiz_msaa_min_resolve_ || sampled_effect_depth)) {

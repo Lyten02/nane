@@ -562,6 +562,17 @@ int main() {
                emitting_loaded->materials[0].emissive_texture ==
                    std::filesystem::path("emitting/light.nanetexture.json"),
            "emission remains HDR and resolves independently of albedo");
+    emitting.material["pbr"]["runtime_emission"] = true;
+    expect(write_json(emitting.material_absolute, emitting.material), "runtime emission fixture written");
+    const auto controlled = nane::load_cooked_model_asset(asset_root, emitting.metadata_relative);
+    expect(controlled && controlled->materials[0].emissive_factor == glm::vec4(24.F, 8.F, .5F, -1.F) &&
+               emitting_loaded && emitting_loaded->materials[0].emissive_factor.w == 0.F,
+           "game modulation is opt-in and preserves HDR factors");
+    emitting.material["pbr"]["runtime_emission"] = "true";
+    expect(write_json(emitting.material_absolute, emitting.material) &&
+           has_error(nane::load_cooked_model_asset(asset_root, emitting.metadata_relative),
+                     CookedModelLoadErrorCode::invalid_material), "non-boolean emission control rejected");
+    emitting.material["pbr"].erase("runtime_emission");
     emitting.material["pbr"]["emissive"] = {-1.0, 0.0, 0.0};
     expect(write_json(emitting.material_absolute, emitting.material), "invalid emission fixture written");
     expect(has_error(nane::load_cooked_model_asset(asset_root, emitting.metadata_relative),

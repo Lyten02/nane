@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -61,6 +62,7 @@ private:
     void bind_game_ui_callbacks() noexcept;
     void update_gameplay(float delta_seconds);
     void update_scene_snapshot();
+    void update_light_preview();
     void update_window_title();
     void shutdown() noexcept;
     [[nodiscard]] std::filesystem::path resolve_save_file_path(
@@ -89,6 +91,10 @@ private:
     std::filesystem::path loaded_module_project_root_{};
     std::filesystem::path loaded_module_asset_root_{};
     LoadedGameModule loaded_game_module_{};
+    std::array<RuntimePointLight, max_runtime_point_lights> preview_lights_{};
+    std::size_t preview_light_count_ = 0;
+    std::optional<float> preview_light_scale_{};
+    bool preview_load_pending_ = true;
     std::optional<GameUiFontAtlas> project_overlay_font_{};
     GameplaySession gameplay_{};
     AnimatorRuntimeSystem edit_animator_preview_{};

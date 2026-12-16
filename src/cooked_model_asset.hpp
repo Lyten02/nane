@@ -96,6 +96,7 @@ struct CookedModelMaterial {
     std::optional<std::filesystem::path> metallic_roughness_texture{};
     std::optional<std::filesystem::path> displacement_texture{};
     // Linear emitted radiance, independent of the surface's reflected color.
+    // RGB is linear radiance. A negative W opts into runtime emission control.
     glm::vec4 emissive_factor{0.0F};
     std::optional<std::filesystem::path> emissive_texture{};
     // Opaque landscapes reuse the emission descriptor for a tiled sRGB detail map.

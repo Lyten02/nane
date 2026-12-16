@@ -155,7 +155,8 @@ LoadedGameModule::~LoadedGameModule() noexcept {
 }
 
 LoadedGameModule::LoadedGameModule(LoadedGameModule&& other) noexcept
-    : library_handle_(std::exchange(other.library_handle_, nullptr)),
+    : preview_(std::exchange(other.preview_, nullptr)),
+      library_handle_(std::exchange(other.library_handle_, nullptr)),
       api_(std::exchange(other.api_, nullptr)),
       instance_id_(std::exchange(other.instance_id_, 0U)),
       bound_session_(std::exchange(other.bound_session_, nullptr)),
@@ -167,6 +168,7 @@ LoadedGameModule& LoadedGameModule::operator=(
     LoadedGameModule&& other) noexcept {
     if (this != &other) {
         unload(nullptr);
+        preview_ = std::exchange(other.preview_, nullptr);
         library_handle_ = std::exchange(other.library_handle_, nullptr);
         api_ = std::exchange(other.api_, nullptr);
         instance_id_ = std::exchange(other.instance_id_, 0U);
@@ -186,13 +188,52 @@ bool LoadedGameModule::load(
     error.clear();
     unload(host.session);
 
-    if (dll_path.empty()) {
-        error = "Project game module path is empty.";
+    if (host.session == nullptr || host.scene == nullptr || host.asset_root == nullptr) {
+        error = "Game module host context is incomplete.";
         return false;
     }
-    if (host.session == nullptr || host.scene == nullptr ||
-        host.asset_root == nullptr) {
-        error = "Game module host context is incomplete.";
+    if (!open(dll_path, shadow_copy_dll, error)) return false;
+    instance_id_ = api_->create_instance();
+    if (instance_id_ == 0U) {
+        unload();
+        error = "Project game module failed to allocate a game instance.";
+        return false;
+    }
+    bound_session_ = host.session;
+    std::array<char, 512> cfg_error_buf{};
+    if (!api_->configure_session(instance_id_, host, cfg_error_buf.data(), cfg_error_buf.size())) {
+        unload();
+        cfg_error_buf.back() = 0;
+        error = cfg_error_buf[0] != 0
+            ? std::string(cfg_error_buf.data())
+            : std::string("Project game module configure_session returned false.");
+        return false;
+    }
+    return true;
+}
+
+bool LoadedGameModule::load_lighting_preview(const std::filesystem::path& dll_path, std::string& error) {
+    unload();
+    error.clear();
+    if (!open(dll_path, true, error)) return false;
+#if defined(_WIN32)
+    const auto proc = GetProcAddress(static_cast<HMODULE>(library_handle_), game_lighting_preview_symbol);
+#else
+    const auto proc = ::dlsym(library_handle_, game_lighting_preview_symbol);
+#endif
+    preview_ = proc ? reinterpret_cast<GetGameLightingPreviewFn>(proc)() : nullptr;
+    if (!preview_ || !preview_->collect || !preview_->scale) {
+        unload();
+        error = "Project game module has no compatible lighting preview export.";
+        return false;
+    }
+    return true;
+}
+
+bool LoadedGameModule::open(
+    const std::filesystem::path& dll_path, const bool shadow_copy_dll, std::string& error) {
+    if (dll_path.empty()) {
+        error = "Project game module path is empty.";
         return false;
     }
 
@@ -345,37 +386,8 @@ bool LoadedGameModule::load(
         return false;
     }
 
-    const GameModuleInstanceId id = api->create_instance();
-    if (id == 0U) {
-        lib.reset();
-        if (!created_shadow.empty()) {
-            std::error_code rm_ec;
-            std::filesystem::remove(created_shadow, rm_ec);
-        }
-        error = "Project game module failed to allocate a game instance.";
-        return false;
-    }
-
-    std::array<char, 512> cfg_error_buf{};
-    if (!api->configure_session(id, host, cfg_error_buf.data(), cfg_error_buf.size())) {
-        cfg_error_buf.back() = '\0';
-        error = cfg_error_buf[0] != '\0'
-            ? std::string(cfg_error_buf.data())
-            : std::string("Project game module configure_session returned false.");
-        host.session->set_extension_callbacks({});
-        api->destroy_instance(id);
-        lib.reset();
-        if (!created_shadow.empty()) {
-            std::error_code rm_ec;
-            std::filesystem::remove(created_shadow, rm_ec);
-        }
-        return false;
-    }
-
     library_handle_ = lib.release();
     api_ = api;
-    instance_id_ = id;
-    bound_session_ = host.session;
     module_name_ = api->module_name != nullptr ? api->module_name : "";
     source_path_ = std::move(resolved_source);
     shadow_copy_path_ = std::move(created_shadow);
@@ -394,6 +406,7 @@ void LoadedGameModule::unload(GameplaySession* const session) noexcept {
     }
     instance_id_ = 0U;
     api_ = nullptr;
+    preview_ = nullptr;
     if (library_handle_ != nullptr) {
         close_native_library(library_handle_);
         library_handle_ = nullptr;

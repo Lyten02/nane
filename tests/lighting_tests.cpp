@@ -726,6 +726,21 @@ int main(int argc, char** argv) {
         light.sun_direction_intensity.w = 1;
         expect(fog_illumination(light) == glm::vec3(1), "static daylight preserves the authored tint");
     }
+    {
+        WeatherSettings city;
+        expect(read_weather({{"starlight", true}}, city) && city.stars == StarLevels{100, 100, 100},
+               "legacy skies retain full starlight, stars and galactic band");
+        expect(read_weather({{"starlight_percent", 65}, {"star_brightness_percent", 15},
+                             {"milky_way_percent", 0}}, city) && city.stars == StarLevels{65, 15, 0},
+               "city lighting, stars and Milky Way are independent");
+        WeatherSettings copy;
+        expect(read_weather(weather_json(city), copy) && copy == city, "stellar controls round trip");
+        for (const auto& patch : std::array<nlohmann::json, 4>{{
+            {{"milky_way_percent", -1}}, {{"star_brightness_percent", 0.5}},
+            {{"starlight_percent", 101}}, {{"starlight", false}, {"starlight_percent", true}}}}) {
+            expect(!read_weather(patch, copy) && copy == city, "invalid stellar settings rejected atomically");
+        }
+    }
     if (project.services.find) {
         WeatherSettings settings;
         expect(settings.starlight && !read_weather({{"starlight", 0}}, settings) && settings.starlight,
@@ -735,6 +750,9 @@ int main(int argc, char** argv) {
         settings.moon.enabled = true;
         weather.set(settings);
         weather.advance(1);
+        settings.stars = {40, 15, 0};
+        weather.set(settings);
+        expect(weather.target_.stars == settings.stars, "stellar controls apply mid-transition");
         expect(read_weather({{"starlight",false}}, settings) && settings.moon.enabled,
                "starlight patch leaves the moon intact");
         weather.set(settings);

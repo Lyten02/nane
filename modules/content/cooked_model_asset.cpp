@@ -852,6 +852,12 @@ parse_material(
             emissive_factor[static_cast<glm::length_t>(channel)] = static_cast<float>(value);
         }
     }
+    if (const auto control = pbr->find("runtime_emission"); control != pbr->end()) {
+        if (!control->is_boolean() || !pbr->contains("emissive"))
+            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+                .message = "runtime_emission requires a boolean and an emissive RGB factor.", .path = material_diag_path};
+        if (control->get<bool>()) emissive_factor.w = -1.F;
+    }
     std::optional<std::filesystem::path> emissive_texture;
     if (auto error = read_texture_reference("emissive", emissive_texture)) {
         return error;

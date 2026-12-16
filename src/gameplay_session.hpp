@@ -18,6 +18,7 @@
 #include "physics_world.hpp"
 #include "runtime_transform_registry.hpp"
 #include "scene_document.hpp"
+#include "punctual_light.hpp"
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -81,6 +82,8 @@ struct GameplayRendererBridge {
     std::optional<float> (*snow_height)(const void*, glm::vec2) noexcept = nullptr;
     bool (*press_snow)(void*, glm::vec3, glm::vec2, float) noexcept = nullptr;
     GameVideoControls video{};
+    double (*lighting_hour)(const void*) noexcept = nullptr;
+    bool (*set_runtime_lights)(void*, std::span<const RuntimePointLight>, float) noexcept = nullptr;
 };
 
 struct GameplayFrameInput {
@@ -117,6 +120,9 @@ struct GameplayUpdateContext {
     bool has_camera_override = false;
     bool suppress_default_camera_look = false;
 
+    [[nodiscard]] double lighting_hour() const noexcept;
+    // Replaces the game's emitters and the scale of opt-in emissive materials.
+    [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) const noexcept;
     [[nodiscard]] const GameVideoControls* video_controls() const noexcept;
 
     [[nodiscard]] bool emit_particle_burst(const ParticleLayer& layer, const glm::mat4& world) const noexcept {

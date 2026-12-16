@@ -115,7 +115,13 @@ The brightest stars appear first during twilight. The band reaches full contrast
 
 Stars and the Milky Way add a faint diffuse light to the dynamic sky. The renderer estimates their combined contribution across the hemisphere. Cloud coverage, density and precipitation reduce it. **Sky light intensity** scales all skylight on surfaces and in fog.
 
-**Window → Weather → Time of day → Starlight** is on by default. Turn it off to remove just the stellar contribution from surfaces and fog. The stars, Milky Way, base sky lighting and Moon remain in place. The switch is saved with the scene. A `weather.set` patch of `{"starlight":false}` takes effect immediately and preserves ongoing weather transitions.
+**Window → Weather → Time of day → Starlight** is on by default. Turn it off to remove just the stellar contribution from surfaces and fog. The stars, Milky Way, base sky lighting and Moon remain in place. Three sliders in the same panel are saved with the scene. Each defaults to 100% in older scenes.
+
+- **Starlight intensity** scales the stellar contribution to surfaces and fog when Starlight is on.
+- **Star brightness** scales the points of light in the sky.
+- **Milky Way** controls the galactic band. Set it to zero to keep individual stars over a brightly lit city.
+
+A `weather.set` patch such as `{"starlight_percent":65,"star_brightness_percent":15,"milky_way_percent":0}` takes effect immediately and preserves ongoing weather transitions. Each value is an integer from 0 to 100.
 
 ## Particles
 
