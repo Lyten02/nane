@@ -834,19 +834,13 @@ bool VulkanRenderer::use_fast_outdoor_lighting() const noexcept {
 
 GraphicsPipeline* VulkanRenderer::model_geometry_pipeline(
     GraphicsPipeline* ordinary, const EditorModelDraw& draw) const {
-    const auto finish = [&](GraphicsPipeline* selected) noexcept {
-        if (selected && selected->fast_outdoor && use_fast_outdoor_lighting()) {
-            return selected->fast_outdoor;
-        }
-        return selected;
-    };
     const auto& submesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
     if (submesh.material.model == MaterialModel::gpu_grass) {
         if (!ordinary->grass) fatal("GPU grass render pass has no geometry pipeline.");
-        return finish(ordinary->grass);
+        return ordinary->grass;
     }
     if (submesh.material.model == MaterialModel::strand_hair && ordinary != model_shadow_pipeline_)
-        return finish(ordinary);
+        return ordinary;
     const bool impostor_blend = submesh.impostor_sphere.w != 0.F && scene_impostors_fit_ &&
         visibility_settings_.spherical_impostors && visibility_settings_.lod && lod_fade_pattern_ != LodFadePattern::off;
     if (impostor_blend && lod_fade_actual() == LodFadePattern::off) {
@@ -860,16 +854,16 @@ GraphicsPipeline* VulkanRenderer::model_geometry_pipeline(
     const auto coverage = foliage_draw_coverage(draw.coverage, visibility_settings_.foliage_alpha.mode);
     if (ordinary->opaque && !(coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) &&
         (ordinary == model_shadow_pipeline_ || (lod_fade_actual() == LodFadePattern::off && !impostor_blend))) {
-        if (draw.opaque_surface == OpaqueSurface::standard && ordinary->standard) return finish(ordinary->standard);
-        if (draw.opaque_surface == OpaqueSurface::skin && ordinary->skin) return finish(ordinary->skin);
-        return finish(ordinary->opaque);
+        if (draw.opaque_surface == OpaqueSurface::standard && ordinary->standard) return ordinary->standard;
+        if (draw.opaque_surface == OpaqueSurface::skin && ordinary->skin) return ordinary->skin;
+        return ordinary->opaque;
     }
     // These variants keep the original mask, temporal dither and depth state.
     if (draw.opaque_surface == OpaqueSurface::standard && ordinary->covered_standard)
-        return finish(ordinary->covered_standard);
+        return ordinary->covered_standard;
     if (draw.opaque_surface == OpaqueSurface::foliage && ordinary->foliage)
-        return finish(ordinary->foliage);
-    return finish(ordinary);
+        return ordinary->foliage;
+    return ordinary;
 }
 #endif
 
@@ -948,9 +942,6 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     opaque_model_draw_order_.reserve(max_scene_nodes);
     spom_opaque_model_draw_order_.reserve(max_scene_nodes);
     masked_model_draw_order_.reserve(max_scene_nodes);
-    for (auto& cascade_draws : dynamic_shadow_cascade_draws_) {
-        cascade_draws.reserve(256U);
-    }
     transparent_draw_order_.reserve(max_scene_nodes);
     editor_model_sort_scratch_.reserve(max_scene_nodes);
     scene_metadata_.reserve(scene_draw_capacity_);
@@ -4012,7 +4003,9 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         auto& draw = editor_model_draws_[i];
         const auto& asset = editor_model_assets_[draw.asset_index];
         const auto& mesh = asset.submeshes[draw.submesh_index];
-        draw.static_caster = !asset.is_skinned() &&
+        // Tree trunks and cutouts share a canopy profile, independent of the
+        // grass material flag. Their shadow vertices follow the wind as well.
+        draw.static_caster = !asset.is_skinned() && asset.wind.canopy == 0.F &&
             !(draw.coverage & (material_coverage_transparent_mask | material_grass_wind_bit)) &&
             mesh.material.model != MaterialModel::gpu_grass && mesh.material.model != MaterialModel::strand_hair;
         if (!asset.is_skinned()) continue;
@@ -4073,6 +4066,8 @@ void VulkanRenderer::rebuild_editor_model_draw_orders() {
         if (left.submesh_index != right.submesh_index) return left.submesh_index < right.submesh_index;
         return left_index < right_index;
     };
+    // Even a rigid batch can be promoted on its first runtime transform.
+    for (auto& draws : dynamic_shadow_cascade_draws_) draws.reserve(shadow_model_draw_order_.size());
     std::sort(shadow_model_draw_order_.begin(), shadow_model_draw_order_.end(),
         [this](const std::uint32_t left_index, const std::uint32_t right_index) noexcept {
             const EditorModelDraw& left = editor_model_draws_[left_index];
@@ -6737,41 +6732,32 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                 if (draw.static_caster || (draw.coverage & material_coverage_transparent_mask) != 0U) {
                     continue;
                 }
-                if (!can_cull_dynamic || draw.instance_count == 0U || draw.instance_count > 64U) {
-                    for (unsigned c = 0; c < 4U; ++c) {
-                        if (reuse_mask & (1U << c)) {
-                            dynamic_shadow_cascade_draws_[c].push_back(draw_index);
-                        }
-                    }
-                    continue;
-                }
-                for (unsigned c = 0; c < 4U; ++c) {
-                    if (!(reuse_mask & (1U << c))) continue;
-                    bool hits = false;
-                    const std::size_t end_instance = std::min<std::size_t>(
-                        draw.first_instance + draw.instance_count, editor_scene_instances_.size());
-                    for (std::size_t src = draw.first_instance; src < end_instance; ++src) {
+                std::uint32_t hits = reuse_mask;
+                if (can_cull_dynamic && draw.instance_count > 0U && draw.instance_count <= 64U) {
+                    hits = 0U;
+                    const std::size_t end_instance = std::min(
+                        std::size_t{draw.first_instance} + draw.instance_count, editor_scene_instances_.size());
+                    // Transform once per instance. The first hit in a cascade
+                    // admits the whole batch, so only test remaining frustums.
+                    for (std::size_t src = draw.first_instance; src < end_instance && hits != reuse_mask; ++src) {
                         const Bounds local = src < visibility_sources_.size()
                             ? Bounds{glm::vec3(visibility_sources_[src].center),
                                      glm::vec3(visibility_sources_[src].extent)}
                             : scene_metadata_[src].local_bounds;
-                        TransformRows t{
-                            editor_scene_instances_[src].model_row_0,
-                            editor_scene_instances_[src].model_row_1,
-                            editor_scene_instances_[src].model_row_2};
-                        if (src < scene_metadata_.size() && scene_metadata_[src].id &&
-                            runtime_transforms_.contains(scene_metadata_[src].id)) {
-                            t = runtime_transforms_.current(scene_metadata_[src].id);
+                        const auto& instance = editor_scene_instances_[src];
+                        const auto id = scene_metadata_[src].id;
+                        const auto rows = id && runtime_transforms_.contains(id)
+                            ? runtime_transforms_.current(id)
+                            : TransformRows{instance.model_row_0, instance.model_row_1, instance.model_row_2};
+                        const auto world = transform_bounds(local, rows.x, rows.y, rows.z);
+                        for (auto mask = reuse_mask & ~hits; mask; mask &= mask - 1U) {
+                            const auto c = std::countr_zero(mask);
+                            if (reuse_frustums[c]->intersects(world)) hits |= 1U << c;
                         }
-                        if (reuse_frustums[c]->intersects(transform_bounds(local, t.x, t.y, t.z))) {
-                            hits = true;
-                            break;
-                        }
-                    }
-                    if (hits) {
-                        dynamic_shadow_cascade_draws_[c].push_back(draw_index);
                     }
                 }
+                for (auto mask = hits; mask; mask &= mask - 1U)
+                    dynamic_shadow_cascade_draws_[std::countr_zero(mask)].push_back(draw_index);
             }
         }
         const bool has_dynamic_non_models =
@@ -11342,6 +11328,7 @@ void VulkanRenderer::record_commands(
                 const auto coverage = foliage_draw_coverage(draw.coverage, visibility_settings_.foliage_alpha.mode);
                 return strand_hair || (is_msaa(anti_aliasing_.method) && (coverage & material_coverage_alpha_mask_bit));
             };
+            const bool fast_outdoor = !depth_only && use_fast_outdoor_lighting();
             const auto select_model_pipeline = [&](bool spom, bool skip_prepass, const EditorModelDraw& draw) {
                 auto* base = spom ? spom_editor_model_pipeline : editor_model_pipeline;
                 if (spom && !depth_only && reuse_hits && base->visibility_resolve && !skip_prepass)
@@ -11380,7 +11367,13 @@ void VulkanRenderer::record_commands(
                         } else {
                             const auto& material = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index].material;
                             const bool skip = skip_model_prepass(draw, material.model == MaterialModel::strand_hair);
-                            if (!depth_only || !skip) add_model(select_model_pipeline(spom, skip, draw));
+                            if (!depth_only || !skip) {
+                                auto* pipeline = select_model_pipeline(spom, skip, draw);
+                                // Rain or a local light can change the selection during gameplay.
+                                // Warm both variants for materials actually present in this pass.
+                                add_model(pipeline);
+                                if (pipeline && pipeline->fast_outdoor) add_model(pipeline->fast_outdoor);
+                            }
                         }
                     }
                 }
@@ -11705,6 +11698,8 @@ void VulkanRenderer::record_commands(
                                 const bool spom_draw =
                                     draw.tessellation.enabled();
                                 auto* desired_pipeline = select_model_pipeline(spom_draw, skip_depth_prepass_for_draw, draw);
+                                if (fast_outdoor && desired_pipeline->fast_outdoor)
+                                    desired_pipeline = desired_pipeline->fast_outdoor;
                                 const bool skip_fragment_material =
                                     depth_only && !spom_draw && !alpha_masked &&
                                     desired_pipeline == editor_model_pipeline->opaque;

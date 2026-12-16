@@ -138,9 +138,10 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
                                                     hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
     if (previousGap >= 0.0) return hit;
     const float depthStep = end / float(steps);
-    float depth = 0.0;
     for (int i = 1; i <= steps; ++i) {
-        depth += depthStep;
+        // A zero-height texel at the bottom of a joint needs the exact endpoint.
+        // Repeatedly adding a rounded step can undershoot it and miss the hit.
+        float depth = i == steps ? end : float(i) * depthStep;
         float gap = depth * (1.0 - curvature * depth) - support * surfaceDepthFast(
             uv + uvTravel * depth, mip, inLayer.w, hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
         if (gap >= 0.0) {
