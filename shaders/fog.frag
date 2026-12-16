@@ -38,18 +38,46 @@ layout(push_constant) uniform FogPushConstants
 // Smaller intervals near the eye resolve individual gaps in a nearby canopy.
 float fogShadowLoss(vec3 direction, float viewCos, float start, float marchEnd, ivec2 pixel)
 {
-    float jitter = fract(52.982919 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    const float jitter = fract(52.982919 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    const vec2 shadowInset = 0.5 / vec2(textureSize(sunAtlas, 0));
+    const float baseDensity = fog.colorDensity.a;
+    const float baseHeight = fog.heightDistance.x;
+    const float heightFalloff = fog.heightDistance.y;
+    const float span = marchEnd - start;
     float transmittance = 1.0;
     float shadowed = 0.0;
     float previous = start;
+    int prevCascade = -1;
+    vec4 shadowOrigin = vec4(0.0);
+    vec4 shadowStep = vec4(0.0);
+    vec2 tile = vec2(0.0);
+    float cascadeBias = 0.0;
     for (int i = 1; i <= 20 && previous < marchEnd; ++i) {
-        float u = float(i) / 20.0;
-        float next = mix(start, marchEnd, u * u);
-        float t = mix(previous, next, jitter);
-        vec3 p = frame.cameraPosition.xyz + direction * t;
-        float density = fog.colorDensity.a * exp(-max(p.y - fog.heightDistance.x, 0.0) * fog.heightDistance.y);
-        float transmission = exp(-density * (next - previous));
-        shadowed += transmittance * (1.0 - transmission) * (1.0 - sunlightInMedium(p, t * viewCos));
+        const float u = float(i) * (1.0 / 20.0);
+        const float next = start + span * (u * u);
+        const float t = mix(previous, next, jitter);
+        const float y = frame.cameraPosition.y + direction.y * t;
+        const float density = baseDensity * exp(-max(y - baseHeight, 0.0) * heightFalloff);
+        const float transmission = exp(-density * (next - previous));
+        const float viewDepth = t * viewCos;
+        const int cascade = viewDepth < lighting.shadowSplits.x ? 0
+                          : viewDepth < lighting.shadowSplits.y ? 1
+                          : viewDepth < lighting.shadowSplits.z ? 2 : 3;
+        if (cascade != prevCascade) {
+            shadowOrigin = lighting.shadowMatrices[cascade] * vec4(frame.cameraPosition.xyz, 1.0);
+            shadowStep = lighting.shadowMatrices[cascade] * vec4(direction, 0.0);
+            tile = vec2(cascade & 1, cascade >> 1) * 0.5;
+            cascadeBias = 0.15 * lighting.shadowTexelDepth[cascade];
+            prevCascade = cascade;
+        }
+        const vec4 clip = shadowOrigin + shadowStep * t;
+        const vec3 p = clip.xyz / clip.w;
+        float lit = 1.0;
+        if (p.z > 0.0 && p.z < 1.0 && all(lessThanEqual(abs(p.xy), vec2(1.0)))) {
+            const vec2 shadowUv = clamp(tile + (p.xy + 1.0) * 0.25, tile + shadowInset, tile + 0.5 - shadowInset);
+            lit = textureLod(sunAtlas, vec3(shadowUv, p.z - cascadeBias), 0.0);
+        }
+        shadowed += transmittance * (1.0 - transmission) * (1.0 - lit);
         transmittance *= transmission;
         previous = next;
     }

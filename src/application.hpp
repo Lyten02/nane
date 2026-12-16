@@ -107,6 +107,7 @@ private:
     std::bitset<32> mcp_keys_down_{};
     std::bitset<32> mcp_keys_pressed_{};
     bool running_ = false;
+    bool offscreen_capture_ = false;
     bool fullscreen_ = false;
     bool mouse_captured_ = false;
     bool mouse_left_down_ = false;

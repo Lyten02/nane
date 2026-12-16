@@ -752,6 +752,8 @@ private:
         std::uint8_t lod = 0;
     };
     void push_spom(VkCommandBuffer command, const EditorModelDraw& draw) const;
+    void rebuild_editor_model_draw_orders();
+    [[nodiscard]] bool use_fast_outdoor_lighting() const noexcept;
     [[nodiscard]] GraphicsPipeline* model_geometry_pipeline(
         GraphicsPipeline* ordinary, const EditorModelDraw& draw) const;
     void define_wireframe_pipeline(const VkGraphicsPipelineCreateInfo& source, GraphicsPipeline& ordinary,
@@ -846,7 +848,7 @@ private:
     void destroy_display_mapping_resources() noexcept;
     void record_depth_effect(VkCommandBuffer command_buffer, AntiAliasingFrameResources& resources,
         VkExtent2D extent, GraphicsPipeline* pipeline, std::span<const std::byte> constants, bool sample_color,
-        std::uint32_t vertices = 3, std::uint32_t instances = 1);
+        std::uint32_t vertices = 3, std::uint32_t instances = 1, bool keep_color_attachment = false);
     void record_auto_exposure(
         VkCommandBuffer command_buffer,
         FrameContext& frame,
@@ -868,7 +870,8 @@ private:
         VkCommandBuffer command_buffer,
         FrameContext& frame,
         AntiAliasingFrameResources& resources,
-        VkExtent2D extent);
+        VkExtent2D extent,
+        bool keep_color_attachment = false);
     void read_gpu_timestamps(FrameContext& frame, FrameTimings& timings) const;
     void read_local_light_statistics(FrameContext& frame);
     void complete_screenshot(FrameContext& frame);
@@ -1254,8 +1257,12 @@ private:
     VkImageLayout static_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     std::array<glm::mat4, 4> static_shadow_matrices_{};
     glm::vec3 static_shadow_sun_{};
+    glm::vec3 static_shadow_foliage_camera_{};
+    FoliageAlphaMode static_shadow_foliage_mode_{FoliageAlphaMode::always};
+    float static_shadow_foliage_distance_{100.0F};
     std::uint32_t static_shadow_valid_ = 0;
     std::uint32_t static_shadow_seen_ = 0;
+    std::uint32_t static_shadow_clean_live_mask_ = 0;
     bool static_shadow_copy_ = false;
     bool enable_static_shadows_ = true;
     bool stabilize_shadow_cascades_ = true;
@@ -1453,6 +1460,11 @@ private:
         editor_model_asset_lookup_{};
     std::vector<EditorModelDraw> editor_model_draws_{};
     std::vector<std::uint32_t> transparent_model_draw_indices_{};
+    std::vector<std::uint32_t> shadow_model_draw_order_{};
+    std::vector<std::uint32_t> opaque_model_draw_order_{};
+    std::vector<std::uint32_t> spom_opaque_model_draw_order_{};
+    std::vector<std::uint32_t> masked_model_draw_order_{};
+    std::array<std::vector<std::uint32_t>, 4U> dynamic_shadow_cascade_draws_{};
     std::uint32_t max_skinned_pool_vertices_ = 0U;
     static constexpr std::uint32_t max_skinned_total_bones = 16'384U;
     struct SkinnedNodeSlot {

@@ -1101,6 +1101,11 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
                 }
                 for (std::uint32_t i = node_record_heads_[node]; i != UINT32_MAX;
                      i = node_record_next_[i]) {
+                    const auto group = static_cast<std::uint32_t>(visibility_sources_[i].center.w);
+                    if (group >= 2U && group - 2U < editor_model_draws_.size() &&
+                        (editor_model_draws_[group - 2U].coverage & material_coverage_transparent_mask) != 0U) {
+                        continue;
+                    }
                     const SceneNodeId id = scene_metadata_[i].id;
                     if (!runtime_transforms_.contains(id)) {
                         continue;

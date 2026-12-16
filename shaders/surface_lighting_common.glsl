@@ -53,9 +53,19 @@ uint mixBits(uint value)
     return value;
 }
 
+// Both bits together: keep constant_id 10 aligned with fast_outdoor_lighting_mask in VulkanRenderer.
+layout(constant_id = 10) const uint lightingFeatureMask = 0xFFFFFFFFu;
+const uint kLightFeatureDynamic = 1u;
+const uint kLightFeatureLegacyEnv = 2u;
+const uint kLightFeaturePunctual = 4u;
+const uint kLightFeatureRain = 8u;
+const uint kLightFeatureBakedProbes = 16u;
+const uint kLightFeatureWorkload = 32u;
+const uint kLightFeatureCloudShadow = 64u;
+
 float sunVisibilityAt(vec3 worldPos, vec3 normal, vec3 lightDirection)
 {
-    if (lighting.options.x > 0.5) {
+    if ((lightingFeatureMask & kLightFeatureLegacyEnv) == 0u || lighting.options.x > 0.5) {
         return cascadedVisibility(shadowMap, worldPos, normal, lightDirection);
     }
     const vec4 shadowClip = frame.lightViewProjection * vec4(worldPos, 1.0);
@@ -131,7 +141,8 @@ vec3 sampleEnvironment(
     const vec3 reflectionDirection =
         reflect(-viewDirection, normal);
     // The solar disk is represented by the shadowed direct BRDF, not unoccluded IBL.
-    if (lighting.options.x > 0.5 || lighting.cloudWindShadow.w > 0.5) {
+    if ((lightingFeatureMask & kLightFeatureLegacyEnv) == 0u ||
+        lighting.options.x > 0.5 || lighting.cloudWindShadow.w > 0.5) {
         return mix(
             dynamicSkyBackground(reflectionDirection),
             lighting.skyZenith.rgb * 0.5 + lighting.skyHorizon.rgb * 0.5,
@@ -155,7 +166,8 @@ vec3 sampleEnvironment(
 // Both skin lobes see the same reflection direction and the same sky.
 vec3 skinEnvironmentSpecular(vec3 reflectionDirection, vec2 roughness, vec3 e0, vec3 e1)
 {
-    if (lighting.options.x > 0.5 || lighting.cloudWindShadow.w > 0.5) {
+    if ((lightingFeatureMask & kLightFeatureLegacyEnv) == 0u ||
+        lighting.options.x > 0.5 || lighting.cloudWindShadow.w > 0.5) {
         const vec3 sky = dynamicSkyBackground(reflectionDirection);
         const vec3 averageSky = 0.5 * (lighting.skyZenith.rgb + lighting.skyHorizon.rgb);
         const vec2 weights = roughness * roughness;
@@ -180,7 +192,7 @@ layout(set=2, binding=18, std140) uniform BakedProbes {
 
 bool bakedDiffuse(vec3 position, vec3 normal, out vec3 irradiance)
 {
-    if (baked.dimensions.x == 0u) return false;
+    if ((lightingFeatureMask & kLightFeatureBakedProbes) == 0u || baked.dimensions.x == 0u) return false;
     vec3 local = (baked.worldToLocal * vec4(position, 1)).xyz;
     vec3 uv = (local - baked.minimum.xyz) * baked.inverseExtent.xyz;
     if (any(lessThan(uv, vec3(0))) || any(greaterThan(uv, vec3(1)))) return false;
@@ -213,7 +225,7 @@ vec3 surfaceDiffuseAmbient(vec3 worldPosition, vec3 normal, out float skyVisibil
     }
     vec3 irradiance;
     if (bakedDiffuse(worldPosition, normal, irradiance)) return irradiance;
-    if (lighting.options.x > 0.5) return dynamicSkyHemisphereAmbient(normal);
+    if ((lightingFeatureMask & kLightFeatureLegacyEnv) == 0u || lighting.options.x > 0.5) return dynamicSkyHemisphereAmbient(normal);
     return frame.skyAmbient.rgb * frame.skyAmbient.a;
 }
 
@@ -258,7 +270,8 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         normalize(frame.cameraPosition.xyz - worldPosition);
     float splash = 0.0;
     float wet = 0.0;
-    if ((lighting.rain.y > 0.0 || lighting.rain.x > 0.0) && rainExposed(worldPosition)) {
+    if ((lightingFeatureMask & kLightFeatureRain) != 0u &&
+        (lighting.rain.y > 0.0 || lighting.rain.x > 0.0) && rainExposed(worldPosition)) {
         float facing = smoothstep(-.15,.75,geomNormal.y);
         wet = lighting.rain.y * facing;
         clampedBaseColor *= 1.0-.27*wet*(1.0-materialParameters.x);
@@ -272,9 +285,11 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         normalize(frame.sunDirectionIntensity.xyz);
     const float rawVisibility = frame.sunDirectionIntensity.w > 0.0
         ? sunVisibilityAt(worldPosition, geomNormal, lightDirection) : 0.0;
+    const float cloudVis = (lightingFeatureMask & kLightFeatureCloudShadow) != 0u
+        ? cloudSunVisibility(worldPosition, lightDirection) : 1.0;
     const vec3 directRadiance =
         frame.sunColorSkyYaw.rgb
-        * frame.sunDirectionIntensity.w * cloudSunVisibility(worldPosition, lightDirection);
+        * frame.sunDirectionIntensity.w * cloudVis;
     if (usesSkinLighting(materialModel, subsurfaceProfile, subsurfaceStrength)) {
         const float nDotV = max(dot(normal, viewDirection), 0.0);
         const SkinSurface skin = makeSkinSurface(
@@ -295,10 +310,15 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         lit.specular += skinEnvironmentSpecular(reflection, skin.roughness, e0, e1)
             * (0.5 * horizon * ao * frame.skyAmbient.a * specularVisibility * mix(exposure, 1.0, wet));
         lit.diffuse += (1.0 - 0.5 * (e0 + e1)) * skin.albedo * diffuseAmbient * ao;
-        const PbrLightingComponents local = evaluatePunctualSkin(
-            skin, normal, geomNormal, viewDirection, worldPosition);
-        lit.diffuse += local.diffuse;
-        lit.specular += local.specular + splash * (diffuseAmbient * .36 + directRadiance * .055);
+        if ((lightingFeatureMask & kLightFeaturePunctual) != 0u) {
+            const PbrLightingComponents local = evaluatePunctualSkin(
+                skin, normal, geomNormal, viewDirection, worldPosition);
+            lit.diffuse += local.diffuse;
+            lit.specular += local.specular;
+        }
+        if ((lightingFeatureMask & kLightFeatureRain) != 0u) {
+            lit.specular += splash * (diffuseAmbient * .36 + directRadiance * .055);
+        }
         return lit;
     }
 
@@ -355,19 +375,23 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         materialModel,
         subsurfaceProfile,
         subsurfaceStrength);
-    const PbrLightingComponents punctual = evaluatePunctualLightingSubsurfaceComponents(
-        clampedBaseColor,
-        materialParameters,
-        normal,
-        viewDirection,
-        worldPosition,
-        dielectricF0,
-        materialModel,
-        subsurfaceProfile,
-        subsurfaceStrength);
-    lightingComponents.diffuse += punctual.diffuse;
-    lightingComponents.specular += punctual.specular;
-    lightingComponents.specular += splash * (diffuseAmbient*.36 + directRadiance*.055);
+    if ((lightingFeatureMask & kLightFeaturePunctual) != 0u) {
+        const PbrLightingComponents punctual = evaluatePunctualLightingSubsurfaceComponents(
+            clampedBaseColor,
+            materialParameters,
+            normal,
+            viewDirection,
+            worldPosition,
+            dielectricF0,
+            materialModel,
+            subsurfaceProfile,
+            subsurfaceStrength);
+        lightingComponents.diffuse += punctual.diffuse;
+        lightingComponents.specular += punctual.specular;
+    }
+    if ((lightingFeatureMask & kLightFeatureRain) != 0u) {
+        lightingComponents.specular += splash * (diffuseAmbient*.36 + directRadiance*.055);
+    }
     return lightingComponents;
 }
 
@@ -404,7 +428,8 @@ void applySurfaceWorkloadModulation(
     inout vec3 shadedColor,
     inout PbrLightingComponents lightingComponents)
 {
-    if (pushConstants.workloadElementCount != 0u
+    if ((lightingFeatureMask & kLightFeatureWorkload) != 0u &&
+        pushConstants.workloadElementCount != 0u
         && pushConstants.workloadMix > 0.0)
     {
         const uvec2 pixel = uvec2(gl_FragCoord.xy);

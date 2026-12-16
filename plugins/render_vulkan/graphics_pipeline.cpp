@@ -42,8 +42,8 @@ struct GraphicsPipeline::Definition {
     std::array<VkPipelineShaderStageCreateInfo, 4> stages{};
     struct Constants {
         VkSpecializationInfo info{};
-        std::array<VkSpecializationMapEntry, 3> entries{};
-        std::array<std::byte, 12> data{};
+        std::array<VkSpecializationMapEntry, 4> entries{};
+        std::array<std::byte, 16> data{};
     };
     std::array<Constants, 4> constants{};
 

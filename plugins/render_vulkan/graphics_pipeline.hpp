@@ -36,6 +36,7 @@ public:
     GraphicsPipeline* skin{};
     GraphicsPipeline* covered_standard{};
     GraphicsPipeline* foliage{};
+    GraphicsPipeline* fast_outdoor{};
 
 private:
     struct Definition;

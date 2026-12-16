@@ -487,7 +487,7 @@ bool VulkanRenderer::poll_assets() {
         }
     }
     if (changed) {
-        static_shadow_valid_ = 0;
+        static_shadow_valid_ = static_shadow_clean_live_mask_ = 0;
         editor_scene_revision_ = 0;
         packet_document_revision_ = 0;
         shadow_dirty_ = true;

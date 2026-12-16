@@ -61,7 +61,7 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
                 if (draw.static_caster) {
                     draw.static_caster = false;
                     moving_shadow_casters_ = true;
-                    static_shadow_valid_ = 0;
+                    static_shadow_valid_ = static_shadow_clean_live_mask_ = 0;
                 }
             }
         }
@@ -85,7 +85,7 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
     if (settings.foliage_alpha.mode != previous_alpha.mode ||
         (settings.foliage_alpha.mode == FoliageAlphaMode::distance && settings.foliage_alpha.distance_m != previous_alpha.distance_m))
         invalidate_temporal_history();
-    static_shadow_valid_ = 0;
+    static_shadow_valid_ = static_shadow_clean_live_mask_ = 0;
     visibility_settings_ = settings;
     hiz_valid_ = false;
     packet_document_revision_ = 0;

@@ -122,6 +122,21 @@ void main() {
 #endif
     vec2 uv = pixel * lighting.clusterViewport.zw;
     float depth = texelFetch(sceneDepth, ivec2(pixel), 0).r;
+    if (depth > 0.0 && frame.cameraPosition.y < lighting.cloudVariation.z) {
+        const vec4 clipPos = vec4(uv * 2.0 - 1.0, depth, 1.0);
+        const float worldW = dot(vec4(frame.inverseViewProjection[0].w, frame.inverseViewProjection[1].w,
+                                      frame.inverseViewProjection[2].w, frame.inverseViewProjection[3].w), clipPos);
+        const float worldY = dot(vec4(frame.inverseViewProjection[0].y, frame.inverseViewProjection[1].y,
+                                      frame.inverseViewProjection[2].y, frame.inverseViewProjection[3].y), clipPos);
+        if (worldW > 1.0e-6 && worldY < lighting.cloudVariation.z * worldW) {
+#ifdef NANE_CLOUD_TRACE
+            outColor = vec4(0.0, 0.0, 0.0, -1.0);
+            return;
+#else
+            discard;
+#endif
+        }
+    }
     vec4 world = frame.inverseViewProjection * vec4(uv * 2.0 - 1.0, depth, 1.0);
     vec3 toSurface = world.xyz - frame.cameraPosition.xyz * world.w;
     vec3 ray = normalize(toSurface);

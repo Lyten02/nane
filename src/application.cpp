@@ -124,13 +124,16 @@ void Application::initialize(const CliOptions& options) {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fatal(SDL_GetError());
     }
+    const char* const offscreen_env = SDL_getenv("NANE_OFFSCREEN_CAPTURE");
+    offscreen_capture_ = offscreen_env != nullptr && std::string_view(offscreen_env) == "1";
+    const SDL_WindowFlags window_flags = offscreen_capture_
+        ? (Renderer::window_flags() | SDL_WINDOW_HIDDEN)
+        : (Renderer::window_flags() | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     window_.reset(SDL_CreateWindow(
         "nane",
         static_cast<int>(options.width),
         static_cast<int>(options.height),
-        Renderer::window_flags() |
-            SDL_WINDOW_RESIZABLE |
-            SDL_WINDOW_HIGH_PIXEL_DENSITY));
+        window_flags));
     if (!window_) {
         fatal(SDL_GetError());
     }
@@ -537,11 +540,17 @@ void Application::bind_game_ui_callbacks() noexcept {
             if (wanted.bloom != current.bloom && !renderer.set_bloom_enabled(wanted.bloom)) return false;
             if (wanted.vsync != current.vsync) renderer.set_vsync(wanted.vsync);
             if (wanted.fullscreen != current.fullscreen) {
+                if (app.offscreen_capture_) {
+                    return false;
+                }
                 if (!SDL_SetWindowFullscreen(app.window_.get(), wanted.fullscreen)) return false;
                 app.fullscreen_ = wanted.fullscreen;
                 SDL_SyncWindow(app.window_.get());
             }
             if (!wanted.fullscreen && wanted.window_size != glm::ivec2(0) && wanted.window_size != current.window_size) {
+                if (app.offscreen_capture_) {
+                    return false;
+                }
                 if (!SDL_SetWindowSize(app.window_.get(), wanted.window_size.x, wanted.window_size.y)) return false;
                 SDL_SyncWindow(app.window_.get());
             }
@@ -600,7 +609,7 @@ void Application::bind_game_ui_callbacks() noexcept {
         },
         .set_fullscreen = [](void* const ud, const bool enabled) noexcept {
             auto* const self = static_cast<Application*>(ud);
-            if (!self->window_ || self->fullscreen_ == enabled) {
+            if (!self->window_ || self->offscreen_capture_ || self->fullscreen_ == enabled) {
                 return;
             }
             if (SDL_SetWindowFullscreen(self->window_.get(), enabled)) {
@@ -1204,6 +1213,9 @@ void Application::handle_key_action(
         renderer_.reset_metrics();
         break;
     case McpInputKey::f:
+        if (offscreen_capture_) {
+            break;
+        }
         fullscreen_ = !fullscreen_;
         if (!SDL_SetWindowFullscreen(window_.get(), fullscreen_)) {
             std::cerr << "Unable to toggle fullscreen: " << SDL_GetError() << '\n';

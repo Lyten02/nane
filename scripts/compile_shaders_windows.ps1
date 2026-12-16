@@ -32,6 +32,7 @@ function Resolve-VulkanTool {
 }
 
 $glslang = Resolve-VulkanTool "glslangValidator.exe"
+$spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
@@ -57,6 +58,13 @@ function Compile-Shader {
     & $glslang @arguments
     if ($LASTEXITCODE -ne 0) {
         throw "glslangValidator failed for $Source"
+    }
+    if ($spirvOpt -and ($Source -like 'editor_model*.frag' -or
+            $Source -in @('spom_depth.frag', 'subsurface_blur.frag'))) {
+        & $spirvOpt -O $outputPath -o $outputPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "spirv-opt failed for $Output"
+        }
     }
     if ($spirvVal) {
         & $spirvVal --target-env vulkan1.3 $outputPath

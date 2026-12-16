@@ -14,15 +14,24 @@ struct SpomHit {
 #endif
 };
 
-float surfaceDepth(vec2 uv, float mip, float side)
+float surfaceDepthFast(vec2 uv, float mip, float side, bool hasBorderFade,
+                       vec2 uvMin, vec2 uvMax, vec2 invUvSize, float topAnchor)
 {
     float height = textureLod(heightMap, uv, mip).r;
-    if (pushConstants.filtering.z > 0.0) {
-        vec2 size = max(pushConstants.uvBounds.zw - pushConstants.uvBounds.xy, vec2(1e-6));
-        vec2 border = min(uv - pushConstants.uvBounds.xy, pushConstants.uvBounds.zw - uv) / size;
-        height = mix(pushConstants.relief.y, height, smoothstep(0.0, pushConstants.filtering.z, min(border.x, border.y)));
+    if (hasBorderFade) {
+        vec2 border = min(uv - uvMin, uvMax - uv) * invUvSize;
+        height = mix(topAnchor, height, smoothstep(0.0, pushConstants.filtering.z, min(border.x, border.y)));
     }
     return side > 0.0 ? 1.0 - height : height;
+}
+
+float surfaceDepth(vec2 uv, float mip, float side)
+{
+    const vec2 uvMin = pushConstants.uvBounds.xy;
+    const vec2 uvMax = pushConstants.uvBounds.zw;
+    const vec2 invUvSize = 1.0 / max(uvMax - uvMin, vec2(1e-6));
+    return surfaceDepthFast(uv, mip, side, pushConstants.filtering.z > 0.0,
+                            uvMin, uvMax, invUvSize, pushConstants.relief.y);
 }
 
 SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
@@ -110,25 +119,37 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
 #else
     const float subpixel = 0.25;
 #endif
+    const bool hasBorderFade = pushConstants.filtering.z > 0.0;
+    const vec2 uvMin = pushConstants.uvBounds.xy;
+    const vec2 uvMax = pushConstants.uvBounds.zw;
+    const vec2 invUvSize = 1.0 / max(uvMax - uvMin, vec2(1e-6));
+    const float topAnchor = pushConstants.relief.y;
     if (steps == 1 && dot(pixels, pixels) < subpixel * subpixel &&
         end >= 1.0 && curvature < 1e-4) {
-        hit.depth = surfaceDepth(uv + uvTravel * 0.5, mip, inLayer.w);
+        hit.depth = surfaceDepthFast(uv + uvTravel * 0.5, mip, inLayer.w,
+                                     hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
         hit.uv += uvTravel * hit.depth;
         hit.world += ray * hit.depth;
         hit.pixelOffset = pixels * hit.depth;
         return hit;
     }
-    float previous = 0.0, previousGap = -support * surfaceDepth(uv, mip, inLayer.w);
+    float previous = 0.0;
+    float previousGap = -support * surfaceDepthFast(uv, mip, inLayer.w,
+                                                    hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
     if (previousGap >= 0.0) return hit;
+    const float depthStep = end / float(steps);
+    float depth = 0.0;
     for (int i = 1; i <= steps; ++i) {
-        float depth = end * (float(i) / float(steps));
-        float gap = depth * (1.0 - curvature * depth) - support * surfaceDepth(uv + uvTravel * depth, mip, inLayer.w);
+        depth += depthStep;
+        float gap = depth * (1.0 - curvature * depth) - support * surfaceDepthFast(
+            uv + uvTravel * depth, mip, inLayer.w, hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
         if (gap >= 0.0) {
             // Refine the first crossing, never a later brick behind it.
             float lo = previous, hi = depth;
             for (int j = 0; j < 3 && steps > 1; ++j) {
                 float mid = (lo + hi) * 0.5;
-                float g = mid * (1.0 - curvature * mid) - support * surfaceDepth(uv + uvTravel * mid, mip, inLayer.w);
+                float g = mid * (1.0 - curvature * mid) - support * surfaceDepthFast(
+                    uv + uvTravel * mid, mip, inLayer.w, hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
                 if (g >= 0.0) { hi = mid; gap = g; } else { lo = mid; previousGap = g; }
             }
             hit.depth = mix(lo, hi, clamp(-previousGap / max(gap - previousGap, 1e-8), 0.0, 1.0));

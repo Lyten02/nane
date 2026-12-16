@@ -6,7 +6,7 @@
 #endif
 #define NANE_TIDAL_SURFACES 1
 #define NANE_FOLIAGE_ALPHA_DISTANCE 1
-#if !defined(NANE_OPAQUE_EARLY_Z) && !defined(NANE_TRANSPARENT_PASS) && !defined(NANE_SPOM)
+#if !defined(NANE_OPAQUE_EARLY_Z) && !defined(NANE_TRANSPARENT_PASS)
 #define NANE_COVERAGE_CLASS
 #endif
 #include "surface_lighting_common.glsl"
@@ -214,7 +214,7 @@ void main()
     // The opaque landscape and emission paths are mutually exclusive. Binding 4
     // holds the detail tile. Binding 5 holds U repeats, fade start/end and V repeats.
     const uint landscapeDetailBit = 128u;
-    if (opaqueSkinClass != skinOpaqueClass && (pushConstants.padding & landscapeDetailBit) != 0u) {
+    if (opaqueSkinClass == 0u && (pushConstants.padding & landscapeDetailBit) != 0u) {
         vec2 dx = dFdx(inUv);
         vec2 dy = dFdy(inUv);
 #ifndef NANE_OPAQUE_EARLY_Z
@@ -297,7 +297,7 @@ void main()
     if (usesSkinLighting(model, profile, inSubsurfaceStrength)) {
         skinCurvature = skinMeshCurvature(geomNormal, dWorldDx, dWorldDy);
     }
-    const bool litImpostor = (pushConstants.padding & 16384u) != 0u;
+    const bool litImpostor = opaqueSkinClass == 0u && (pushConstants.padding & 16384u) != 0u;
     vec3 lightingPosition = inWorldPosition;
 #ifdef NANE_SPOM
 #ifdef NANE_SPOM_RESOLVE
@@ -425,7 +425,7 @@ void main()
             inMaterialParameters.y * sampledMetallicRoughness.g,
             inMaterialParameters.z * ((pushConstants.padding & 4u) != 0u
                 ? sampledMetallicRoughness.r : 1.0));
-        if (opaqueSkinClass != skinOpaqueClass && (pushConstants.padding & 256u) != 0u) {
+        if (opaqueSkinClass == 0u && (pushConstants.padding & 256u) != 0u) {
             float wet = wetSand(inWorldPosition, frame.oceanParameters.x);
             clampedBaseColor *= mix(vec3(1),vec3(.32,.39,.43),wet);
             surfaceMaterialParameters.y = mix(surfaceMaterialParameters.y,.15,wet);
