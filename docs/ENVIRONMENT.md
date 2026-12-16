@@ -19,7 +19,7 @@ Dynamic lighting evaluates a sky and ground hemisphere for each surface normal. 
 
 With voxel GI off, surfaces outside baked probe volumes use this open-air estimate. It has no information about nearby walls or roofs. With voxel GI on, the renderer weights the sky by directional visibility and adds reflected radiance. Each probe reuses its six directional samples to estimate additional diffuse bounces, including partial sky openings in narrow streets. `gi_strength` scales the combined indirect light, so zero strength and disabling voxel GI yield different results.
 
-To reduce leaks through roofs, each probe checks up to 16 cells overhead and tests the width of the first solid layer seen from above. Broad cover reduces the sky contribution to the upper and side lobes, including the visibility used for reflections. This is an approximation. Tall ceilings beyond the search range, sloped roofs and dense foliage can still give incorrect coverage.
+To reduce light leaks, each probe checks up to 16 cells overhead and tests the width of the first solid layer seen from above. Under broad cover it also checks eight paths leading sideways and then up, using the first reduced mip of the radiance volume. Open sides of an arcade or gaps in a canopy relax the extra roof occlusion while the traced cones still determine visibility. Enclosed areas retain the roof correction for diffuse lighting and reflections. The finite search can miss narrow openings, sloped roofs or ceilings beyond the probe halo.
 
 ### Voxel GI distance
 

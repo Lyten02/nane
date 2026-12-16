@@ -59,6 +59,42 @@ float roofCoverage(vec3 uv) {
     return 0.0;
 }
 
+// A roof alone cannot distinguish a closed room from an arcade. Test for
+// a route out to the side and then up to the sky. At mip 1 a one-cell
+// opaque sheet covers half a texel. Use the peak coverage along each path
+// so scattered leaves do not accumulate into a solid wall.
+float sideOpening(ivec3 probe, ivec3 dir) {
+    // The probe is centered on a mip-1 texel. Seven steps in either
+    // direction stay inside the eight-texel halo, including diagonals.
+    ivec3 start = probe + ivec3(0, 1, 0);
+    float cover = 0.0;
+    for (int i = 1; i <= 7; ++i) {
+        cover = max(cover, texelFetch(radiance, start + i * dir, 1).a);
+    }
+    if (cover >= 0.5) return 0.0;
+    ivec3 edge = probe + 7 * dir;
+    for (int i = 2; i <= 7; ++i) {
+        cover = max(cover, texelFetch(radiance, edge + ivec3(0, i, 0), 1).a);
+    }
+    return 1.0 - smoothstep(0.0, 0.5, cover);
+}
+
+float enclosureMask(vec3 uv, ivec3 probe) {
+    float roof = roofCoverage(uv);
+    if (roof <= 0.0) return 0.0;
+    const ivec3 directions[8] = ivec3[8](
+        ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1), ivec3(0, 0, -1),
+        ivec3(1, 0, 1), ivec3(-1, 0, 1), ivec3(1, 0, -1), ivec3(-1, 0, -1));
+    // A full opening or several partial gaps release the extra roof mask.
+    // The original cone visibility still limits how much light gets in.
+    float blocked = 1.0;
+    for (int i = 0; i < 8; ++i) {
+        blocked -= sideOpening(probe, directions[i]);
+        if (blocked <= 0.0) return 0.0;
+    }
+    return roof * blocked;
+}
+
 vec4 diffuseProbe(vec4 cones, vec3 scattered) {
     vec4 lobe = cones * 0.2;
     // Only the solid angle occupied by local geometry can return another
@@ -70,7 +106,8 @@ vec4 diffuseProbe(vec4 cones, vec3 scattered) {
 void main() {
     int size = imageSize(probes).y;
     ivec3 p = ivec3(gl_GlobalInvocationID);
-    vec3 uv = (vec3(p) * 2.0 + 17.0) / 96.0;
+    ivec3 probe = p + ivec3(8);
+    vec3 uv = (vec3(probe) + 0.5) / 48.0;
     const vec3 x = vec3(1, 0, 0), y = vec3(0, 1, 0), z = vec3(0, 0, 1);
     vec4 px = traceCone(uv, x), nx = traceCone(uv, -x);
     vec4 py = traceCone(uv, y), ny = traceCone(uv, -y);
@@ -90,11 +127,11 @@ void main() {
     // redistribute the lost fraction so an unobstructed roof gets no extra sky.
     float enclosure = 1.0 - opening;
     float recovery = (skylight - opening) * enclosure * enclosure;
-    float roof = roofCoverage(uv);
+    float roof = enclosureMask(uv, probe);
     vec3 field = mean.rgb + dynamicSkyHemisphereAmbient(x) * (0.62 * recovery * (1.0 - roof));
     float retained = reflectance * (1.0 - mean.a);
     vec3 scattered = field * (retained / (1.0 - retained));
-    // Under broad overhead cover only the lateral openings admit sky.
+    // Suppress filtered sky leakage where both roof and sides block it.
     py.a *= 1.0 - roof;
     px.a *= 1.0 - 0.75 * roof;
     nx.a *= 1.0 - 0.75 * roof;

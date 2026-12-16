@@ -565,6 +565,11 @@ for ($startup = 1; $startup -le $Startups; ++$startup) {
             if($openLight -le $closedLight*1.15 -or $openLight -le $noGiLight*1.15 -or $nightLight -ge $closedLight*.2) {
                 throw 'The shaded receiver did not respond to GI, the roof opening, or night.'
             }
+            # The fixture has three walls. With the roof in place the open
+            # front must still supply substantial indirect daylight.
+            if($closedLight -lt $openLight*.40) {
+                throw "Roof suppressed side lighting on the receiver (covered $closedLight, open $openLight)."
+            }
             if($noGiNight -ge $noGiLight*.2 -or $zeroStrength -ge $noGiLight) {
                 throw 'The diffuse fallback must follow daylight and remain distinct from zero GI strength.'
             }
