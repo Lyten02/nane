@@ -93,10 +93,10 @@ struct alignas(16) LightingUniforms {
     glm::vec4 sun_color{};
     glm::vec4 sky_zenith{};
     glm::vec4 sky_horizon{};
-    glm::vec4 volume_origin_cell{};
+    glm::vec4 volume_origin_cell{}; // Grid selected for the shared relight pass.
     // dynamic, GI enabled/ready, strength, exposure
     glm::vec4 options{};
-    glm::vec4 volume_parameters{}; // world extent, voxel resolution, bank 0, fully published
+    glm::vec4 volume_parameters{}; // Camera position and GI cutoff in metres.
     // x: active point/spot light count. Remaining lanes are reserved for the
     // clustered-lighting backend without changing the scene light ABI.
     glm::uvec4 local_light_counts{};
@@ -124,6 +124,7 @@ struct alignas(16) LightingUniforms {
     glm::vec4 snowfall{}; // intensity, blizzard strength, horizontal wind direction X/Z
     MoonUniforms moon{};
     StarSkyUniforms stars{};
+    std::array<glm::vec4, gi_cascade_count> gi_grids{}; // Probe origin and cell size, zero until published.
 };
 static_assert(offsetof(LightingUniforms, snow_motion) == 1872);
 static_assert(offsetof(LightingUniforms, gi_focus) == 1072);
@@ -131,7 +132,8 @@ static_assert(offsetof(LightingUniforms, sky_occluder_info) == 1088);
 static_assert(offsetof(LightingUniforms, sky_occluder_rows) == 1104);
 static_assert(offsetof(LightingUniforms, moon) == 1904);
 static_assert(offsetof(LightingUniforms, stars) == 1968);
-static_assert(sizeof(LightingUniforms) == 2016);
+static_assert(offsetof(LightingUniforms, gi_grids) == 2016);
+static_assert(gi_cascade_count == 5 && sizeof(LightingUniforms) == 2096);
 static_assert(sizeof(GiTriangle) == 48);
 [[nodiscard]] glm::vec3 fog_illumination(const LightingUniforms& lighting) noexcept;
 struct LightingStatistics {
@@ -139,6 +141,7 @@ struct LightingStatistics {
     std::uint32_t last_shadow_mask = 0;
     std::uint64_t geometry_updates = 0, radiance_updates = 0;
     std::uint64_t cloud_density_bakes = 0, cloud_shadow_bakes = 0;
+    std::uint32_t ready_cascades = 0;
     std::uint32_t pending_bricks = 0, processed_triangles = 0;
     double oldest_geometry_ms = 0.0;
     std::uint64_t mesh_bytes = 0;
@@ -150,7 +153,14 @@ class DirtyVoxelBricks {
     [[nodiscard]] std::uint32_t storage_offset() const noexcept {
         return offset_.x | (offset_.y << 7U) | (offset_.z << 14U);
     }
+    // Ignore a surface only if its entire diameter fits inside half a cell.
+    // Geometry collection and both ends of a move must use the same rule.
+    [[nodiscard]] bool resolves(const Bounds& b) const noexcept {
+        return glm::dot(b.extent, b.extent) >= 0.0625F * cell_ * cell_;
+    }
     void mark(const Bounds &bounds) noexcept;
+    // Revisit any parent cells that were derived from a previous child snapshot.
+    void propagate_to(DirtyVoxelBricks &parent) const noexcept;
     [[nodiscard]] bool intersects_dirty(const Bounds &bounds) const noexcept;
     void mark_all() noexcept { rows_.fill(0xffffU); count_ = gi_brick_count; }
     [[nodiscard]] std::array<std::uint32_t, gi_brick_count> take() noexcept;
@@ -166,6 +176,15 @@ class DirtyVoxelBricks {
     std::array<std::uint16_t, gi_bricks_axis * gi_bricks_axis> rows_{};
     std::size_t count_ = 0;
 };
+// One finer 128-cubed resident grid fits in 64 cubed cells of its parent.
+// The sentinel is outside every valid cell and disables reuse after a teleport.
+struct VoxelOverlap {
+    glm::uvec3 first{gi_geometry_resolution};
+    std::uint32_t offset = 0;
+    [[nodiscard]] bool contains(const Bounds &bounds, const DirtyVoxelBricks &parent) const noexcept;
+};
+[[nodiscard]] VoxelOverlap voxel_overlap(const DirtyVoxelBricks &parent, glm::vec4 child_grid,
+                                         std::uint32_t child_offset) noexcept;
 // Stable source identity includes generation and mesh range, never visible draw order.
 struct VoxelSurface {
     SceneNodeId id{};
@@ -173,6 +192,7 @@ struct VoxelSurface {
     TransformRows transform{};
     Bounds local_bounds{};
     glm::vec4 color{1};
+    std::uint32_t coarse_count = 0; // Optional reduced triangles immediately following the full range.
     [[nodiscard]] Bounds world_bounds() const noexcept {
         return transform_bounds(local_bounds, transform.x, transform.y, transform.z);
     }
@@ -182,8 +202,9 @@ class VoxelSceneTracker {
     void reserve();
     void begin_snapshot() noexcept { next_.clear(); }
     void append(VoxelSurface surface);
-    void finish_snapshot(DirtyVoxelBricks &dirty);
-    void set_transform(SceneNodeId id, TransformRows transform, DirtyVoxelBricks &dirty) noexcept;
+    void finish_snapshot(std::span<DirtyVoxelBricks> grids);
+    void set_transform(SceneNodeId id, TransformRows transform, std::span<DirtyVoxelBricks> grids) noexcept;
+    [[nodiscard]] float coverage_radius(glm::vec3 focus) const noexcept;
     [[nodiscard]] std::span<const VoxelSurface> surfaces() const noexcept { return current_; }
     [[nodiscard]] std::span<const Bounds> world_bounds() const noexcept { return world_bounds_; }
     [[nodiscard]] glm::vec3 grid_center(glm::vec3 eye, float cell) const noexcept;

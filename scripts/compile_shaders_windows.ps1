@@ -107,6 +107,12 @@ Compile-Shader -Source 'spom.vert' -Output 'spom_aa.vert.spv' -ExtraArguments @(
 Compile-Shader -Source 'spom.vert' -Output 'spom_depth.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1')
 Compile-Shader -Source 'spom.vert' -Output 'spom_shadow.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1','-DNANE_SPOM_SHADOW=1')
 Compile-Shader -Source 'spom_depth.frag' -Output 'spom_shadow.frag.spv' -ExtraArguments @('-DNANE_SPOM_SHADOW=1')
+Compile-Shader -Source 'spom_depth.frag' -Output 'spom_visibility.frag.spv' -ExtraArguments @('-DNANE_SPOM_VISIBILITY=1')
+foreach ($stem in @('editor_model','editor_model_aa')) {
+    $resolve = @('-DNANE_SPOM=1','-DNANE_SPOM_RESOLVE=1')
+    Compile-Shader -Source "$stem.frag" -Output "resolve_spom_$stem.frag.spv" -ExtraArguments $resolve
+    Compile-Shader -Source "$stem.frag" -Output "resolve_spom_${stem}_sss.frag.spv" -ExtraArguments ($resolve + '-DNANE_SSS_OUTPUT=1')
+}
 foreach ($source in @('editor_model.frag','editor_model_aa.frag','editor_model_transparent.frag',
                        'editor_model_aa_transparent.frag','editor_model_wboit.frag')) {
     Compile-Shader -Source $source -Output ("spom_" + $source + ".spv") -ExtraArguments @('-DNANE_SPOM=1')

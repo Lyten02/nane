@@ -524,7 +524,12 @@ for ($startup = 1; $startup -le $Startups; ++$startup) {
             CaptureLighting 'open-noon'
             $null=Tool 'lighting.set' @{hour=12;cycle=$false;gi=$false}
             CaptureLighting 'open-no-gi'
-            $null=Tool 'lighting.set' @{hour=12;cycle=$false;gi=$true}
+            $null=Tool 'lighting.set' @{hour=0;cycle=$false;gi=$false}
+            CaptureLighting 'open-no-gi-night'
+            $null=Tool 'lighting.set' @{hour=12;cycle=$false;gi=$true;gi_strength=0}
+            $null=Settled
+            CaptureLighting 'open-zero-strength'
+            $null=Tool 'lighting.set' @{hour=12;cycle=$false;gi=$true;gi_strength=$first.gi_strength}
             $null=Tool 'test.set_roof' @{enabled=$true}
             $restored=Settled
             if ($restored.geometry_updates -le $opened.geometry_updates) {throw 'Roof restoration did not invalidate GI.'}
@@ -554,11 +559,17 @@ for ($startup = 1; $startup -le $Startups; ++$startup) {
             $openLight=ReceiverLuminance 'open-noon'
             $closedLight=ReceiverLuminance 'closed-noon'
             $noGiLight=ReceiverLuminance 'open-no-gi'
+            $noGiNight=ReceiverLuminance 'open-no-gi-night'
+            $zeroStrength=ReceiverLuminance 'open-zero-strength'
             $nightLight=ReceiverLuminance 'closed-night'
             if($openLight -le $closedLight*1.15 -or $openLight -le $noGiLight*1.15 -or $nightLight -ge $closedLight*.2) {
                 throw 'The shaded receiver did not respond to GI, the roof opening, or night.'
             }
-            [pscustomobject]@{open=$openLight;closed=$closedLight;no_gi=$noGiLight;night=$nightLight;restoration_identical=$true} |
+            if($noGiNight -ge $noGiLight*.2 -or $zeroStrength -ge $noGiLight) {
+                throw 'The diffuse fallback must follow daylight and remain distinct from zero GI strength.'
+            }
+            [pscustomobject]@{open=$openLight;closed=$closedLight;no_gi=$noGiLight;night=$nightLight;
+                no_gi_night=$noGiNight;zero_strength=$zeroStrength;restoration_identical=$true} |
                 ConvertTo-Json | Set-Content (Join-Path $outputDirectory "$startup-image-check.json")
             $eyeBefore = (Tool 'debug.get_state').structuredContent.camera.position
             $null=Tool 'input.key' @{key='shift';action='down'}

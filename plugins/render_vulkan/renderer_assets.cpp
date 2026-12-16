@@ -256,7 +256,7 @@ void VulkanRenderer::preload_editor_models_batch(
             std::uint64_t model_gi_tris = 0U;
             if (gi_provisioned_) {
                 for (const CookedModelSubmesh &submesh : model.submeshes) {
-                    const std::uint64_t tris = submesh.index_count / 3U;
+                    const std::uint64_t tris = submesh.index_count / 3U + gi_coarse_indices(model, submesh) / 3U;
                     if (tris == 0U) {
                         continue;
                     }
@@ -487,6 +487,7 @@ bool VulkanRenderer::poll_assets() {
         }
     }
     if (changed) {
+        static_shadow_valid_ = 0;
         editor_scene_revision_ = 0;
         packet_document_revision_ = 0;
         shadow_dirty_ = true;

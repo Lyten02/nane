@@ -8,7 +8,6 @@ layout(set=0,binding=3,std430) readonly buffer Triangles {Triangle triangles[];}
 struct Job {vec4 row0;vec4 row1;vec4 row2;vec4 color;uvec4 range;};
 layout(set=0,binding=4,std430) readonly buffer Jobs {Job jobs[];};
 layout(set=0,binding=5,std430) readonly buffer Dirty {uint dirty[];};
-const uint stagingBase = 128u*128u*128u;
 bool dirtyCell(ivec3 p) {ivec3 b=p/8;return dirty[b.x+16*(b.y+16*b.z)]!=0;}
 vec3 transformPoint(Job job,vec3 p) {vec4 v=vec4(p,1);return vec3(dot(job.row0,v),dot(job.row1,v),dot(job.row2,v));}
 bool separates(vec3 axis,vec3 a,vec3 b,vec3 c) {
@@ -37,6 +36,17 @@ uint packSurface(vec3 normal,vec4 color) {
     uint coverage=uint(round(clamp(color.a,0,1)*31));
     return coverage==0u ? 0u : (coverage<<27)|(n.y<<21)|(n.x<<15)|(rgb.z<<10)|(rgb.y<<5)|rgb.x;
 }
+// Use the same winner as atomicMax on the original triangles. Reuse geometry
+// only, since radiance and cone footprints depend on the parent cell size.
+uint reduceChild(ivec3 first) {
+    uint base = work.cascade * (128u * 128u * 128u);
+    uint packed = 0u;
+    for (int i = 0; i < 8; ++i) {
+        ivec3 d = ivec3(i, i >> 1, i >> 2) & 1;
+        packed = max(packed, voxels[base + ringIndex(first + d, work.child.w)]);
+    }
+    return packed;
+}
 void main() {
     uint invocation=gl_GlobalInvocationID.x;
     if(work.batch.x==0 || work.batch.x==2) {
@@ -45,9 +55,15 @@ void main() {
         uint lane=gl_LocalInvocationIndex;
         ivec3 p=8*ivec3(brick%16,(brick/16)%16,brick/256)+ivec3(lane%8,lane/8,0);
         for(int z=0;z<8;++z) {
-            uint slot=voxelIndex(p+ivec3(0,0,z));
-            if(work.batch.x==0) voxels[stagingBase+slot]=0;
-            else voxels[slot]=voxels[stagingBase+slot];
+            ivec3 cell = p + ivec3(0,0,z);
+            uint slot = voxelIndex(cell);
+            if (work.batch.x == 0) {
+                voxels[slot] = 0;
+            } else {
+                uvec3 local = uvec3(cell) - work.child.xyz;
+                uint packed = all(lessThan(local, uvec3(64))) ? reduceChild(ivec3(local) * 2) : voxels[slot];
+                voxels[residentBase() + slot] = packed;
+            }
         }
         return;
     }
@@ -83,7 +99,7 @@ void main() {
         int begin=max(first[axis],int(floor(z))-2),end=min(last[axis],int(floor(z))+2);
         for(int depth=begin;depth<=end;++depth) {
             ivec3 p;p[u]=x;p[v]=y;p[axis]=depth;
-            if(dirtyCell(p) && overlaps(a,b,c,vec3(p)+0.5)) atomicMax(voxels[stagingBase+voxelIndex(p)],surface);
+            if(dirtyCell(p) && overlaps(a,b,c,vec3(p)+0.5)) atomicMax(voxels[voxelIndex(p)],surface);
         }
     }
 }

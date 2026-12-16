@@ -691,7 +691,7 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
         if (argument.name == "--lighting" || argument.name == "--gi" ||
             argument.name == "--day-cycle" || argument.name == "--time-of-day" ||
             argument.name == "--day-length" || argument.name == "--gi-extent" ||
-            argument.name == "--gi-strength" || argument.name == "--gi-update-hz" ||
+            argument.name == "--gi-distance" || argument.name == "--gi-strength" || argument.name == "--gi-update-hz" ||
             argument.name == "--gi-triangle-budget" || argument.name == "--shadow-resolution") {
             if (!take_value(argument, index, argc, argv, value, result.error))
                 return result;
@@ -734,6 +734,10 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
                     valid = valid && number >= 16 && number <= 256;
                     overrides.gi_extent = true;
                     s.gi_extent = static_cast<float>(number);
+                } else if (argument.name == "--gi-distance") {
+                    valid = valid && number <= gi_max_distance;
+                    overrides.gi_distance = true;
+                    s.gi_distance = static_cast<float>(number);
                 } else if (argument.name == "--gi-strength") {
                     valid = valid && number <= 4;
                     overrides.gi_strength = true;
@@ -1146,6 +1150,7 @@ LightingSettings resolve_scene_lighting(
     if (options.lighting_overrides.hour) result.hour = options.lighting.hour;
     if (options.lighting_overrides.day_seconds) result.day_seconds = options.lighting.day_seconds;
     if (options.lighting_overrides.gi_extent) result.gi_extent = options.lighting.gi_extent;
+    if (options.lighting_overrides.gi_distance) result.gi_distance = options.lighting.gi_distance;
     if (options.lighting_overrides.gi_strength) result.gi_strength = options.lighting.gi_strength;
     if (options.lighting_overrides.triangle_budget) result.triangle_budget = options.lighting.triangle_budget;
     if (options.lighting_overrides.gi_update_hz) result.gi_update_hz = options.lighting.gi_update_hz;
@@ -1318,7 +1323,8 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --time-of-day 0..24         Initial hour (14)\n"
                   "  --day-cycle on|off          Advance time (on)\n"
                   "  --day-length SECONDS        Full day duration (600)\n"
-                  "  --gi-extent 16..256         Volume width in world units (64)\n"
+                  "  --gi-extent 16..256         Near voxel grid width in metres (64)\n"
+                  "  --gi-distance 0..1536       GI range in metres (0 = auto, up to 6x grid width)\n"
                   "  --gi-update-hz 1..120       Motion GI/relight frequency (30)\n"
                   "  --gi-triangle-budget N      Geometry work per frame (65536)\n"
                   "  F6                      Cycle off/SMAA/FSR 3 anti-aliasing\n"

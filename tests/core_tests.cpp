@@ -2562,7 +2562,7 @@ int main(int argc, char** argv) {
                "explicit default CLI Z still overrides authored pose");
         source_scene.lighting = nane::LightingSettings{
             .cycle = false, .cascade_cache = true, .hour = 17.2,
-            .shadow_depth = nane::ShadowDepthFormat::d16, .sky_intensity = 3.0F};
+            .shadow_depth = nane::ShadowDepthFormat::d16, .sky_intensity = 3.0F, .gi_distance = 135.5F};
         nane::BakedProbeVolume probes;
         probes.enabled = false;
         probes.anchor = *source_scene.uuid(camera_parent);
@@ -2584,6 +2584,7 @@ int main(int argc, char** argv) {
         probes.samples.pop_back();
         expect(!probes.valid(), "incomplete probe grid rejected");
         expect(loaded_scene.lighting && !loaded_scene.lighting->cycle &&
+                   loaded_scene.lighting->gi_distance == 135.5F &&
                    close_to(loaded_scene.lighting->sky_intensity, 3.0, .0001) &&
                    loaded_scene.lighting->cascade_cache &&
                    loaded_scene.lighting->shadow_depth == nane::ShadowDepthFormat::d16 &&
@@ -2624,6 +2625,13 @@ int main(int argc, char** argv) {
         expect(overrides && overrides.options.camera_z_explicit && merged.hour == 14 &&
                    !merged.cycle && !merged.voxel_gi,
                "CLI overrides individual authored fields even at their default values");
+        const char *range_args[]{"test", "--gi-distance=0"};
+        const auto range_options = nane::parse_cli_options(2, range_args);
+        expect(merged.gi_distance == 135.5F && range_options &&
+                   nane::resolve_scene_lighting(range_options.options, source_scene.lighting).gi_distance == 0,
+               "explicit automatic GI distance overrides only the authored range");
+        const char *bad_range_args[]{"test", "--gi-distance=1537"};
+        expect(!nane::parse_cli_options(2, bad_range_args), "reject excessive CLI GI distance");
         const char *legacy_args[]{"test", "--lighting=legacy"};
         const auto legacy_options = nane::parse_cli_options(2, legacy_args);
         const auto legacy_lighting = nane::resolve_scene_lighting(legacy_options.options, source_scene.lighting);
@@ -2665,7 +2673,14 @@ int main(int argc, char** argv) {
                        loaded_scene.lighting->voxel_gi == source_scene.lighting->voxel_gi,
                    "legacy lighting loads with authored shadow and GI settings");
         }
-        for (const auto &bad : std::array<nlohmann::json, 15>{
+        startup_json = original_json;
+        startup_json["lighting"].erase("gi_distance");
+        write_startup();
+        expect(nane::load_scene_file(startup_file, loaded_scene, error) &&
+                   loaded_scene.lighting && loaded_scene.lighting->gi_distance == 0,
+               "scenes without a range use automatic GI cascades");
+        for (const auto &bad : std::array<nlohmann::json, 17>{
+                 nlohmann::json{{"gi_distance", -1}}, nlohmann::json{{"gi_distance", 1537}},
                  nlohmann::json{{"hour", 24}}, nlohmann::json{{"cycle", "off"}},
                  nlohmann::json{{"triangle_budget", 2048.5}},
                  nlohmann::json{{"shadow_resolution", 3072}},

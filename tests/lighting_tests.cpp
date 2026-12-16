@@ -207,6 +207,22 @@ int main(int argc, char** argv) {
     expect(valid_lighting_settings(settings), "legacy fallback valid");
     settings.gi_extent = 0;
     expect(!valid_lighting_settings(settings), "reject zero volume");
+    settings.gi_extent = 54;
+    expect(gi_effective_distance(settings) == 324 && gi_cascades_for_distance(54, 324) == 5,
+           "Valdoro uses five cascades without reducing its near resolution");
+    expect(gi_cascades_for_distance(54, 13.5F) == 1 &&
+           gi_cascades_for_distance(54, 13.51F) == 2 &&
+           gi_cascades_for_distance(54, 54.01F) == 4,
+           "coarser levels start at the beginning of the preceding fade");
+    settings.gi_distance = 80;
+    expect(gi_effective_distance(settings) == 80 && settings.gi_extent == 54,
+           "camera range is independent of near grid width");
+    settings.gi_distance = gi_max_distance;
+    expect(valid_lighting_settings(settings) && gi_effective_distance(settings) == 324,
+           "range is bounded by the outer grid");
+    settings.gi_distance = std::numeric_limits<float>::quiet_NaN();
+    expect(!valid_lighting_settings(settings), "non-finite GI distance rejected");
+    settings.gi_distance = 0;
     settings.gi_extent = 64;
     settings.gi_update_hz = std::numeric_limits<float>::quiet_NaN();
     expect(!valid_lighting_settings(settings), "reject nonfinite update rate");
@@ -234,7 +250,34 @@ int main(int argc, char** argv) {
         expect(grid.storage_offset() == 0 && grid.count() == gi_brick_count, "disjoint teleport rebuilds every brick");
 
     }
-    DirtyVoxelBricks dirty;
+    {
+        DirtyVoxelBricks child, parent;
+        parent.reset({-128, -128, -128}, 2);
+        child.reset({-64, -64, -64}, 1);
+        static_cast<void>(parent.take());
+        static_cast<void>(child.take());
+        child.scroll({-56, -64, -72});
+        const auto overlap = voxel_overlap(parent, {-24, -32, -40, 1}, child.storage_offset());
+        expect(overlap.first == glm::uvec3(36, 32, 28) && overlap.offset == child.storage_offset(),
+               "a wrapped child maps to the correct parent cells");
+        expect(overlap.contains({{0, 0, 0}, {54, 54, 54}}, parent) &&
+               !overlap.contains({{-56, 0, 0}, {1, 1, 1}}, parent),
+               "skip only fully covered surfaces, rasterize through the seam");
+        expect(!voxel_overlap(parent, {}, 0).contains({{}, {}}, parent) &&
+               !voxel_overlap(parent, {200, 0, 0, 1}, 0).contains({{}, {}}, parent) &&
+               !voxel_overlap(parent, {-31.5F, -32, -32, 1}, 0).contains({{}, {}}, parent),
+               "missing, disjoint and misaligned child grids cannot supply geometry");
+        static_cast<void>(child.take());
+        child.mark({{3, 2, 4}, {1, 1, 1}});
+        child.propagate_to(parent);
+        expect(parent.intersects_dirty({{3, 2, 4}, {1, 1, 1}}) &&
+               !parent.intersects_dirty({{100, 100, 100}, {1, 1, 1}}),
+               "a changed child invalidates only the affected parent region");
+    }
+    std::array<DirtyVoxelBricks, 2> grids{};
+    auto &dirty = grids[0];
+    grids[1].reset({0, 0, 0}, 2);
+    static_cast<void>(grids[1].take());
     dirty.reset({0, 0, 0}, 1);
     expect(dirty.count() == gi_brick_count, "new volume requires complete initialization");
     static_cast<void>(dirty.take());
@@ -249,39 +292,60 @@ int main(int argc, char** argv) {
     box.transform.x.w = 4;
     box.transform.y.w = 4;
     box.transform.z.w = 4;
+    {
+        auto detail = box;
+        detail.local_bounds.extent = glm::vec3(.2F);
+        tracker.begin_snapshot();
+        tracker.append(detail);
+        tracker.finish_snapshot(grids);
+        expect(dirty.count() == 1 && grids[1].count() == 0, "subvoxel detail only enters the fine grid");
+        static_cast<void>(dirty.take());
+        auto shifted = detail.transform;
+        shifted.x.w = 20;
+        tracker.set_transform(detail.id, shifted, grids);
+        expect(dirty.count() == 2 && grids[1].count() == 0, "fine grid clears both footprints on motion");
+        static_cast<void>(dirty.take());
+        tracker.begin_snapshot();
+        tracker.finish_snapshot(grids);
+        expect(dirty.count() == 1 && grids[1].count() == 0, "deletion uses the same voxel coverage rule");
+        static_cast<void>(dirty.take());
+    }
     tracker.begin_snapshot();
     tracker.append(box);
-    tracker.finish_snapshot(dirty);
-    expect(dirty.count() == 1, "one new cube dirties one brick");
+    tracker.finish_snapshot(grids);
+    expect(dirty.count() == 1 && grids[1].count() == 1, "new surfaces dirty every cascade");
+    expect(tracker.coverage_radius({4, 4, 4}) == 1, "compact geometry needs only the near grid");
+    static_cast<void>(grids[1].take());
     expect(tracker.grid_center({-100, 0, 0}, 1) == glm::vec3(4) &&
            tracker.grid_center({200, 50, 0}, 1) == glm::vec3(4),
            "a compact scene keeps the same indirect light when viewed from either side");
     static_cast<void>(dirty.take());
     tracker.begin_snapshot();
     tracker.append(box);
-    tracker.finish_snapshot(dirty);
+    tracker.finish_snapshot(grids);
     expect(dirty.count() == 0, "unchanged snapshot reuses voxel geometry");
     auto moved = box.transform;
     moved.x.w = 20;
-    tracker.set_transform(box.id, moved, dirty);
-    expect(dirty.count() == 2, "movement dirties old and new positions");
+    tracker.set_transform(box.id, moved, grids);
+    expect(dirty.count() == 2 && grids[1].count() == 2, "motion dirties old and new positions at both scales");
+    static_cast<void>(grids[1].take());
     static_cast<void>(dirty.take());
     tracker.begin_snapshot();
-    tracker.finish_snapshot(dirty);
+    tracker.finish_snapshot(grids);
     auto mask = dirty.take();
-    expect(mask[2] == 1 && mask[0] == 0,
+    expect(grids[1].take()[1] == 1 && mask[2] == 1 && mask[0] == 0,
            "deletion uses latest runtime position, not authored snapshot");
     box.id.generation = 2;
     tracker.begin_snapshot();
     tracker.append(box);
-    tracker.finish_snapshot(dirty);
+    tracker.finish_snapshot(grids);
     static_cast<void>(dirty.take());
-    tracker.set_transform({3, 1}, moved, dirty);
+    tracker.set_transform({3, 1}, moved, grids);
     expect(dirty.count() == 0, "stale generation cannot move reused node");
     box.color.x = 0;
     tracker.begin_snapshot();
     tracker.append(box);
-    tracker.finish_snapshot(dirty);
+    tracker.finish_snapshot(grids);
     expect(dirty.count() == 1, "material change rebuilds surface albedo");
     static_cast<void>(dirty.take());
     // A submesh outside the first submesh's AABB must also be invalidated.
@@ -291,10 +355,10 @@ int main(int argc, char** argv) {
     tracker.begin_snapshot();
     tracker.append(second);
     tracker.append(box);
-    tracker.finish_snapshot(dirty);
+    tracker.finish_snapshot(grids);
     static_cast<void>(dirty.take());
     moved.x.w = 36;
-    tracker.set_transform(box.id, moved, dirty);
+    tracker.set_transform(box.id, moved, grids);
     expect(dirty.count() == 4, "all submeshes participate in runtime invalidation");
     expect(tracker.world_bounds().size() == tracker.surfaces().size(),
            "SoA candidate bounds cover all surfaces");

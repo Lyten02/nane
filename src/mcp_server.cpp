@@ -584,6 +584,7 @@ void append_performance_tools(Json& tools) {
             Json{{"hour", Json{{"type", "number"}, {"minimum", 0}, {"exclusiveMaximum", 24}}},
                  {"cycle", Json{{"type", "boolean"}}},
                  {"gi", Json{{"type", "boolean"}}},
+                 {"gi_distance", Json{{"type", "number"}, {"minimum", 0}, {"maximum", gi_max_distance}}},
                  {"gi_strength", Json{{"type", "number"}, {"minimum", 0}, {"maximum", 4}}}},
             Json::array({"hour", "cycle", "gi"})),
         false, false, true));
@@ -5436,7 +5437,8 @@ void append_performance_tools(Json& tools) {
     }
     if (name == "lighting.set") {
         const bool has_strength = arguments.contains("gi_strength");
-        if (arguments.size() != (has_strength ? 4U : 3U) || !arguments.contains("hour") ||
+        const bool has_distance = arguments.contains("gi_distance");
+        if (arguments.size() != 3U + has_strength + has_distance || !arguments.contains("hour") ||
             !arguments["hour"].is_number() || !arguments.contains("cycle") ||
             !arguments["cycle"].is_boolean() || !arguments.contains("gi") ||
             !arguments["gi"].is_boolean()) {
@@ -5452,6 +5454,15 @@ void append_performance_tools(Json& tools) {
         command.lighting.hour = hour;
         command.lighting.cycle = arguments["cycle"].get<bool>();
         command.lighting.voxel_gi = arguments["gi"].get<bool>();
+        if (has_distance) {
+            const auto distance = get_finite_float(arguments, "gi_distance", 0, gi_max_distance);
+            if (!distance) {
+                error = "gi_distance must be in [0,1536]";
+                return false;
+            }
+            command.gi_distance_supplied = true;
+            command.lighting.gi_distance = *distance;
+        }
         if (has_strength) {
             const auto strength = get_finite_float(arguments, "gi_strength", 0, 4);
             if (!strength) {

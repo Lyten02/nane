@@ -65,6 +65,12 @@ layout(location = 15) flat in float inSubsurfaceStrength;
 #endif
 
 #ifdef NANE_SPOM
+#ifdef NANE_SPOM_RESOLVE
+// Same invariant shell as the reverse-Z visibility pass. Covered fragments
+// can be rejected before normal mapping even though we export the hit depth.
+layout(depth_less) out float gl_FragDepth;
+layout(set = 0, binding = 6) uniform usampler2D spomVisibility;
+#endif
 #include "spom_trace.glsl"
 vec2 materialSampleUv;
 #ifdef NANE_SSS_TEMPORAL
@@ -294,11 +300,35 @@ void main()
     const bool litImpostor = (pushConstants.padding & 16384u) != 0u;
     vec3 lightingPosition = inWorldPosition;
 #ifdef NANE_SPOM
+#ifdef NANE_SPOM_RESOLVE
+    const uvec4 sampleId = texelFetch(spomVisibility, ivec2(gl_FragCoord.xy), 0);
+    const bool winner = sampleId.x == inLodToken && sampleId.y == uint(gl_PrimitiveID);
+    const float depth = winner ? uintBitsToFloat(sampleId.z) : 0.0;
+    SpomHit hit = traceSpom(inWorldPosition, inWorldNormal, inUv,
+        frame.cameraPosition.xyz - inWorldPosition, rawUvDx, rawUvDy, depth);
+    // The visibility buffer contains a first-hit depth, independent of the
+    // derivatives in traceSpom. Filter all material maps over that hit, not
+    // the flat shell. A neighbour can belong to another block or to the sky.
+    // Keep the shell footprint at primitive edges and at depth discontinuities.
+    float covered = winner ? 1.0 : 0.0;
+    vec2 validPair = abs(vec2(dFdxFine(covered), dFdyFine(covered)));
+    vec2 slope = vec2(dFdxFine(depth), dFdyFine(depth));
+    vec2 bendX = hit.uvPerDepth * slope.x;
+    vec2 bendY = hit.uvPerDepth * slope.y;
+    vec2 ratio = vec2(dot(bendX, bendX), dot(bendY, bendY))
+               / max(vec2(dot(uvDx, uvDx), dot(uvDy, uvDy)), vec2(1e-16));
+    vec2 trust = (1.0 - validPair) * (1.0 - smoothstep(vec2(1.0), vec2(9.0), ratio));
+    uvDx += bendX * trust.x;
+    uvDy += bendY * trust.y;
+    hit.visible = winner;
+    gl_FragDepth = min(gl_FragCoord.z, uintBitsToFloat(sampleId.w));
+#else
     SpomHit hit = traceSpom(inWorldPosition, inWorldNormal, inUv,
         frame.cameraPosition.xyz - inWorldPosition, rawUvDx, rawUvDy);
+    gl_FragDepth = spomDeviceDepth(frame.viewProjection, hit.world);
+#endif
     materialSampleUv = hit.uv;
     lightingPosition = hit.world;
-    gl_FragDepth = spomDeviceDepth(frame.viewProjection, hit.world);
 #ifdef NANE_SSS_TEMPORAL
     vec4 currentHitClip = inCurrentClip + frame.unjitteredViewProjection * vec4(hit.world - inWorldPosition, 0.0);
     vec4 previousHitClip = inPreviousClip + dFdx(inPreviousClip) * hit.pixelOffset.x

@@ -205,6 +205,7 @@ template <typename T>
     return read_setting(source, "hour", s.hour, 0, 24) && s.hour < 24 &&
         read_setting(source, "day_seconds", s.day_seconds, 1, 864000) &&
         read_setting(source, "gi_extent", s.gi_extent, 16, 256) &&
+        read_setting(source, "gi_distance", s.gi_distance, 0, gi_max_distance) &&
         read_setting(source, "gi_strength", s.gi_strength, 0, 4) &&
         read_setting(source, "sky_intensity", s.sky_intensity, 0, 64) &&
         read_setting(source, "triangle_budget", s.triangle_budget, 1024, 262144) &&
@@ -216,7 +217,7 @@ template <typename T>
 [[nodiscard]] Json lighting_json(const LightingSettings &s) {
     return Json{{"dynamic", s.dynamic}, {"voxel_gi", s.voxel_gi}, {"cycle", s.cycle},
                 {"hour", s.hour}, {"day_seconds", s.day_seconds}, {"gi_extent", s.gi_extent},
-                {"gi_strength", s.gi_strength}, {"sky_intensity", s.sky_intensity},
+                {"gi_distance", s.gi_distance}, {"gi_strength", s.gi_strength}, {"sky_intensity", s.sky_intensity},
                 {"sun_tint", s.sun_tint}, {"sky_tint", s.sky_tint},
                 {"triangle_budget", s.triangle_budget},
                 {"gi_update_hz", s.gi_update_hz}, {"shadow_resolution", s.shadow_resolution},

@@ -1698,6 +1698,9 @@ void Application::execute_mcp_command(const McpCommand& command) {
                            {"cycle", renderer_.lighting_settings().cycle},
                            {"voxel_gi", renderer_.lighting_settings().voxel_gi},
                            {"gi_strength", renderer_.lighting_settings().gi_strength},
+                           {"gi_distance", renderer_.lighting_settings().gi_distance},
+                           {"gi_effective_distance", gi_effective_distance(renderer_.lighting_settings())},
+                           {"gi_ready_cascades", renderer_.lighting_statistics().ready_cascades},
                            {"shadow_resolution", renderer_.shadow_resolution()},
                            {"shadow_depth_requested", to_token(renderer_.lighting_settings().shadow_depth)},
                            {"shadow_depth_actual", renderer_.shadow_depth_format()},
@@ -2181,6 +2184,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
         settings.hour = command.lighting.hour;
         settings.cycle = command.lighting.cycle;
         settings.voxel_gi = command.lighting.voxel_gi;
+        if (command.gi_distance_supplied) settings.gi_distance = command.lighting.gi_distance;
         if (command.gi_strength_supplied) settings.gi_strength = command.lighting.gi_strength;
         settings.dynamic = true;
         if (!renderer_.set_lighting_settings(settings)) {

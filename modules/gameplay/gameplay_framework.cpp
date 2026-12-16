@@ -1550,22 +1550,22 @@ void AnimatorRuntimeSystem::update(
             }
         }
 
-        compute_model_space_pose(*skeleton, rt.base_pose);
-
         rt.left_ik_hit = false;
         rt.right_ik_hit = false;
 
         glm::mat4 inv_world(1.0F);
-        const bool has_valid_inv =
-            std::abs(glm::determinant(node_world)) > 1.0e-8F;
+        const bool feet = !rt.preview_override && comp.foot_ik_enabled && comp.foot_ik_weight > 1.0e-4F;
+        const bool look = !rt.preview_override && comp.look_at_ik_enabled &&
+                          comp.look_at_ik_weight > 1.0e-4F && rt.head_bone >= 0;
+        const bool has_valid_inv = (feet || look) && std::abs(glm::determinant(node_world)) > 1.0e-8F;
         if (has_valid_inv) {
+            // IK consumes model-space joints. Ordinary clips only need the
+            // hierarchy walk already performed by compute_skinning_matrices.
             inv_world = glm::inverse(node_world);
+            compute_model_space_pose(*skeleton, rt.base_pose);
         }
 
-        if (!rt.preview_override &&
-            has_valid_inv &&
-            comp.foot_ik_enabled &&
-            comp.foot_ik_weight > 1.0e-4F) {
+        if (has_valid_inv && feet) {
             const auto apply_foot_ik = [&](const std::array<std::int32_t, 3U>& leg,
                                            glm::vec3& out_target_world,
                                            bool& out_hit) {
@@ -1615,14 +1615,10 @@ void AnimatorRuntimeSystem::update(
                 rt.left_leg_bones, rt.last_left_ik_target_world, rt.left_ik_hit);
             apply_foot_ik(
                 rt.right_leg_bones, rt.last_right_ik_target_world, rt.right_ik_hit);
-            compute_model_space_pose(*skeleton, rt.base_pose);
+            if (look) compute_model_space_pose(*skeleton, rt.base_pose);
         }
 
-        if (!rt.preview_override &&
-            has_valid_inv &&
-            comp.look_at_ik_enabled &&
-            comp.look_at_ik_weight > 1.0e-4F &&
-            rt.head_bone >= 0) {
+        if (has_valid_inv && look) {
             const glm::vec3 target_m =
                 glm::vec3(inv_world * glm::vec4(comp.look_at_target_world, 1.0F));
             solve_look_at_ik(
@@ -1633,7 +1629,6 @@ void AnimatorRuntimeSystem::update(
                 glm::vec3(0.0F, 0.0F, 1.0F),
                 glm::radians(65.0F),
                 comp.look_at_ik_weight);
-            compute_model_space_pose(*skeleton, rt.base_pose);
         }
 
         compute_skinning_matrices(*skeleton, rt.base_pose);

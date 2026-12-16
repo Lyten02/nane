@@ -1,0 +1,34 @@
+#version 450
+
+// The same six counted commands feed camera, depth and (per tile) sun draws.
+// One work item per skinned submesh folds their vertex prefixes into a single
+// dispatch per skeleton. The pool is ordered coarsest LOD first on upload.
+layout(local_size_x = 64) in;
+struct Draw { uint count, instances, first, offset, base; };
+struct Range { uint group, slot; uint endVertex[6]; };
+struct Dispatch { uint x, y, z; };
+layout(set=1,binding=3,std430) readonly buffer Camera { Draw camera[]; };
+layout(set=1,binding=4,std430) readonly buffer Shadows { Draw shadows[]; };
+layout(set=1,binding=5,std430) readonly buffer Ranges { Range ranges[]; };
+layout(set=1,binding=6,std430) buffer Args { Dispatch args[]; };
+layout(push_constant) uniform Plan { uint count, groups, mask; } plan;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= plan.count) return;
+    Range r = ranges[id];
+    uint end = 0;
+    for (uint l = 0; l < 6; ++l) {
+        uint cmd = r.group * 6 + l;
+        uint live = camera[cmd].instances;
+        for (uint c = 0; c < 4; ++c)
+            if ((plan.mask & (1u << c)) != 0)
+                live |= shadows[c * plan.groups * 6 + cmd].instances;
+        if (live != 0) end = max(end, r.endVertex[l]);
+    }
+    if (end != 0) {
+        atomicMax(args[r.slot].x, (end + 63u) / 64u);
+        atomicExchange(args[r.slot].y, 1u);
+        atomicExchange(args[r.slot].z, 1u);
+    }
+}

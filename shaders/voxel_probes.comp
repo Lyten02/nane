@@ -1,4 +1,8 @@
 #version 460
+#extension GL_GOOGLE_include_directive:require
+#define LIGHTING_SET 0
+#include "lighting_common.glsl"
+#include "voxel_grid.glsl"
 
 layout(local_size_x=4, local_size_y=4, local_size_z=4) in;
 layout(set=0, binding=1) uniform sampler3D radiance;
@@ -39,6 +43,30 @@ void addDiagonals(vec3 uv, vec3 a, vec3 b, inout vec4 posA, inout vec4 negA,
     negB += mm + pm;
 }
 
+// A filtered cone can miss a continuous roof. Search from above so a
+// nearby floor or prop does not hide it. Two rows per linear tap cover
+// the 16-cell halo, so even a one-cell sheet contributes 0.5.
+float roofCoverage(vec3 uv) {
+    const vec3 dx = vec3(3.0 / 96.0, 0, 0);
+    const vec3 dz = vec3(0, 0, 3.0 / 96.0);
+    for (int i = 15; i > 0; i -= 2) {
+        vec3 pos = uv + vec3(0, float(i) / 96.0, 0);
+        if (textureLod(radiance, pos, 0.0).a < 0.49) continue;
+        float across = min(textureLod(radiance, pos + dx, 0.0).a, textureLod(radiance, pos - dx, 0.0).a);
+        float along = min(textureLod(radiance, pos + dz, 0.0).a, textureLod(radiance, pos - dz, 0.0).a);
+        return smoothstep(0.15, 0.49, min(across, along));
+    }
+    return 0.0;
+}
+
+vec4 diffuseProbe(vec4 cones, vec3 scattered) {
+    vec4 lobe = cones * 0.2;
+    // Only the solid angle occupied by local geometry can return another
+    // bounce. Keep transmittance independent for specular and sky queries.
+    lobe.rgb += scattered * (1.0 - lobe.a);
+    return lobe;
+}
+
 void main() {
     int size = imageSize(probes).y;
     ivec3 p = ivec3(gl_GlobalInvocationID);
@@ -50,12 +78,35 @@ void main() {
     addDiagonals(uv, x, y, px, nx, py, ny);
     addDiagonals(uv, x, z, px, nx, pz, nz);
     addDiagonals(uv, y, z, py, ny, pz, nz);
+    // Reuse all six lobes at this point for an isotropic estimate of higher
+    // orders. A closed, unlit cell must stay black even under a bright sky.
+    vec4 mean = (px + nx + py + ny + pz + nz) / 30.0;
+    const float reflectance = 0.43;
+    float opening = clamp(0.2 * py.a, 0.0, 1.0);
+    // Narrow openings are eroded by the overlapping filtered cone footprints.
+    // Recover partial coverage only for diffuse return, preserving both endpoints.
+    float skylight = opening / (0.045 + 0.955 * opening);
+    // The primary sky term already accounts for the measured opening. Only
+    // redistribute the lost fraction so an unobstructed roof gets no extra sky.
+    float enclosure = 1.0 - opening;
+    float recovery = (skylight - opening) * enclosure * enclosure;
+    float roof = roofCoverage(uv);
+    vec3 field = mean.rgb + dynamicSkyHemisphereAmbient(x) * (0.62 * recovery * (1.0 - roof));
+    float retained = reflectance * (1.0 - mean.a);
+    vec3 scattered = field * (retained / (1.0 - retained));
+    // Under broad overhead cover only the lateral openings admit sky.
+    py.a *= 1.0 - roof;
+    px.a *= 1.0 - 0.75 * roof;
+    nx.a *= 1.0 - 0.75 * roof;
+    pz.a *= 1.0 - 0.75 * roof;
+    nz.a *= 1.0 - 0.75 * roof;
+    p.z += int(work.cascade) * size;
     ivec3 stride = ivec3(size, 0, 0);
-    imageStore(probes, p,              px * 0.2);
-    imageStore(probes, p + stride,     nx * 0.2);
-    imageStore(probes, p + 2 * stride, py * 0.2);
-    imageStore(probes, p + 3 * stride, ny * 0.2);
-    imageStore(probes, p + 4 * stride, pz * 0.2);
-    imageStore(probes, p + 5 * stride, nz * 0.2);
+    imageStore(probes, p,              diffuseProbe(px, scattered));
+    imageStore(probes, p + stride,     diffuseProbe(nx, scattered));
+    imageStore(probes, p + 2 * stride, diffuseProbe(py, scattered));
+    imageStore(probes, p + 3 * stride, diffuseProbe(ny, scattered));
+    imageStore(probes, p + 4 * stride, diffuseProbe(pz, scattered));
+    imageStore(probes, p + 5 * stride, diffuseProbe(nz, scattered));
     imageStore(probes, p + 6 * stride, textureLod(radiance, uv, 2.0));
 }

@@ -559,6 +559,9 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     features2.features.multiDrawIndirect = multi_draw_indirect_ ? VK_TRUE : VK_FALSE;
     tessellation_shader_supported_ = supported2.features.tessellationShader == VK_TRUE;
     independent_blend_enabled_ = supported2.features.independentBlend == VK_TRUE;
+    // Reading gl_PrimitiveID in a fragment shader declares Geometry capability.
+    fragment_primitive_id_ = supported2.features.geometryShader == VK_TRUE;
+    features2.features.geometryShader = fragment_primitive_id_ ? VK_TRUE : VK_FALSE;
     features2.features.independentBlend = independent_blend_enabled_ ? VK_TRUE : VK_FALSE;
     sampler_anisotropy_enabled_ =
         supported2.features.samplerAnisotropy == VK_TRUE &&

@@ -13,6 +13,22 @@ scripts\run_windows.cmd --lighting dynamic --gi voxel --day-length 600
 scripts\run_windows.cmd --lighting-room --time-of-day 12 --day-cycle off --camera-z 4 --gi-extent 48
 ```
 
+### Diffuse daylight
+
+Dynamic lighting evaluates a sky and ground hemisphere for each surface normal. Upright surfaces receive horizon light and a warm estimate of light reflected by sunlit ground. The ground estimate follows the directional light and fades out when sky intensity reaches zero. This changes the light on materials without changing the visible sky, exposure or tone mapper.
+
+With voxel GI off, surfaces outside baked probe volumes use this open-air estimate. It has no information about nearby walls or roofs. With voxel GI on, the renderer weights the sky by directional visibility and adds reflected radiance. Each probe reuses its six directional samples to estimate additional diffuse bounces, including partial sky openings in narrow streets. `gi_strength` scales the combined indirect light, so zero strength and disabling voxel GI yield different results.
+
+To reduce leaks through roofs, each probe checks up to 16 cells overhead and tests the width of the first solid layer seen from above. Broad cover reduces the sky contribution to the upper and side lobes, including the visibility used for reflections. This is an approximation. Tall ceilings beyond the search range, sloped roofs and dense foliage can still give incorrect coverage.
+
+### Voxel GI distance
+
+Enable **Voxel indirect lighting** and use **GI distance** to set the camera cutoff in metres. The setting is stored as `lighting.gi_distance`. Zero or a missing field selects the full automatic range. The command line accepts `--gi-distance 0..1536`. The runtime MCP command `lighting.set` accepts the same optional `gi_distance` value. Check `gi_effective_distance` and `gi_ready_cascades` in the lighting section of `debug.get_state`.
+
+`gi_extent` remains the width of the near grid. Five nested grids use voxel sizes of 1, 2, 4, 8 and 16 times `gi_extent / 64`. Each level blends into the next between 16 and 24 cells from the common focus. The final camera fade spans the last 20% of the selected range. The cutoff is limited to six times `gi_extent`. With a 54 m near grid, cells grow from 0.844 m to 13.5 m and the automatic cutoff is 324 m. Shorter ranges and compact scenes can skip unused levels.
+
+Each level retains its own geometry and directional probes. The renderer shares a staging volume, a radiance volume and the scene triangle budget across levels. It reuses aligned blocks of finer geometry and can use a reduced vegetation mesh outside that overlap. A level becomes visible only after a complete update. Loading large scenes or moving the camera beyond the current grids can take multiple frames. Sun and sky changes refresh distant levels less frequently.
+
 **Atmospheric fog** uses `color` as a daylight tint. The sky and the active directional light (Sun or Moon) determine its brightness and hue. With no incoming light the fog still obscures distant surfaces. The separate `sun_scattering` control adds shadowed directional scattering. Local lamps do not brighten the entire fog layer. The extinction controls are `density`, `height_falloff`, `base_height`, `start_distance`, `maximum_distance` and `maximum_opacity`.
 
 Use fixed exposure for repeatable screenshots. Emissive materials accept linear HDR RGB factors and an optional sRGB texture. [Emission and scene exposure](MATERIAL_EMISSION.md)

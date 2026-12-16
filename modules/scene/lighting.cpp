@@ -255,6 +255,38 @@ void DirtyVoxelBricks::mark(const Bounds &b) noexcept {
         }
     }
 }
+void DirtyVoxelBricks::propagate_to(DirtyVoxelBricks &parent) const noexcept {
+    const float width = cell_ * gi_brick_size;
+    for (unsigned z = 0; z < gi_bricks_axis; ++z) {
+        for (unsigned y = 0; y < gi_bricks_axis; ++y) {
+            const auto row = rows_[brick_row(y, z)];
+            if (!row) continue;
+            const float first = static_cast<float>(std::countr_zero(row));
+            const float end = static_cast<float>(std::bit_width(row));
+            const glm::vec3 center{(first + end) * 0.5F, static_cast<float>(y) + 0.5F,
+                                   static_cast<float>(z) + 0.5F};
+            parent.mark({origin_ + center * width, glm::vec3(end - first, 1, 1) * (0.5F * width)});
+        }
+    }
+}
+VoxelOverlap voxel_overlap(const DirtyVoxelBricks &parent, glm::vec4 child_grid,
+                           std::uint32_t child_offset) noexcept {
+    if (child_grid.w * 2 != parent.cell()) return {};
+    constexpr float inset = (gi_geometry_resolution - gi_resolution) * 0.5F;
+    const auto start = (glm::vec3(child_grid) - inset * child_grid.w - parent.origin()) / parent.cell();
+    const auto first = glm::round(start);
+    if (!glm::all(glm::lessThanEqual(glm::abs(first - start), glm::vec3(0.0001F))) ||
+        !glm::all(glm::greaterThanEqual(first, glm::vec3(0))) ||
+        !glm::all(glm::lessThanEqual(first, glm::vec3(gi_geometry_resolution * 0.5F)))) return {};
+    return {glm::uvec3(first), child_offset};
+}
+bool VoxelOverlap::contains(const Bounds &bounds, const DirtyVoxelBricks &parent) const noexcept {
+    if (first.x == gi_geometry_resolution) return false;
+    const auto center = (bounds.center - parent.origin()) / parent.cell() - glm::vec3(first);
+    const auto radius = bounds.extent / parent.cell() + 0.002F;
+    return glm::all(glm::greaterThanEqual(center - radius, glm::vec3(0))) &&
+           glm::all(glm::lessThanEqual(center + radius, glm::vec3(gi_geometry_resolution * 0.5F)));
+}
 bool DirtyVoxelBricks::intersects_dirty(const Bounds &b) const noexcept {
     const auto range = brick_range(b, origin_, cell_);
     for (unsigned z = range.first_z; z < range.end_z; ++z)
@@ -284,25 +316,29 @@ auto surface_key(const VoxelSurface &s) noexcept {
     return std::tuple(s.id.index, s.id.generation, s.first, s.count);
 }
 bool same_surface(const VoxelSurface &a, const VoxelSurface &b) noexcept {
-    return surface_key(a) == surface_key(b) && a.transform == b.transform && a.color == b.color &&
+    return surface_key(a) == surface_key(b) && a.coarse_count == b.coarse_count &&
+           a.transform == b.transform && a.color == b.color &&
            a.local_bounds.center == b.local_bounds.center &&
            a.local_bounds.extent == b.local_bounds.extent;
 }
 } // namespace
-void VoxelSceneTracker::finish_snapshot(DirtyVoxelBricks &dirty) {
+void VoxelSceneTracker::finish_snapshot(std::span<DirtyVoxelBricks> grids) {
+    const auto mark = [&](const Bounds &bounds) {
+        for (auto &grid : grids) if (grid.resolves(bounds)) grid.mark(bounds);
+    };
     std::sort(next_.begin(), next_.end(),
               [](const auto &a, const auto &b) { return surface_key(a) < surface_key(b); });
     std::size_t old = 0, next = 0;
     while (old < current_.size() || next < next_.size()) {
         if (next == next_.size() ||
             (old < current_.size() && surface_key(current_[old]) < surface_key(next_[next])))
-            dirty.mark(current_[old++].world_bounds());
+            mark(current_[old++].world_bounds());
         else if (old == current_.size() || surface_key(next_[next]) < surface_key(current_[old]))
-            dirty.mark(next_[next++].world_bounds());
+            mark(next_[next++].world_bounds());
         else {
             if (!same_surface(current_[old], next_[next])) {
-                dirty.mark(current_[old].world_bounds());
-                dirty.mark(next_[next].world_bounds());
+                mark(current_[old].world_bounds());
+                mark(next_[next].world_bounds());
             }
             ++old;
             ++next;
@@ -328,20 +364,25 @@ glm::vec3 VoxelSceneTracker::grid_center(glm::vec3 eye, float cell) const noexce
     return glm::clamp(eye, glm::min(middle, coverage_min_ + interior),
                            glm::max(middle, coverage_max_ - interior));
 }
+float VoxelSceneTracker::coverage_radius(glm::vec3 focus) const noexcept {
+    if (world_bounds_.empty()) return 0;
+    const auto radius = glm::max(focus - coverage_min_, coverage_max_ - focus);
+    return std::max({radius.x, radius.y, radius.z});
+}
 void VoxelSceneTracker::set_transform(SceneNodeId id, TransformRows transform,
-                                      DirtyVoxelBricks &dirty) noexcept {
+                                      std::span<DirtyVoxelBricks> grids) noexcept {
     auto it = std::lower_bound(
         current_.begin(), current_.end(), id.index,
         [](const auto &surface, unsigned index) { return surface.id.index < index; });
     for (; it != current_.end() && it->id.index == id.index; ++it)
         if (it->id == id && it->transform != transform) {
             auto &bounds = world_bounds_[static_cast<std::size_t>(it - current_.begin())];
-            dirty.mark(bounds);
+            for (auto &grid : grids) if (grid.resolves(bounds)) grid.mark(bounds);
             it->transform = transform;
             bounds = it->world_bounds();
             coverage_min_ = glm::min(coverage_min_, bounds.center - bounds.extent);
             coverage_max_ = glm::max(coverage_max_, bounds.center + bounds.extent);
-            dirty.mark(bounds);
+            for (auto &grid : grids) if (grid.resolves(bounds)) grid.mark(bounds);
         }
 }
 std::array<glm::mat4, 4> shadow_cascades(const glm::mat4 &view, float aspect, glm::vec3 direction,

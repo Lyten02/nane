@@ -328,6 +328,7 @@ struct McpCommand {
     bool include_model_draws = false;
     LightingSettings lighting{};
     bool gi_strength_supplied = false;
+    bool gi_distance_supplied = false;
     ExposureSettings exposure{};
     ColorGrading color_grading = ColorGrading::off;
     ColorGradingLutSize color_grading_lut_size = ColorGradingLutSize::size_32;

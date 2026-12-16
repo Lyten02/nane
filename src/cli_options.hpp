@@ -55,6 +55,7 @@ struct LightingOverrides {
     bool hour = false;
     bool day_seconds = false;
     bool gi_extent = false;
+    bool gi_distance = false;
     bool gi_strength = false;
     bool triangle_budget = false;
     bool gi_update_hz = false;

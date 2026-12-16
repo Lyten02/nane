@@ -115,7 +115,7 @@ void GpuTexture::create_shadow_map(
     const std::uint32_t width,
     const std::uint32_t height,
     const VkFormat format,
-    const std::string_view debug_name) {
+    const std::string_view debug_name, const bool transfer_dst) {
     VkFormatProperties properties{};
     vkGetPhysicalDeviceFormatProperties(
         context.physical_device(), format, &properties);
@@ -131,7 +131,7 @@ void GpuTexture::create_shadow_map(
         1U,
         format,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-            VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_USAGE_SAMPLED_BIT | (transfer_dst ? VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_DST_BIT} : 0U),
         VK_IMAGE_ASPECT_DEPTH_BIT,
         filter,
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,

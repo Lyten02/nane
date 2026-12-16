@@ -9,6 +9,9 @@ struct SpomHit {
     vec2 pixelOffset;
     float depth;
     bool visible;
+#ifdef NANE_SPOM_RESOLVE
+    vec2 uvPerDepth;
+#endif
 };
 
 float surfaceDepth(vec2 uv, float mip, float side)
@@ -22,9 +25,21 @@ float surfaceDepth(vec2 uv, float mip, float side)
     return side > 0.0 ? 1.0 - height : height;
 }
 
-SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy)
+SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
+#ifdef NANE_SPOM_RESOLVE
+                  , float resolvedDepth
+#endif
+                  )
 {
-    SpomHit hit = SpomHit(uv, shell, vec2(0), 0.0, true);
+    SpomHit hit;
+    hit.uv = uv;
+    hit.world = shell;
+    hit.pixelOffset = vec2(0);
+    hit.depth = 0.0;
+    hit.visible = true;
+#ifdef NANE_SPOM_RESOLVE
+    hit.uvPerDepth = vec2(0);
+#endif
     vec3 px = dFdx(shell), py = dFdy(shell);
     vec3 nx = dFdx(normal), ny = dFdy(normal);
     vec3 area = cross(px, py);
@@ -37,11 +52,25 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
     vec3 view = normalize(toEye);
     float thickness = dot(face, inLayer.xyz);
     float cosine = dot(face, view);
-    if (cosine <= 0.0 || thickness < 1e-8) { hit.visible = false; return hit; }
+    // A top-anchored height field is entirely inside the authored surface.
+    // Its perimeter must cover the same samples as the undisplaced mesh even
+    // where a bevel has a separate normal or a separate UV island.
+    bool inset = pushConstants.relief.y == 1.0 && inLayer.w > 0.0;
+    if (cosine <= 0.0 || thickness < 1e-8) { hit.visible = inset; return hit; }
     vec3 ray = -view * (thickness / max(cosine, 1e-5));
     vec3 travel = ray + inLayer.xyz;
     vec2 pixels = vec2(dot(cross(travel, py), area), dot(cross(px, travel), area)) / area2;
     vec2 uvTravel = dx * pixels.x + dy * pixels.y;
+#ifdef NANE_SPOM_RESOLVE
+    // Reconstruct the hit in the original UV parameterization. Only this
+    // fragment's projected ray is needed. No height texture reads here.
+    hit.uvPerDepth = uvTravel;
+    hit.depth = resolvedDepth;
+    hit.uv += uvTravel * hit.depth;
+    hit.world += ray * hit.depth;
+    hit.pixelOffset = pixels * hit.depth;
+    return hit;
+#else
     vec2 span = pushConstants.uvBounds.zw - pushConstants.uvBounds.xy;
     // Stop at the edge of the entire UV domain. Texture repeats inside it are continuous.
     vec2 extent = max(max(pushConstants.uvBounds.zw - uv, uv - pushConstants.uvBounds.xy), vec2(1e-5));
@@ -53,22 +82,53 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
     float curvature = max(0.0, 0.5 * inLayer.w * dot(nx * pixels.x + ny * pixels.y, travel) / thickness);
     float bottomOrHorizon = curvature > 0.25 ? 0.5 / curvature
         : 2.0 / (1.0 + sqrt(max(0.0, 1.0 - 4.0 * curvature)));
-    float end = min(bottomOrHorizon, min(exitDepth.x, exitDepth.y));
+    float boundary = min(exitDepth.x, exitDepth.y);
+    // At grazing incidence the first hit may leave its own UV chart. Reduce
+    // the relief continuously as the ray approaches this limit. Store the
+    // effective depth so visibility reuse, reprojection and shadows agree.
+    float support = inset ? min(1.0, boundary) * smoothstep(0.015, 0.23, cosine) : 1.0;
+    if (support <= 1e-6) return hit;
+    if (inset) curvature = 0.0;
+    float end = inset ? support : min(bottomOrHorizon, boundary);
     vec2 texels = vec2(textureSize(heightMap, 0));
     float footprint = max(1.0, max(length(dx * texels), length(dy * texels)));
-    float mip = log2(footprint);
-    int steps = int(clamp(ceil(length(uvTravel * texels) * end / footprint), 1.0, pushConstants.relief.z));
-    float previous = 0.0, previousGap = -surfaceDepth(uv, mip, inLayer.w);
+    float pathTexels = length(uvTravel * texels) * end;
+    // Filter frequencies that even the maximum march budget cannot resolve.
+    // An oblique pixel can be long across the ray and very narrow along it.
+    // March against the footprint projected onto the ray, so that a steep
+    // mortar lip is not skipped merely because the other axis is minified.
+    vec2 direction = uvTravel * texels * end / max(pathTexels, 1e-6);
+    float alongRay = max(1.0, max(abs(dot(dx * texels, direction)),
+                                  abs(dot(dy * texels, direction))));
+    float width = max(0.67 * footprint, alongRay);
+    float mip = log2(max(width, pathTexels / pushConstants.relief.z));
+    int steps = int(clamp(ceil(pathTexels / width), 1.0, pushConstants.relief.z));
+    // The projected sweep fits inside a filtered sample. Keep silhouette and
+    // curved rays on the full path when they might leave the height field.
+#ifdef NANE_SPOM_SHADOW
+    const float subpixel = 0.5;
+#else
+    const float subpixel = 0.25;
+#endif
+    if (steps == 1 && dot(pixels, pixels) < subpixel * subpixel &&
+        end >= 1.0 && curvature < 1e-4) {
+        hit.depth = surfaceDepth(uv + uvTravel * 0.5, mip, inLayer.w);
+        hit.uv += uvTravel * hit.depth;
+        hit.world += ray * hit.depth;
+        hit.pixelOffset = pixels * hit.depth;
+        return hit;
+    }
+    float previous = 0.0, previousGap = -support * surfaceDepth(uv, mip, inLayer.w);
     if (previousGap >= 0.0) return hit;
     for (int i = 1; i <= steps; ++i) {
         float depth = end * (float(i) / float(steps));
-        float gap = depth * (1.0 - curvature * depth) - surfaceDepth(uv + uvTravel * depth, mip, inLayer.w);
+        float gap = depth * (1.0 - curvature * depth) - support * surfaceDepth(uv + uvTravel * depth, mip, inLayer.w);
         if (gap >= 0.0) {
             // Refine the first crossing, never a later brick behind it.
             float lo = previous, hi = depth;
             for (int j = 0; j < 3 && steps > 1; ++j) {
                 float mid = (lo + hi) * 0.5;
-                float g = mid * (1.0 - curvature * mid) - surfaceDepth(uv + uvTravel * mid, mip, inLayer.w);
+                float g = mid * (1.0 - curvature * mid) - support * surfaceDepth(uv + uvTravel * mid, mip, inLayer.w);
                 if (g >= 0.0) { hi = mid; gap = g; } else { lo = mid; previousGap = g; }
             }
             hit.depth = mix(lo, hi, clamp(-previousGap / max(gap - previousGap, 1e-8), 0.0, 1.0));
@@ -80,8 +140,9 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
         previous = depth;
         previousGap = gap;
     }
-    hit.visible = false;
+    hit.visible = inset;
     return hit;
+#endif
 }
 
 float spomDeviceDepth(mat4 projection, vec3 world)

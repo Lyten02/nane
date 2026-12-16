@@ -33,6 +33,8 @@ inline constexpr std::array<std::uint32_t, 4> shadow_resolutions{1024, 2048, 409
             return true;
     return false;
 }
+inline constexpr unsigned gi_cascade_count = 5;
+inline constexpr float gi_max_distance = 1536.0F;
 struct LightingSettings {
     bool dynamic = true;
     bool voxel_gi = true;
@@ -53,7 +55,22 @@ struct LightingSettings {
     float sky_intensity = 1.0F;
     std::array<float, 3> sun_tint{1.0F, 1.0F, 1.0F};
     std::array<float, 3> sky_tint{1.0F, 1.0F, 1.0F};
+    float gi_distance = 0.0F; // Camera cutoff in metres. Zero uses the full cascade range.
 };
+[[nodiscard]] constexpr float gi_coverage(float extent) noexcept {
+    // The outer 8 cells on each face are reserved for snapping and filtering.
+    return extent * (24.0F / 64.0F) * (1U << (gi_cascade_count - 1));
+}
+[[nodiscard]] constexpr float gi_effective_distance(const LightingSettings &settings) noexcept {
+    const float limit = gi_coverage(settings.gi_extent);
+    return settings.gi_distance > 0 && settings.gi_distance < limit ? settings.gi_distance : limit;
+}
+[[nodiscard]] constexpr unsigned gi_cascades_for_distance(float extent, float distance) noexcept {
+    unsigned levels = 1;
+    // A coarser level contributes as soon as the finer one's transition begins.
+    while (levels < gi_cascade_count && distance > extent * 0.25F * (1U << (levels - 1))) ++levels;
+    return levels;
+}
 [[nodiscard]] inline bool valid_lighting_settings(const LightingSettings &s) noexcept {
     for (std::size_t i = 0; i < s.sun_tint.size(); ++i) {
         const auto valid = [](float v) { return std::isfinite(v) && v >= 0 && v <= 4; };
@@ -64,6 +81,7 @@ struct LightingSettings {
            std::isfinite(s.hour) && std::isfinite(s.day_seconds) &&
            s.day_seconds >= 1 && s.day_seconds <= 864000 && std::isfinite(s.gi_extent) &&
            s.gi_extent >= 16 && s.gi_extent <= 256 && std::isfinite(s.gi_strength) &&
+           std::isfinite(s.gi_distance) && s.gi_distance >= 0 && s.gi_distance <= gi_max_distance &&
            s.gi_strength >= 0 && s.gi_strength <= 4 && s.triangle_budget >= 1024 &&
            s.triangle_budget <= 262144 && std::isfinite(s.gi_update_hz) && s.gi_update_hz >= 1 &&
            s.gi_update_hz <= 120 && valid_shadow_resolution(s.shadow_resolution) &&

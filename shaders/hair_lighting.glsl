@@ -169,9 +169,10 @@ PbrLightingComponents evaluateHairSurfaceComponents(
     total.specular = vec3(0.0);
 
     // Direct sun light
+    float sunVis = 1.0;
     if (frame.sunDirectionIntensity.w > 0.0)
     {
-        const float sunVis = sunVisibilityAt(worldPosition, cylinderNormal, lightDirection);
+        sunVis = sunVisibilityAt(worldPosition, cylinderNormal, lightDirection);
         const vec3 sunRadiance = frame.sunColorSkyYaw.rgb * frame.sunDirectionIntensity.w
             * cloudSunVisibility(worldPosition, lightDirection);
         const PbrLightingComponents sunHair = evaluateHairDirectLight(
@@ -233,9 +234,12 @@ PbrLightingComponents evaluateHairSurfaceComponents(
     const vec3 anisoNormal = (dot(tanBinorm, tanBinorm) > 1.0e-8)
         ? normalize(mix(normalize(tanBinorm), cylinderNormal, 0.35))
         : cylinderNormal;
-    const vec3 envSpec = sampleEnvironment(anisoNormal, viewDirection, clamp(roughness * 0.85, 0.14, 0.78))
-        * (frame.skyAmbient.a * skyVisibility);
-    const float fresEnv = 0.0465 + (1.0 - 0.0465) * pow(1.0 - max(dot(anisoNormal, viewDirection), 0.0), 5.0);
+    const float exposure = drySkyExposure(skyVisibility, sunVis, dot(cylinderNormal, lightDirection));
+    const float envRoughness = clamp(roughness * 0.85, 0.14, 0.78);
+    const vec3 envSpec = sampleEnvironment(anisoNormal, viewDirection, envRoughness)
+        * (frame.skyAmbient.a * skyVisibility * exposure);
+    // A broad fiber lobe cannot reflect a sharp white rim at grazing angles.
+    const float fresEnv = fresnelSchlickRoughness(dot(anisoNormal, viewDirection), vec3(0.0465), envRoughness).x;
 
     total.diffuse = max(total.diffuse + clampedBaseColor * diffuseAmbient * mix(0.20, 0.90, ao), vec3(0.0));
     total.specular = max(total.specular + envSpec * fresEnv * mix(0.15, 0.60, ao) * 0.38, vec3(0.0));

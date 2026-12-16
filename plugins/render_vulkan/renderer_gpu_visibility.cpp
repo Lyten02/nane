@@ -1,5 +1,6 @@
 #include "vulkan_renderer.hpp"
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -14,8 +15,8 @@ constexpr VkDeviceSize group_staging_offset(std::uint32_t source_capacity) {
 constexpr VkDeviceSize command_staging_offset(std::uint32_t source_capacity) {
     return group_staging_offset(source_capacity) + (VkDeviceSize{source_capacity} + 1U) * sizeof(VisibilityGroup);
 }
-constexpr VkDeviceSize shadow_command_capacity =
-    VkDeviceSize{max_shadow_draw_groups} * 4ULL * model_lod_count * sizeof(VkDrawIndexedIndirectCommand);
+constexpr VkDeviceSize shadow_bytes_per_group = 4ULL * model_lod_count * sizeof(VkDrawIndexedIndirectCommand);
+constexpr VkDeviceSize shadow_command_capacity = max_shadow_draw_groups * shadow_bytes_per_group;
 constexpr std::size_t visibility_depth_bins = 16ULL;
 constexpr std::size_t max_binned_commands =
     std::size_t{max_shadow_draw_groups} * model_lod_count;
@@ -848,12 +849,36 @@ void VulkanRenderer::record_hiz_pyramid(VkCommandBuffer command, FrameContext &f
     hiz_document_revision_ = editor_scene_revision_;
 }
 
+// Grow only on a scene capacity change, after this frame's fence. The 4096
+// limit for camera depth bins is independent of the shadow command buffer.
+void VulkanRenderer::prepare_shadow_capacity(FrameContext& frame) {
+    auto& f = frame.visibility;
+    const auto count = visibility_groups_.size();
+    if (!f.shadow_indirect || count <= f.shadow_indirect.size() / shadow_bytes_per_group ||
+        count > scene_draw_capacity_ + 1ULL) return;
+    const auto& limits = context_->properties().limits;
+    const auto maximum = std::min<VkDeviceSize>(
+        limits.maxStorageBufferRange / shadow_bytes_per_group,
+        limits.maxComputeWorkGroupCount[0] * 64ULL / (4ULL * model_lod_count));
+    if (count > maximum) return;
+    const auto capacity = std::min<VkDeviceSize>(maximum, std::bit_ceil(count));
+    f.shadow_indirect.create(*context_, capacity * shadow_bytes_per_group,
+        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "GPU shadow indirect draws");
+    const VkDescriptorBufferInfo buffer{f.shadow_indirect.handle(), 0, f.shadow_indirect.size()};
+    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = f.shadow_descriptor, .dstBinding = 5U, .descriptorCount = 1U,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer};
+    vkUpdateDescriptorSets(context_->device(), 1, &write, 0, nullptr);
+    frame.skin_bound_palette = VK_NULL_HANDLE; // Refresh the skin planner's shadow binding as well.
+}
+
 bool VulkanRenderer::shadow_gpu_visibility_active() const noexcept {
     return authored_scene_enabled_ && visibility_settings_.dynamic_shadows &&
            gpu_visibility_active() && !gpu_visibility_bypassed_ &&
            shadow_visibility_pipeline_.get() != VK_NULL_HANDLE &&
            shadow_init_pipeline_.get() != VK_NULL_HANDLE && !scene_metadata_.empty() &&
-           visibility_groups_.size() <= max_shadow_draw_groups;
+           visibility_groups_.size() <= frames_[frame_index_].visibility.shadow_indirect.size() / shadow_bytes_per_group;
 }
 
 void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameContext &frame,
@@ -1328,9 +1353,12 @@ void VulkanRenderer::upload_gpu_scene_records(VkCommandBuffer command, FrameCont
     } else {
         for (auto i : f.dirty_records) {
             const auto offset = VkDeviceSize(i) * sizeof(RuntimeGpuInstance);
-            frame.scene_upload_buffer.write(std::as_bytes(std::span{&scene_packet_[i], 1}), offset);
-            record_copies_.push_back({offset, offset, sizeof(RuntimeGpuInstance)});
+            if (!record_copies_.empty() && record_copies_.back().srcOffset + record_copies_.back().size == offset)
+                record_copies_.back().size += sizeof(RuntimeGpuInstance);
+            else
+                record_copies_.push_back({offset, offset, sizeof(RuntimeGpuInstance)});
         }
+        frame.scene_upload_buffer.write_ranges(std::as_bytes(std::span{scene_packet_}), record_copies_);
     }
     if (!record_copies_.empty()) {
         vkCmdCopyBuffer(command, frame.scene_upload_buffer.handle(),
@@ -1389,9 +1417,10 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
         for (const auto& [first, count] : skinned_source_ranges_) {
             const auto bytes = std::as_bytes(std::span{visibility_sources_}.subspan(first, count));
             const VkDeviceSize offset = first * sizeof(VisibilitySource);
-            f.staging.write(bytes, metadata_offset + offset);
             record_copies_.push_back({metadata_offset + offset, offset, bytes.size()});
         }
+        static_assert(metadata_offset == 0);
+        f.staging.write_ranges(std::as_bytes(std::span{visibility_sources_}), record_copies_);
         vkCmdCopyBuffer(command, f.staging.handle(), f.metadata.handle(),
                         static_cast<std::uint32_t>(record_copies_.size()), record_copies_.data());
         barrier(command, f.metadata.handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,

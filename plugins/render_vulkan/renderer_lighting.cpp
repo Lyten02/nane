@@ -14,17 +14,23 @@ namespace nane {
 namespace {
 constexpr VkFormat radiance_format = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkExtent3D probe_extent{gi_probe_lobes * gi_probe_resolution, gi_probe_resolution,
-                                  gi_probe_resolution};
+                                  gi_probe_resolution * gi_cascade_count};
+constexpr VkDeviceSize voxel_geometry_bytes = (gi_cascade_count + 1ULL) * sizeof(std::uint32_t) *
+    gi_geometry_resolution * gi_geometry_resolution * gi_geometry_resolution;
 constexpr unsigned radiance_groups = gi_radiance_resolution * gi_radiance_resolution * gi_radiance_resolution / 64;
-constexpr float radiance_padding = 0.5F * (gi_radiance_resolution - gi_resolution);
+constexpr float geometry_padding = 0.5F * (gi_geometry_resolution - gi_radiance_resolution);
 constexpr unsigned gi_cluster_triangles = 256;
 constexpr auto radiance_readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 struct VoxelPush {
     glm::uvec4 batch{};
     glm::vec4 origin_cell{};
     glm::uvec2 dirty_bounds{};
+    std::uint32_t cascade = 0;
+    std::uint32_t reserved = 0;
+    glm::uvec4 child{};
 };
-static_assert(offsetof(VoxelPush, dirty_bounds) == 32);
+static_assert(offsetof(VoxelPush, child) == 48 && sizeof(VoxelPush) == 64);
+static_assert(offsetof(VoxelPush, dirty_bounds) == 32 && offsetof(VoxelPush, cascade) == 40);
 constexpr VkExtent3D cloud_volume_extent{160, 160, 40};
 constexpr unsigned cloud_shadow_size = 512;
 constexpr VkPipelineStageFlags2 compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -80,9 +86,11 @@ bool VulkanRenderer::set_lighting_settings(LightingSettings settings) noexcept {
     if (settings.gi_extent != lighting_settings_.gi_extent)
         gi_scene_revision_ = 0;
     if (settings.voxel_gi != lighting_settings_.voxel_gi ||
-        (settings.voxel_gi && settings.gi_strength != lighting_settings_.gi_strength))
+        (settings.voxel_gi && (settings.gi_strength != lighting_settings_.gi_strength ||
+                               settings.gi_distance != lighting_settings_.gi_distance ||
+                               settings.gi_extent != lighting_settings_.gi_extent)))
         invalidate_temporal_history();
-    gi_light_elapsed_ = 1000;
+    for (auto &cascade : voxel_cascades_) cascade.light_elapsed = 1000;
     lighting_settings_ = settings;
     return true;
 }
@@ -119,6 +127,7 @@ void VulkanRenderer::create_lighting_resources() {
         limits.maxComputeWorkGroupSize[1] < 8)
         fatal("Cloud cache exceeds storage volume or workgroup limits");
     const bool gi_supported =
+        limits.maxStorageBufferRange >= voxel_geometry_bytes &&
         limits.maxStorageBufferRange >= sizeof(GiTriangle) * gi_max_triangles &&
         limits.maxComputeWorkGroupInvocations >= 64U &&
         limits.maxComputeWorkGroupSize[0] >= 64U &&
@@ -126,7 +135,7 @@ void VulkanRenderer::create_lighting_resources() {
         limits.maxComputeWorkGroupSize[2] >= 4U &&
         image_properties.maxExtent.width >= probe_extent.width &&
         image_properties.maxExtent.height >= gi_radiance_resolution &&
-        image_properties.maxExtent.depth >= gi_radiance_resolution &&
+        image_properties.maxExtent.depth >= std::max(gi_radiance_resolution, probe_extent.depth) &&
         image_properties.maxMipLevels >= gi_radiance_mips;
     if (lighting_settings_.voxel_gi && !gi_supported) {
         fatal("Voxel GI exceeds compute/storage limits; start with --gi off");
@@ -148,8 +157,7 @@ void VulkanRenderer::create_lighting_resources() {
     constexpr auto host =
         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     voxel_geometry_.create(
-        *context_, gi_provisioned_ ? 2ULL * sizeof(std::uint32_t) * gi_geometry_resolution *
-                                        gi_geometry_resolution * gi_geometry_resolution : 32ULL,
+        *context_, gi_provisioned_ ? voxel_geometry_bytes : 32ULL,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "GI voxel surfaces");
     voxel_triangle_capacity_ = gi_provisioned_ ? gi_max_triangles : 1U;
@@ -480,7 +488,7 @@ std::size_t VulkanRenderer::gi_model_upload_bytes(const PreparedModel &prepared)
     for (const auto &submesh : prepared.model->submeshes) {
         if (submesh.material_index >= prepared.model->materials.size() ||
             !prepared.model->materials[submesh.material_index].grass_wind.deforms_geometry())
-            triangles += submesh.index_count / 3;
+            triangles += submesh.index_count / 3 + gi_coarse_indices(*prepared.model, submesh) / 3;
     }
     // Every submesh is staged separately; its alignment gap also consumes the arena.
     const auto bytes = triangles * sizeof(GiTriangle) +
@@ -493,7 +501,8 @@ std::size_t VulkanRenderer::gi_model_upload_bytes(const PreparedModel &prepared)
 void VulkanRenderer::snapshot_voxel_scene() {
     voxel_scene_.begin_snapshot();
     const auto append = [&](std::uint32_t first, std::uint32_t count, std::uint32_t record,
-                            glm::vec3 albedo = glm::vec3(1), float coverage = 1.0F) {
+                            glm::vec3 albedo = glm::vec3(1), float coverage = 1.0F,
+                            std::uint32_t coarse_count = 0) {
         if (!count || coverage <= 0.0F)
             return;
         const auto &metadata = scene_metadata_[record];
@@ -504,7 +513,7 @@ void VulkanRenderer::snapshot_voxel_scene() {
                 : TransformRows{instance.model_row_0, instance.model_row_1, instance.model_row_2};
         voxel_scene_.append({metadata.id, first, count, transform, metadata.local_bounds,
                              glm::vec4(glm::vec3(instance.material.base_color) * albedo *
-                                           (1 - instance.material.metallic), coverage)});
+                                           (1 - instance.material.metallic), coverage), coarse_count});
     };
     for (unsigned i = 0; i < editor_ground_count_; ++i)
         append(gi_plane_first_, 2, i);
@@ -522,7 +531,8 @@ void VulkanRenderer::snapshot_voxel_scene() {
                 const float alpha = editor_scene_instances_[record].material.base_color.a;
                 coverage = alpha > 0.0F ? submesh.gi_alpha.coverage(cutoff / alpha) : (cutoff == 0.0F ? 1.0F : 0.0F);
             }
-            append(submesh.gi_first, submesh.gi_count, record, submesh.gi_albedo, coverage);
+            append(submesh.gi_first, submesh.gi_count, record, submesh.gi_albedo, coverage,
+                   submesh.gi_coarse_count);
         }
     }
     if (editor_terrain_visible_)
@@ -534,18 +544,32 @@ void VulkanRenderer::snapshot_voxel_scene() {
                              glm::vec4(0.22F, 0.35F, 0.09F, 1)});
     voxel_scene_.finish_snapshot(voxel_dirty_);
 }
-void VulkanRenderer::start_voxel_job() {
+void VulkanRenderer::start_voxel_job(unsigned cascade) {
+    voxel_job_cascade_ = cascade;
+    auto &dirty = voxel_dirty_[cascade];
+    // Only one staging job exists, so this finer bank cannot be overwritten
+    // between the candidate scan and the final reduction dispatch.
+    voxel_job_overlap_ = {};
+    if (cascade > 0) {
+        const auto &child = voxel_cascades_[cascade - 1];
+        voxel_job_overlap_ = voxel_overlap(dirty, child.grid, child.offset);
+    }
     voxel_jobs_.clear();
     const auto bounds = voxel_scene_.world_bounds();
     const auto surfaces = voxel_scene_.surfaces();
     for (std::size_t index = 0; index < bounds.size(); ++index)
-        if (voxel_dirty_.intersects_dirty(bounds[index])) {
+        if (dirty.resolves(bounds[index]) && dirty.intersects_dirty(bounds[index]) &&
+            !voxel_job_overlap_.contains(bounds[index], dirty)) {
             const auto &surface = surfaces[index];
-            voxel_jobs_.push_back(
-                {surface.transform, surface.color, {surface.first, surface.count, 0, 0}});
+            const bool coarse = cascade != 0 && surface.coarse_count != 0;
+            const auto first = coarse ? surface.first + surface.count : surface.first;
+            const auto count = coarse ? surface.coarse_count : surface.count;
+            voxel_jobs_.push_back({surface.transform, surface.color, {first, count, 0, 0}});
         }
-    voxel_job_region_ = voxel_dirty_;
-    voxel_job_mask_ = voxel_dirty_.take();
+    voxel_job_since_ = voxel_cascades_[cascade].dirty_since;
+    voxel_cascades_[cascade].dirty_since = {};
+    voxel_job_region_ = dirty;
+    voxel_job_mask_ = dirty.take();
     glm::uvec3 low(gi_bricks_axis - 1), high(0);
     for (unsigned i = 0; i < gi_brick_count; ++i) {
         if (!voxel_job_mask_[i]) continue;
@@ -556,8 +580,8 @@ void VulkanRenderer::start_voxel_job() {
     }
     const auto pack = [](glm::uvec3 p) { return p.x | (p.y << 7U) | (p.z << 14U); };
     voxel_job_bounds_ = {pack(low * gi_brick_size), pack(high * gi_brick_size + gi_brick_size - 1U)};
-    gi_geometry_elapsed_ = 0;
-    gi_geometry_urgent_ = false;
+    voxel_cascades_[cascade].geometry_elapsed = 0;
+    voxel_cascades_[cascade].urgent = false;
     voxel_job_index_ = 0;
     voxel_job_triangle_ = 0;
     voxel_job_start_ = true;
@@ -688,6 +712,10 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         frame.baked_probe_samples_revision = baked_probe_samples_revision_;
     }
     auto &u = lighting_uniforms_;
+    lighting_statistics_.ready_cascades = 0;
+    lighting_statistics_.pending_bricks = 0;
+    lighting_statistics_.processed_triangles = 0;
+    lighting_statistics_.oldest_geometry_ms = 0;
     const double dt = std::max(0.0, static_cast<double>(fsr_frame_time_ms_) * 0.001);
     if (!lighting_paused_ && lighting_settings_.dynamic && lighting_settings_.cycle)
         lighting_settings_.hour = weather_.advance_hour(lighting_settings_.hour, dt, lighting_settings_.day_seconds);
@@ -887,140 +915,226 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         lighting_shadow_aspect_ = aspect;
         lighting_shadow_fov_ = vertical_fov_degrees_;
     }
-    gi_light_elapsed_ += dt;
-    gi_geometry_elapsed_ += dt;
-    voxel_batch_.clear();
-    voxel_batch_triangles_ = 0;
     voxel_job_finishes_ = false;
     voxel_light_due_ = false;
     if (gi_provisioned_ && lighting_settings_.voxel_gi && authored_scene_enabled_ &&
         mode_ != RunMode::instancing) {
-        const float cell = lighting_settings_.gi_extent / gi_resolution;
-        const glm::vec3 camera = glm::vec3(glm::inverse(view)[3]);
-        const bool reset = gi_scene_revision_ == 0 || cell != voxel_dirty_.cell();
-        const bool structural_change = gi_scene_revision_ != editor_scene_revision_;
-        if (structural_change) {
-            snapshot_voxel_scene();
-            gi_scene_revision_ = editor_scene_revision_;
-            gi_geometry_urgent_ = true;
-        }
-        const glm::vec3 focus = voxel_scene_.grid_center(camera, cell);
-        u.gi_focus = glm::vec4(focus, 0);
-        const float brick = gi_brick_size * cell;
-        const glm::vec3 snapped = glm::floor(focus / brick + 0.5F) * brick;
-        const auto center_for = [&](glm::vec3 center) {
-            // A one-cell dead band keeps a camera hovering at a brick seam from rebaking.
-            return glm::mix(center, snapped, glm::greaterThan(glm::abs(focus - center), glm::vec3(5 * cell)));
-        };
-        const float geometry_radius = gi_geometry_resolution * 0.5F * cell;
-        const glm::vec3 geometry_center = voxel_dirty_.origin() + geometry_radius;
-        const glm::vec3 target = center_for(geometry_center);
-        const bool disjoint = glm::any(glm::greaterThanEqual(glm::abs(snapped - geometry_center),
-                                                             glm::vec3(2 * geometry_radius)));
-        if (reset || disjoint) {
-            voxel_dirty_.reset(snapped - geometry_radius, cell);
-            voxel_job_active_ = false;
-            voxel_committed_geometry_ = {};
-            gi_geometry_urgent_ = true;
-        } else if (!voxel_job_active_ && target != geometry_center) {
-            voxel_dirty_.scroll(target - geometry_radius);
-            gi_geometry_urgent_ = true;
-        }
-        if (voxel_dirty_.count() && gi_dirty_since_.time_since_epoch().count() == 0)
-            gi_dirty_since_ = std::chrono::steady_clock::now();
-        // Coalesce continuous movement at the GI rate. Topology edits and a new
-        // camera volume are urgent; an already started batch always makes progress.
-        if (!voxel_job_active_ && voxel_dirty_.count() &&
-            (voxel_committed_geometry_.w == 0 || gi_geometry_urgent_ ||
-             gi_geometry_elapsed_ >= 1.0 / lighting_settings_.gi_update_hz)) {
-            start_voxel_job();
-        }
-        if (voxel_job_active_) {
-            auto budget = lighting_settings_.triangle_budget;
-            unsigned last_surface = std::numeric_limits<unsigned>::max();
-            unsigned cluster_checks = 0;
-            while (voxel_job_index_ < voxel_jobs_.size() && budget && cluster_checks < 4096 &&
-                   voxel_batch_.size() < max_scene_nodes + 2ULL) {
-                auto job = voxel_jobs_[voxel_job_index_];
-                const auto total = job.range.y;
-                job.range.x += voxel_job_triangle_;
-                unsigned count = total - voxel_job_triangle_;
-                bool affected = true;
-                if (total >= 2 * gi_cluster_triangles) {
-                    ++cluster_checks;
-                    count = std::min(count, gi_cluster_triangles - job.range.x % gi_cluster_triangles);
-                    const auto &local = voxel_cluster_bounds_[job.range.x / gi_cluster_triangles];
-                    const auto &t = job.transform;
-                    affected = voxel_job_region_.intersects_dirty(transform_bounds(local, t.x, t.y, t.z));
-                }
-                if (affected) {
-                    count = std::min(budget, count);
-                    if (last_surface == voxel_job_index_ &&
-                        voxel_batch_.back().range.x + voxel_batch_.back().range.y == job.range.x) {
-                        voxel_batch_.back().range.y += count;
-                    } else {
-                        job.range.y = count;
-                        job.range.z = voxel_batch_triangles_;
-                        voxel_batch_.push_back(job);
-                        last_surface = voxel_job_index_;
-                    }
-                    voxel_batch_triangles_ += count;
-                    budget -= count;
-                }
-                voxel_job_triangle_ += count;
-                if (voxel_job_triangle_ == total) {
-                    ++voxel_job_index_;
-                    voxel_job_triangle_ = 0;
-                }
-            }
-            voxel_job_finishes_ = voxel_job_index_ == voxel_jobs_.size();
-            if (!voxel_batch_.empty())
-                frame.voxel_job_buffer.write(std::as_bytes(std::span{voxel_batch_}));
-            frame.voxel_dirty_buffer.write(std::as_bytes(std::span{voxel_job_mask_}));
-        }
-        const bool sun_changed =
-            gi_last_sun_.w != u.sun_direction_intensity.w ||
-            (u.sun_direction_intensity.w > 0 &&
-             (gi_last_sun_ != u.sun_direction_intensity || gi_last_sun_color_ != u.sun_color));
-        const bool sky_changed = gi_last_sky_zenith_ != u.sky_zenith ||
-                                 gi_last_sky_horizon_ != u.sky_horizon;
-        const bool clouds_changed = gi_last_cloud_layer_ != u.cloud_layer ||
-            (u.cloud_layer.z > 0.0F && (gi_last_cloud_wind_ != u.cloud_wind_shadow ||
-                                       gi_last_cloud_gradient_ != u.cloud_gradient ||
-                                       gi_last_gradient_blend_ != u.cloud_storm.z ||
-                                       gi_last_cloud_variation_ != u.cloud_variation));
-        const float probe_radius = gi_resolution * 0.5F * cell;
-        const glm::vec3 probe_center = voxel_published_grid_.w == cell
-            ? center_for(glm::vec3(voxel_published_grid_) + probe_radius) : snapped;
-        const glm::vec4 probe_grid(probe_center - probe_radius, cell);
-        // Rendering can follow the camera even during a mixed edit/prefetch
-        // batch. Its cleared or partly written bricks live in separate storage.
-        const bool can_sample = voxel_committed_geometry_.w == cell;
-        voxel_light_due_ = voxel_job_finishes_ || (can_sample &&
-            (probe_grid != voxel_published_grid_ || ((sun_changed || sky_changed || clouds_changed) &&
-             gi_light_elapsed_ >= 1.0 / lighting_settings_.gi_update_hz)));
-        if (voxel_light_due_) voxel_published_grid_ = probe_grid;
-        lighting_statistics_.pending_bricks = static_cast<std::uint32_t>(voxel_dirty_.count());
-        if (voxel_job_active_)
-            lighting_statistics_.pending_bricks += static_cast<std::uint32_t>(
-                std::count(voxel_job_mask_.begin(), voxel_job_mask_.end(), 1U));
-        lighting_statistics_.processed_triangles = voxel_batch_triangles_;
-        lighting_statistics_.oldest_geometry_ms =
-            gi_dirty_since_.time_since_epoch().count() == 0
-                ? 0
-                : std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                            gi_dirty_since_)
-                      .count();
+        prepare_voxel_cascades(frame, glm::vec3(glm::inverse(view)[3]), dt);
     }
-    u.volume_origin_cell = voxel_published_grid_;
-    u.volume_parameters = glm::vec4(u.volume_origin_cell.w * gi_resolution, gi_resolution, 0, 1);
-    u.options = glm::vec4(lighting_settings_.dynamic ? 1 : 0,
-                          lighting_settings_.voxel_gi && voxel_published_grid_.w > 0.0F &&
-                                  mode_ != RunMode::instancing
-                              ? 1
-                              : 0,
-                          lighting_settings_.gi_strength, 1);
+    u.options = glm::vec4(1, lighting_statistics_.ready_cascades ? 1 : 0, lighting_settings_.gi_strength, 1);
     frame.lighting_uniform_buffer.write(std::as_bytes(std::span{&u, std::size_t{1}}));
+}
+
+void VulkanRenderer::prepare_voxel_batch(FrameContext &frame) {
+    voxel_batch_.clear();
+    voxel_batch_triangles_ = 0;
+    auto budget = lighting_settings_.triangle_budget;
+    unsigned last_surface = std::numeric_limits<unsigned>::max();
+    unsigned cluster_checks = 0;
+    while (voxel_job_index_ < voxel_jobs_.size() && budget && cluster_checks < 4096 &&
+           voxel_batch_.size() < max_scene_nodes + 2ULL) {
+        auto job = voxel_jobs_[voxel_job_index_];
+        const auto total = job.range.y;
+        job.range.x += voxel_job_triangle_;
+        unsigned count = total - voxel_job_triangle_;
+        bool affected = true;
+        if (total >= 2 * gi_cluster_triangles) {
+            ++cluster_checks;
+            count = std::min(count, gi_cluster_triangles - job.range.x % gi_cluster_triangles);
+            const auto &local = voxel_cluster_bounds_[job.range.x / gi_cluster_triangles];
+            const auto &t = job.transform;
+            const auto bounds = transform_bounds(local, t.x, t.y, t.z);
+            affected = voxel_job_region_.intersects_dirty(bounds) &&
+                       !voxel_job_overlap_.contains(bounds, voxel_job_region_);
+        }
+        if (affected) {
+            count = std::min(budget, count);
+            if (last_surface == voxel_job_index_ &&
+                voxel_batch_.back().range.x + voxel_batch_.back().range.y == job.range.x) {
+                voxel_batch_.back().range.y += count;
+            } else {
+                job.range.y = count;
+                job.range.z = voxel_batch_triangles_;
+                voxel_batch_.push_back(job);
+                last_surface = voxel_job_index_;
+            }
+            voxel_batch_triangles_ += count;
+            budget -= count;
+        }
+        voxel_job_triangle_ += count;
+        if (voxel_job_triangle_ == total) {
+            ++voxel_job_index_;
+            voxel_job_triangle_ = 0;
+        }
+    }
+    voxel_job_finishes_ = voxel_job_index_ == voxel_jobs_.size();
+    if (!voxel_batch_.empty())
+        frame.voxel_job_buffer.write(std::as_bytes(std::span{voxel_batch_}));
+    frame.voxel_dirty_buffer.write(std::as_bytes(std::span{voxel_job_mask_}));
+}
+
+void VulkanRenderer::prepare_voxel_cascades(FrameContext &frame, glm::vec3 camera, double dt) {
+    auto &u = lighting_uniforms_;
+    const float base_cell = lighting_settings_.gi_extent / gi_resolution;
+    const bool reset = !gi_scene_revision_ || voxel_dirty_[0].cell() != base_cell;
+    const bool structural_change = gi_scene_revision_ != editor_scene_revision_;
+    if (structural_change) {
+        snapshot_voxel_scene();
+        gi_scene_revision_ = editor_scene_revision_;
+    }
+    if (reset) {
+        voxel_job_active_ = false;
+        voxel_next_geometry_ = voxel_next_light_ = 0;
+        voxel_cascades_ = {};
+        voxel_job_since_ = {};
+    }
+    const glm::vec3 focus = voxel_scene_.grid_center(camera, base_cell);
+    const float distance = gi_effective_distance(lighting_settings_);
+    const unsigned levels = gi_cascades_for_distance(lighting_settings_.gi_extent,
+        std::min(distance, voxel_scene_.coverage_radius(focus)));
+    u.gi_focus = glm::vec4(focus, static_cast<float>(levels));
+    u.volume_parameters = glm::vec4(camera, distance);
+    if (voxel_job_active_ && voxel_job_cascade_ >= levels) voxel_job_active_ = false;
+    for (unsigned i = levels; i < gi_cascade_count; ++i) {
+        voxel_cascades_[i] = {};
+        u.gi_grids[i] = {};
+    }
+    const double interval = 1.0 / lighting_settings_.gi_update_hz;
+    const auto now = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < levels; ++i) {
+        auto &cascade = voxel_cascades_[i];
+        auto &dirty = voxel_dirty_[i];
+        const float cell = base_cell * static_cast<float>(1U << i);
+        const float brick = gi_brick_size * cell;
+        const float radius = gi_geometry_resolution * 0.5F * cell;
+        const auto snapped = glm::floor(focus / brick + 0.5F) * brick;
+        const auto center = dirty.origin() + radius;
+        const bool building = voxel_job_active_ && voxel_job_cascade_ == i;
+        const bool disjoint = glm::any(glm::greaterThanEqual(glm::abs(snapped - center), glm::vec3(2 * radius)));
+        if (!cascade.initialized || disjoint) {
+            if (building) voxel_job_active_ = false;
+            dirty.reset(snapped - radius, cell);
+            cascade = {};
+            cascade.initialized = true;
+            cascade.urgent = true;
+        } else if (!building) {
+            // A one-cell dead band prevents oscillation across a brick seam.
+            const auto target = glm::mix(center, snapped,
+                glm::greaterThan(glm::abs(focus - center), glm::vec3(5 * cell)));
+            if (target != center) {
+                dirty.scroll(target - radius);
+                cascade.urgent = true;
+            }
+        }
+        cascade.urgent |= structural_change && dirty.count() != 0;
+        cascade.geometry_elapsed += dt;
+        cascade.light_elapsed += dt;
+        if (dirty.count() && cascade.dirty_since == std::chrono::steady_clock::time_point{})
+            cascade.dirty_since = now;
+    }
+
+    // One staging bank and one triangle budget for the whole frame. Rotate the
+    // starting level so a moving scene cannot monopolize the queue.
+    if (!voxel_job_active_) {
+        for (unsigned n = 0; n < levels; ++n) {
+            const unsigned i = (voxel_next_geometry_ + n) % levels;
+            const auto &cascade = voxel_cascades_[i];
+            if (voxel_dirty_[i].count() && (cascade.urgent || cascade.geometry_elapsed >= interval)) {
+                start_voxel_job(i);
+                voxel_next_geometry_ = (i + 1) % levels;
+                break;
+            }
+        }
+    }
+    if (voxel_job_active_) prepare_voxel_batch(frame);
+
+    const bool sun_changed =
+        gi_last_sun_.w != u.sun_direction_intensity.w ||
+        (u.sun_direction_intensity.w > 0 &&
+         (gi_last_sun_ != u.sun_direction_intensity || gi_last_sun_color_ != u.sun_color));
+    const bool sky_changed = gi_last_sky_zenith_ != u.sky_zenith ||
+                             gi_last_sky_horizon_ != u.sky_horizon;
+    // The direct shadow lookup still tracks continuous advection. Only
+    // relight indirect radiance after accumulated motion of a fraction of
+    // one cloud-shadow texel. Shape and strength edits remain immediate.
+    const auto travel = glm::vec2(gi_last_cloud_wind_ - u.cloud_wind_shadow);
+    const float threshold = u.cloud_cache.z / cloud_shadow_size *
+        glm::mix(0.25F, 0.03125F, glm::clamp(u.cloud_wind_shadow.z, 0.F, 1.F));
+    const bool advected = u.cloud_wind_shadow.z > 0 && u.cloud_wind_shadow.w > 0 &&
+        u.sun_direction_intensity.y > 0 && glm::dot(travel, travel) > threshold * threshold;
+    const bool clouds_changed = gi_last_cloud_layer_ != u.cloud_layer ||
+        (u.cloud_layer.z > 0.0F && (advected || gi_last_cloud_wind_.z != u.cloud_wind_shadow.z ||
+                                   gi_last_cloud_wind_.w != u.cloud_wind_shadow.w ||
+                                   gi_last_cloud_gradient_ != u.cloud_gradient ||
+                                   gi_last_gradient_blend_ != u.cloud_storm.z ||
+                                   gi_last_cloud_variation_ != u.cloud_variation));
+    if (sun_changed || sky_changed || clouds_changed) {
+        for (auto &cascade : voxel_cascades_) cascade.relight = true;
+        gi_last_cloud_layer_ = u.cloud_layer;
+        gi_last_cloud_wind_ = u.cloud_wind_shadow;
+        gi_last_cloud_variation_ = u.cloud_variation;
+        gi_last_cloud_gradient_ = u.cloud_gradient;
+        gi_last_gradient_blend_ = u.cloud_storm.z;
+        gi_last_sun_ = u.sun_direction_intensity;
+        gi_last_sun_color_ = u.sun_color;
+        gi_last_sky_zenith_ = u.sky_zenith;
+        gi_last_sky_horizon_ = u.sky_horizon;
+    }
+
+    // Relight a committed scroll before exposing its new coordinates. Other
+    // levels continue sampling their last complete geometry and probes.
+    if (voxel_job_finishes_) {
+        voxel_light_cascade_ = voxel_job_cascade_;
+        auto &cascade = voxel_cascades_[voxel_job_cascade_];
+        const auto &dirty = voxel_dirty_[voxel_job_cascade_];
+        constexpr float inset = (gi_geometry_resolution - gi_resolution) * 0.5F;
+        cascade.grid = glm::vec4(dirty.origin() + inset * dirty.cell(), dirty.cell());
+        cascade.offset = dirty.storage_offset();
+        // A parent can have reused the previous snapshot while edits were still
+        // queued here. Carry those changed rows up even when the scene stops.
+        const unsigned parent = voxel_job_cascade_ + 1;
+        if (parent < levels && voxel_cascades_[parent].grid.w > 0)
+            voxel_job_region_.propagate_to(voxel_dirty_[parent]);
+        voxel_light_due_ = true;
+    } else {
+        for (unsigned n = 0; n < levels; ++n) {
+            const unsigned i = (voxel_next_light_ + n) % levels;
+            const auto &cascade = voxel_cascades_[i];
+            if (cascade.grid.w > 0 && cascade.relight && cascade.light_elapsed >= std::ldexp(interval, static_cast<int>(i))) {
+                voxel_light_cascade_ = i;
+                voxel_light_due_ = true;
+                break;
+            }
+        }
+    }
+    if (voxel_light_due_) {
+        auto &cascade = voxel_cascades_[voxel_light_cascade_];
+        u.volume_origin_cell = cascade.grid;
+        cascade.relight = false;
+        cascade.light_elapsed = 0;
+        voxel_next_light_ = (voxel_light_cascade_ + 1) % levels;
+    }
+
+    auto &stats = lighting_statistics_;
+    auto oldest = now;
+    for (unsigned i = 0; i < levels; ++i) {
+        u.gi_grids[i] = voxel_cascades_[i].grid;
+        if (u.gi_grids[i].w > 0) ++stats.ready_cascades;
+        const auto count = voxel_dirty_[i].count();
+        auto &since = voxel_cascades_[i].dirty_since;
+        if (!count) since = {};
+        else {
+            if (since == std::chrono::steady_clock::time_point{}) since = now;
+            oldest = std::min(oldest, since);
+            stats.pending_bricks += static_cast<std::uint32_t>(count);
+        }
+    }
+    if (voxel_job_active_ && !voxel_job_finishes_) {
+        oldest = std::min(oldest, voxel_job_since_);
+        stats.pending_bricks += static_cast<std::uint32_t>(voxel_job_region_.count());
+    }
+    stats.processed_triangles = voxel_job_active_ ? voxel_batch_triangles_ : 0;
+    stats.oldest_geometry_ms = std::chrono::duration<double, std::milli>(now - oldest).count();
 }
 
 void VulkanRenderer::record_cloud_cache(VkCommandBuffer command, FrameContext& frame) {
@@ -1131,7 +1245,7 @@ void VulkanRenderer::read_local_light_statistics(FrameContext& frame) {
         sizeof(LocalLightStatistics));
 }
 void VulkanRenderer::record_voxel_geometry(VkCommandBuffer command, FrameContext &frame) {
-    frame.voxel_geometry_was_updated = gi_provisioned_ && voxel_job_active_ &&
+    frame.voxel_geometry_was_updated = gi_provisioned_ && lighting_settings_.dynamic && voxel_job_active_ &&
                                        lighting_settings_.voxel_gi && mode_ != RunMode::instancing;
     if (!frame.voxel_geometry_was_updated)
         return;
@@ -1139,8 +1253,10 @@ void VulkanRenderer::record_voxel_geometry(VkCommandBuffer command, FrameContext
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, voxel_geometry_pipeline_.get());
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, lighting_compute_layout_.get(),
                             0, 1, &frame.lighting_descriptor_set, 0, nullptr);
-    VoxelPush push{{0, 0, 0, voxel_dirty_.storage_offset()}, {voxel_dirty_.origin(), voxel_dirty_.cell()},
-                   voxel_job_bounds_};
+    const auto &dirty = voxel_dirty_[voxel_job_cascade_];
+    VoxelPush push{{0, 0, 0, dirty.storage_offset()}, {dirty.origin(), dirty.cell()},
+                   voxel_job_bounds_, voxel_job_cascade_, 0,
+                   {voxel_job_overlap_.first, voxel_job_overlap_.offset}};
     if (voxel_job_start_) {
         vkCmdPushConstants(command, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                            sizeof(push), &push);
@@ -1152,7 +1268,7 @@ void VulkanRenderer::record_voxel_geometry(VkCommandBuffer command, FrameContext
         // Small batches often consist of wall or terrain triangles covering thousands of cells.
         const unsigned lanes = voxel_batch_triangles_ <= 256 ? 64U : 1U;
         push.batch = {lanes, voxel_batch_triangles_, static_cast<unsigned>(voxel_batch_.size()),
-                      voxel_dirty_.storage_offset()};
+                      dirty.storage_offset()};
         vkCmdPushConstants(command, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                            sizeof(push), &push);
         vkCmdDispatch(command, (voxel_batch_triangles_ * lanes + 63) / 64, 1, 1);
@@ -1164,11 +1280,7 @@ void VulkanRenderer::record_voxel_geometry(VkCommandBuffer command, FrameContext
                            sizeof(push), &push);
         vkCmdDispatch(command, gi_brick_count, 1, 1);
         voxel_job_active_ = false;
-        voxel_committed_geometry_ = glm::vec4(voxel_dirty_.origin(), voxel_dirty_.cell());
-        voxel_committed_offset_ = voxel_dirty_.storage_offset();
         ++lighting_statistics_.geometry_updates;
-        if (!voxel_dirty_.count())
-            gi_dirty_since_ = {};
     }
 }
 void VulkanRenderer::record_voxel_light(VkCommandBuffer command, FrameContext &frame) {
@@ -1205,9 +1317,8 @@ void VulkanRenderer::record_voxel_light(VkCommandBuffer command, FrameContext &f
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, voxel_light_pipeline_.get());
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, lighting_compute_layout_.get(),
                             0, 1, &frame.lighting_descriptor_set, 0, nullptr);
-    const glm::vec3 offset = glm::round((glm::vec3(voxel_published_grid_) - glm::vec3(voxel_committed_geometry_)) /
-                                       voxel_committed_geometry_.w) - radiance_padding;
-    const VoxelPush push{{0, 0, 0, voxel_committed_offset_}, {offset, 0}};
+    const auto &cascade = voxel_cascades_[voxel_light_cascade_];
+    const VoxelPush push{{0, 0, 0, cascade.offset}, {glm::vec3(geometry_padding), 0}, {}, voxel_light_cascade_};
     vkCmdPushConstants(command, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(command, radiance_groups, 1, 1);
     transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1253,16 +1364,6 @@ void VulkanRenderer::record_voxel_light(VkCommandBuffer command, FrameContext &f
                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, compute,
                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    gi_last_cloud_layer_ = lighting_uniforms_.cloud_layer;
-    gi_last_cloud_wind_ = lighting_uniforms_.cloud_wind_shadow;
-    gi_last_cloud_variation_ = lighting_uniforms_.cloud_variation;
-    gi_last_cloud_gradient_ = lighting_uniforms_.cloud_gradient;
-    gi_last_gradient_blend_ = lighting_uniforms_.cloud_storm.z;
-    gi_last_sun_ = lighting_uniforms_.sun_direction_intensity;
-    gi_last_sun_color_ = lighting_uniforms_.sun_color;
-    gi_last_sky_zenith_ = lighting_uniforms_.sky_zenith;
-    gi_last_sky_horizon_ = lighting_uniforms_.sky_horizon;
-    gi_light_elapsed_ = 0;
     ++lighting_statistics_.radiance_updates;
 }
 void VulkanRenderer::destroy_lighting() noexcept {
@@ -1304,14 +1405,13 @@ void VulkanRenderer::destroy_lighting() noexcept {
     voxel_cluster_bounds_.clear();
     voxel_scene_.clear();
     gi_provisioned_ = false;
-    voxel_published_grid_ = {};
-    voxel_committed_geometry_ = {};
+    voxel_cascades_ = {};
+    voxel_job_since_ = {};
     voxel_job_active_ = false;
     voxel_radiance_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     voxel_triangle_count_ = 0;
     voxel_triangle_capacity_ = 0;
     gi_scene_revision_ = 0;
-    gi_geometry_urgent_ = false;
     lighting_shadow_initialized_ = false;
     local_light_bindings_.clear();
     local_lights_.clear();

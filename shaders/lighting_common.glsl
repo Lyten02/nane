@@ -51,6 +51,9 @@ layout(set=LIGHTING_SET,binding=LIGHTING_BINDING,std140) uniform Lighting {
     vec4 galacticLongitude90Band;
     vec4 galacticPoleMoonlight;
 #endif
+#ifdef NANE_VOXEL_SAMPLING
+    layout(offset=2016) vec4 giGrids[5];
+#endif
 } lighting;
 vec3 dynamicSkyBackground(vec3 direction) {
     float elevation=sqrt(clamp(direction.y,0.0,1.0));
@@ -59,10 +62,23 @@ vec3 dynamicSkyBackground(vec3 direction) {
     return color;
 }
 vec3 dynamicSkyHemisphereAmbient(vec3 normal) {
-    float upWeight = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 skyDome = mix(lighting.skyHorizon.rgb, lighting.skyZenith.rgb, 0.58) * 0.255;
-    vec3 groundBounce = (lighting.skyHorizon.rgb * vec3(0.95, 0.86, 0.70) + lighting.skyZenith.rgb * 0.22) * 0.095;
-    return mix(groundBounce, skyDome, upWeight) * lighting.skyZenith.w;
+    // The diffuse BRDF consumes E / pi. For the sqrt(elevation) sky gradient
+    // the cosine-weighted zenith fraction is 4/5 facing up, about 0.61 on a wall.
+    float up = clamp(normal.y, -1.0, 1.0);
+    float zenith = 0.61 + 0.19 * max(up, 0.0);
+    vec3 dome = mix(lighting.skyHorizon.rgb, lighting.skyZenith.rgb, zenith);
+    float daylight = smoothstep(0.05, 1.0, lighting.sunDirectionIntensity.w);
+    // Keep the upper sky at the engine's outdoor exposure. Haze near the
+    // horizon supplies a broader fill on upright surfaces in daylight.
+    float horizon = 1.0 - max(up, 0.0);
+    vec3 sky = dome * ((0.255 + 0.19 * daylight * horizon) * lighting.skyZenith.w);
+    // A lower hemisphere approximates diffuse ground return in directions
+    // that escape the traced volume, and supplies the same open-air light without GI.
+    float projectedSun = max(lighting.sunDirectionIntensity.y, 0.0)
+                       * lighting.sunDirectionIntensity.w * 0.31830988618;
+    vec3 ground = (sky + lighting.sunColor.rgb * projectedSun * daylight * min(lighting.skyZenith.w, 1.0))
+                * vec3(0.36, 0.28, 0.20);
+    return mix(ground, sky, 0.5 + 0.5 * up);
 }
 vec3 dynamicSky(vec3 direction) {
     vec3 color=dynamicSkyBackground(direction);

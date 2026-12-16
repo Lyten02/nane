@@ -688,7 +688,7 @@ private:
         std::optional<Bounds> geometry_bounds{};
         std::vector<JointBounds> joint_bounds{};
         std::array<std::uint32_t, model_lod_count> lod_vertex_end{};
-        std::uint32_t gi_first = 0, gi_count = 0;
+        std::uint32_t gi_first = 0, gi_count = 0, gi_coarse_count = 0;
         glm::vec3 gi_albedo{1};
         TextureAlphaDistribution gi_alpha{};
         std::array<std::uint32_t, model_lod_count> lod_first{};
@@ -747,6 +747,7 @@ private:
         SceneNodeId node_id{};
         std::int32_t vertex_offset = 0;
         bool uses_skinned_pool = false;
+        bool static_caster = false;
         OpaqueSurface opaque_surface = OpaqueSurface::generic;
         std::uint8_t lod = 0;
     };
@@ -776,7 +777,15 @@ private:
     void prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent);
     void record_voxel_geometry(VkCommandBuffer command, FrameContext &frame);
     void record_voxel_light(VkCommandBuffer command, FrameContext &frame);
-    void start_voxel_job();
+    void start_voxel_job(unsigned cascade);
+    void prepare_voxel_batch(FrameContext &frame);
+    void prepare_voxel_cascades(FrameContext &frame, glm::vec3 camera, double dt);
+    [[nodiscard]] static std::uint32_t gi_coarse_indices(const CookedModelAsset &model,
+                                                         const CookedModelSubmesh &part) noexcept {
+        // Reuse the cooked canopy and trunk silhouettes when the voxel footprint grows.
+        const auto count = part.lod_count.back();
+        return model.vegetation && count <= part.index_count / 4 ? count : 0U;
+    }
     void snapshot_voxel_scene();
     [[nodiscard]] std::uint32_t append_gi_triangles(std::span<const GiTriangle> triangles);
     void ensure_gi_triangle_capacity(std::uint64_t required);
@@ -801,6 +810,7 @@ private:
     void record_shadow_visibility(VkCommandBuffer command, FrameContext &frame,
                                   std::uint32_t update_mask, std::uint32_t cascades,
                                   std::uint32_t tile_resolution);
+    void prepare_shadow_capacity(FrameContext& frame);
     [[nodiscard]] bool shadow_gpu_visibility_active() const noexcept;
     void create_hiz_targets();
     void destroy_hiz_targets() noexcept;
@@ -845,6 +855,7 @@ private:
     void read_exposure_state(FrameContext& frame);
     void render_static_shadow_map();
     void record_shadow_map(VkCommandBuffer command_buffer, FrameContext &frame);
+    [[nodiscard]] std::uint32_t shadow_update_mask() const noexcept;
     void create_descriptors();
     void create_anti_aliasing_descriptors();
     void destroy_anti_aliasing_descriptors() noexcept;
@@ -1053,12 +1064,20 @@ private:
     bool subsurface_provision_pending_ = false;
     GpuBuffer voxel_geometry_{}, voxel_triangles_{};
     GpuTexture voxel_radiance_{}, voxel_probes_{};
-    glm::vec4 voxel_published_grid_{};
-    glm::vec4 voxel_committed_geometry_{};
-    std::uint32_t voxel_committed_offset_ = 0;
+    struct VoxelCascade {
+        glm::vec4 grid{}; // Published probe origin and cell size. Never points at the staging volume.
+        std::uint32_t offset = 0;
+        double geometry_elapsed = 0, light_elapsed = 0;
+        std::chrono::steady_clock::time_point dirty_since{};
+        bool initialized = false, urgent = false, relight = false;
+    };
+    std::array<VoxelCascade, gi_cascade_count> voxel_cascades_{};
+    unsigned voxel_job_cascade_ = 0, voxel_light_cascade_ = 0;
+    unsigned voxel_next_geometry_ = 0, voxel_next_light_ = 0;
     VkImageLayout voxel_radiance_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
-    DirtyVoxelBricks voxel_dirty_{};
+    std::array<DirtyVoxelBricks, gi_cascade_count> voxel_dirty_{};
     DirtyVoxelBricks voxel_job_region_{};
+    VoxelOverlap voxel_job_overlap_{};
     std::array<std::uint32_t, gi_brick_count> voxel_job_mask_{};
     glm::uvec2 voxel_job_bounds_{};
     std::vector<Bounds> voxel_cluster_bounds_{};
@@ -1087,9 +1106,7 @@ private:
     float lighting_shadow_moon_phase_ = -1.0F; // Negative while the atlas follows the sun.
     float lighting_shadow_aspect_ = 0;
     float lighting_shadow_fov_ = camera_vertical_fov;
-    double gi_light_elapsed_ = 1000.0, gi_geometry_elapsed_ = 1000.0;
-    bool gi_geometry_urgent_ = false;
-    std::chrono::steady_clock::time_point gi_dirty_since_{};
+    std::chrono::steady_clock::time_point voxel_job_since_{};
     VulkanContext* context_ = nullptr;
     SDL_Window* window_ = nullptr;
     Swapchain swapchain_{};
@@ -1231,6 +1248,24 @@ private:
     SkyPanorama sky_panorama_{};
     GpuTexture sky_texture_{};
     GpuTexture shadow_map_{};
+    // Same depth format and light-space grid as the live atlas. Only rigid
+    // model draws without runtime transforms may contribute to these tiles.
+    GpuTexture static_shadow_map_{};
+    VkImageLayout static_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::array<glm::mat4, 4> static_shadow_matrices_{};
+    glm::vec3 static_shadow_sun_{};
+    std::uint32_t static_shadow_valid_ = 0;
+    std::uint32_t static_shadow_seen_ = 0;
+    bool static_shadow_copy_ = false;
+    bool enable_static_shadows_ = true;
+    bool moving_shadow_casters_ = false;
+    bool enable_skin_ranges_ = true;
+    bool enable_spom_visibility_ = true;
+    static constexpr auto spom_visibility_format = VK_FORMAT_R32G32B32A32_UINT;
+    GpuTexture spom_visibility_{};
+    GraphicsPipeline* spom_visibility_depth_ = nullptr;
+    void prepare_spom_visibility(FrameContext& frame);
+    void allocate_static_shadows(std::uint32_t resolution);
     GpuTexture smaa_area_texture_{};
     GpuTexture smaa_search_texture_{};
     std::array<AntiAliasingFrameResources, max_frames_in_flight>
@@ -1441,6 +1476,13 @@ private:
     DeviceObject<VkDescriptorPool> skin_descriptor_pool_{};
     DeviceObject<VkPipelineLayout> skin_pipeline_layout_{};
     DeviceObject<VkPipeline> skin_compute_pipeline_{};
+    DeviceObject<VkPipeline> skin_range_pipeline_{};
+    struct SkinRange {
+        std::uint32_t group, slot;
+        std::array<std::uint32_t, model_lod_count> ends;
+    };
+    static_assert(sizeof(SkinRange) == 32);
+    std::vector<SkinRange> skin_ranges_{};
     std::array<GpuBuffer, 2U> skinned_vertex_pool_{};
     std::uint32_t skinned_pool_vertex_capacity_ = 0U;
     std::uint32_t skinned_pool_vertex_cursor_ = 0U;

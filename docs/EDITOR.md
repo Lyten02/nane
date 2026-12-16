@@ -16,6 +16,12 @@ Set `NANE_PROFILE_STARTUP=1` before launching the editor or game to print elapse
 
 On Windows the editor and games share a per-adapter Vulkan pipeline cache in `%LOCALAPPDATA%\nane\cache\vulkan`. The renderer checks the driver UUID when loading it. Existing project-local `pipeline_cache.bin` files can seed the cache. For an isolated measurement, set `NANE_PIPELINE_CACHE_DIR` to a new directory and use an empty working directory. The GPU driver and the operating system also maintain caches independently.
 
+For a renderer comparison, set one of these environment variables to `0` before launch. Unset it to restore automatic selection. Keep the same scene, camera path, resolution, present mode and anti-aliasing settings across runs.
+
+- `NANE_STATIC_SHADOWS` caches rigid opaque casters for unchanged sun projections. Moving casters still draw each frame that updates the tile. The additional depth atlas is limited to 4096 by 4096.
+- `NANE_SPOM_VISIBILITY` stores the first displaced surface during the full single-sample depth prepass and reuses it in shading. This needs fragment primitive IDs and a sampled RGBA32_UINT color attachment (16 bytes per output pixel). MSAA and unsupported devices trace directly.
+- `NANE_SKIN_RANGES` uses GPU camera and shadow draw counts to skin the required LOD vertex ranges when anti-aliasing is off. Temporal paths retain full vertex history.
+
 ## Scene and Play controls
 
 | Action | Control |

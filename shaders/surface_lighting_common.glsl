@@ -232,6 +232,16 @@ bool usesSkinLighting(uint model, uint profile, float strength)
         (opaqueSkinClass != regularOpaqueClass && model == 2u && profile == 5u && strength > 0.0);
 }
 
+// Use the same broad sky lobe in shade for dry skin, hair and ordinary
+// dielectrics. Direct, punctual and wet highlights are separate terms.
+float drySkyExposure(float skyAccess, float visibility, float nDotL)
+{
+    const float sunAccess = frame.sunDirectionIntensity.w > 0.0
+        ? visibility * smoothstep(-0.02, 0.16, nDotL) : 1.0;
+    const float openLobe = skyAccess * skyAccess;
+    return mix(0.06 + 0.14 * openLobe, 1.0, sunAccess);
+}
+
 PbrLightingComponents evaluateLitSurfaceWithCurvature(
     vec3 clampedBaseColor,
     vec3 materialParameters,
@@ -247,10 +257,10 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
     const vec3 viewDirection =
         normalize(frame.cameraPosition.xyz - worldPosition);
     float splash = 0.0;
-    float wet = lighting.rain.y;
-    if ((wet > 0.0 || lighting.rain.x > 0.0) && rainExposed(worldPosition)) {
+    float wet = 0.0;
+    if ((lighting.rain.y > 0.0 || lighting.rain.x > 0.0) && rainExposed(worldPosition)) {
         float facing = smoothstep(-.15,.75,geomNormal.y);
-        wet *= facing;
+        wet = lighting.rain.y * facing;
         clampedBaseColor *= 1.0-.27*wet*(1.0-materialParameters.x);
         materialParameters.y = mix(materialParameters.y,min(materialParameters.y,.19),wet*.82);
         float nearby = 1.0-smoothstep(5.0,16.0,length(frame.cameraPosition.xyz-worldPosition));
@@ -277,12 +287,13 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         const vec3 e0 = skinEnvironmentReflectance(skin.f0, nDotV, skin.roughness.x);
         const vec3 e1 = skinEnvironmentReflectance(skin.f0, nDotV, skin.roughness.y);
         const vec3 reflection = reflect(-viewDirection, normal);
-        const float horizon = clamp(1.0 + dot(reflection, geomNormal), 0.0, 1.0);
+        const float horizon = smoothstep(-0.12, 0.22, dot(reflection, geomNormal));
         const float ao = clamp(materialParameters.z, 0.0, 1.0);
         const float specularVisibility = skySpecularVisibility(worldPosition, reflection,
             0.5 * (skin.roughness.x + skin.roughness.y));
+        const float exposure = drySkyExposure(skyVisibility, rawVisibility, dot(geomNormal, lightDirection));
         lit.specular += skinEnvironmentSpecular(reflection, skin.roughness, e0, e1)
-            * (0.5 * horizon * horizon * ao * frame.skyAmbient.a * specularVisibility);
+            * (0.5 * horizon * ao * frame.skyAmbient.a * specularVisibility * mix(exposure, 1.0, wet));
         lit.diffuse += (1.0 - 0.5 * (e0 + e1)) * skin.albedo * diffuseAmbient * ao;
         const PbrLightingComponents local = evaluatePunctualSkin(
             skin, normal, geomNormal, viewDirection, worldPosition);
@@ -306,9 +317,21 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         }
     }
     const float roughness = clamp(materialParameters.y, pbrMinimumRoughness, 1.0);
+    // A normal map can tilt the reflection below the geometric surface.
+    // Suppress sky leakage there, especially on dry, rough dielectrics.
+    const vec3 reflected = reflect(-viewDirection, normal);
+    const float horizon = smoothstep(-0.12, 0.22, dot(geomNormal, reflected));
+    const float dryDielectric = (1.0 - clamp(materialParameters.x, 0.0, 1.0))
+        * smoothstep(0.22, 0.52, roughness) * (1.0 - wet);
+    const float skyAccess = clamp(skyVisibility, 0.0, 1.0);
+    const float cavity = clamp(materialParameters.z, 0.0, 1.0);
+    const float exposure = drySkyExposure(skyAccess, rawVisibility, dot(geomNormal, lightDirection));
+    const float reflectanceVisibility = mix(0.28, 0.0, dryDielectric);
+    const float specularAccess = skyAccess * mix(1.0, exposure * cavity, dryDielectric)
+        * mix(reflectanceVisibility, 1.0, horizon);
     const vec3 environmentRadiance =
         sampleEnvironment(normal, viewDirection, roughness)
-        * (frame.skyAmbient.a * skyVisibility);
+        * (frame.skyAmbient.a * specularAccess);
     PbrLightingComponents lightingComponents = evaluatePbrLightingSubsurfaceComponents(
         clampedBaseColor,
         materialParameters,

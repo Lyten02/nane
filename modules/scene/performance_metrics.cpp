@@ -696,6 +696,8 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     timing("time_of_day_end", result.lighting.hour);
     timing("day_length_seconds", result.lighting.day_seconds);
     timing("gi_extent", result.lighting.gi_extent);
+    timing("gi_distance", result.lighting.gi_distance);
+    timing("gi_effective_distance", gi_effective_distance(result.lighting));
     timing("gi_strength", result.lighting.gi_strength);
     timing("gi_update_hz", result.lighting.gi_update_hz);
     integer("gi_triangle_budget", result.lighting.triangle_budget);

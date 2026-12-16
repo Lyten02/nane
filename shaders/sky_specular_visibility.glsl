@@ -16,7 +16,7 @@ vec2 skyEdgeCoverage(vec3 axis, vec3 plane, float coordinate, float height,
 float skySpecularVisibility(vec3 position, vec3 reflection, float roughness)
 {
     if (voxelGiCompiled && lighting.options.y > 0.5) {
-        return sampleProbeGrid(position, reflection, lighting.volumeOriginCell, false).a;
+        return sampleVoxelCascades(position, reflection, false).a;
     }
     // The GGX slope scale is perceptual roughness squared. Reflection across
     // a tilted microfacet deflects the incident ray by twice the facet angle.

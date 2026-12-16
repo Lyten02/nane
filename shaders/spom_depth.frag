@@ -13,6 +13,12 @@ layout(location = 0) in vec3 inWorldNormal;
 layout(location = 4) in vec3 inWorldPosition;
 layout(location = 6) in vec2 inUv;
 layout(location = 13) flat in uint inLodToken;
+#ifdef NANE_SPOM_VISIBILITY
+// Reverse Z. The traced ray only moves away from the camera. The
+// visibility resolve consumes this exact depth, including the clamp below.
+layout(depth_less) out float gl_FragDepth;
+layout(location = 0) out uvec4 outVisibility;
+#endif
 void main()
 {
 #ifdef NANE_SPOM_SHADOW
@@ -32,5 +38,13 @@ void main()
     gl_FragDepth = clamp(gl_FragCoord.z + depthOffset, 0.0, 1.0);
 #else
     gl_FragDepth = spomDeviceDepth(projection, hit.world);
+#ifdef NANE_SPOM_VISIBILITY
+    // Do not let interpolation or reprojection roundoff break depth_less.
+    gl_FragDepth = min(gl_FragDepth, gl_FragCoord.z);
+    // Keep the two identities separate: one mesh instance can overlap itself.
+    // The attachment is depth tested, so only the winning sample survives.
+    outVisibility = uvec4(inLodToken, uint(gl_PrimitiveID), floatBitsToUint(hit.depth),
+                          floatBitsToUint(gl_FragDepth));
+#endif
 #endif
 }

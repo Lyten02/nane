@@ -45,6 +45,7 @@ struct FrameContext {
     bool workload_was_enabled = false;
     bool shadow_was_updated = false;
     bool shadow_gpu_visibility = false;
+    bool spom_visibility_bound = false;
     glm::mat4 rendered_view_projection{1.0F};
     glm::vec3 rendered_camera_position{0.0F};
     bool visibility_was_updated = false;
@@ -67,6 +68,9 @@ struct FrameContext {
     std::uint32_t scene_color_first_instance = 0U;
     GpuVisibilityFrame visibility{};
     GpuBuffer skin_palette_buffer{};
+    GpuBuffer skin_ranges{}, skin_dispatches{};
+    std::uint64_t skin_range_revision = 0;
+    std::uint32_t skin_range_count = 0;
     VkDeviceSize skin_palette_capacity_bytes = 0U;
     std::uint64_t skin_uploaded_palette_revision = 0U;
     VkDescriptorSet skin_frame_set = VK_NULL_HANDLE;

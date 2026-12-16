@@ -30,6 +30,7 @@ public:
     GraphicsPipeline* grass{};
     GraphicsPipeline* snow{};
     GraphicsPipeline* wireframe{};
+    GraphicsPipeline* visibility_resolve{};
     GraphicsPipeline* opaque{};
     GraphicsPipeline* standard{};
     GraphicsPipeline* skin{};

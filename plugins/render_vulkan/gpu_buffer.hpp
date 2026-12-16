@@ -29,6 +29,8 @@ public:
     void destroy() noexcept;
 
     void write(std::span<const std::byte> bytes, VkDeviceSize offset = 0);
+    // Source and mapped destination have the same logical layout.
+    void write_ranges(std::span<const std::byte> bytes, std::span<const VkBufferCopy> ranges);
     void invalidate(
         VkDeviceSize offset = 0,
         VkDeviceSize size = VK_WHOLE_SIZE);

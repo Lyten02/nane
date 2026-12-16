@@ -49,6 +49,22 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
     const bool result = runtime_transforms_.set(id, transform);
     if (revision != runtime_transforms_.revision()) {
         if (!sky_occluders_by_node_.empty()) refit_sky_occluder(id);
+        // A snapshot registers every instance, including buildings. Promote
+        // a whole instanced draw on its first actual motion until the next
+        // snapshot. Invalidate the old depth, including the vacated footprint.
+        if (id.index < node_record_heads_.size()) {
+            for (auto i = node_record_heads_[id.index]; i < visibility_sources_.size() &&
+                 i < node_record_next_.size(); i = node_record_next_[i]) {
+                const auto group = static_cast<std::uint32_t>(visibility_sources_[i].center.w);
+                if (group < 2U || group - 2U >= editor_model_draws_.size()) continue;
+                auto& draw = editor_model_draws_[group - 2U];
+                if (draw.static_caster) {
+                    draw.static_caster = false;
+                    moving_shadow_casters_ = true;
+                    static_shadow_valid_ = 0;
+                }
+            }
+        }
         shadow_dirty_ = true;
         if (gi_provisioned_)
             voxel_scene_.set_transform(id, transform, voxel_dirty_);
@@ -69,6 +85,7 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
     if (settings.foliage_alpha.mode != previous_alpha.mode ||
         (settings.foliage_alpha.mode == FoliageAlphaMode::distance && settings.foliage_alpha.distance_m != previous_alpha.distance_m))
         invalidate_temporal_history();
+    static_shadow_valid_ = 0;
     visibility_settings_ = settings;
     hiz_valid_ = false;
     packet_document_revision_ = 0;

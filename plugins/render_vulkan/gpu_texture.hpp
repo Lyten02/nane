@@ -44,7 +44,7 @@ public:
         std::uint32_t width,
         std::uint32_t height,
         VkFormat format,
-        std::string_view debug_name);
+        std::string_view debug_name, bool transfer_dst = false);
     void create_sampled(
         VulkanContext& context,
         std::uint32_t width,

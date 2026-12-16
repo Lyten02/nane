@@ -13435,6 +13435,14 @@ void EditorUi::build_performance(
     lighting_changed |= ImGui::IsItemDeactivatedAfterEdit() &&
         (!scene.lighting || scene.lighting->gi_strength != lighting.gi_strength);
     ImGui::SetItemTooltip("Scales diffuse skylight and bounced light. 0 removes them. 1 is the default.");
+    if (ImGui::SliderFloat("GI distance", &lighting.gi_distance, 0, gi_coverage(lighting.gi_extent),
+                           lighting.gi_distance == 0 ? "Auto" : "%.0f m", ImGuiSliderFlags_AlwaysClamp))
+        static_cast<void>(renderer.set_lighting_settings(lighting));
+    lighting_changed |= ImGui::IsItemDeactivatedAfterEdit() &&
+        (!scene.lighting || scene.lighting->gi_distance != lighting.gi_distance);
+    ImGui::SetItemTooltip("Distance from the camera. Set to 0 for automatic range. Each cascade doubles the voxel size.");
+    ImGui::TextDisabled("GI range %.1f m, near voxel %.2f m", gi_effective_distance(lighting),
+                        lighting.gi_extent / gi_resolution);
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     if (lighting_changed) {

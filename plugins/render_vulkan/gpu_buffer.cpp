@@ -112,6 +112,22 @@ void GpuBuffer::write(
         static_cast<VkDeviceSize>(bytes.size_bytes())));
 }
 
+void GpuBuffer::write_ranges(const std::span<const std::byte> bytes,
+                             const std::span<const VkBufferCopy> ranges) {
+    if (ranges.empty()) return;
+    VkDeviceSize low = size_, high = 0;
+    for (const auto& range : ranges) {
+        const auto offset = range.srcOffset;
+        if (!mapped_data_ || !range.size || offset > size_ || range.size > size_ - offset ||
+            offset > bytes.size() || range.size > bytes.size() - offset)
+            fatal("Attempted invalid ranged write to GPU buffer.");
+        std::memcpy(static_cast<std::byte*>(mapped_data_) + offset, bytes.data() + offset, range.size);
+        if (offset < low) low = offset;
+        if (offset + range.size > high) high = offset + range.size;
+    }
+    VK_CHECK(vmaFlushAllocation(context_->allocator(), allocation_, low, high - low));
+}
+
 void GpuBuffer::invalidate(
     const VkDeviceSize offset,
     const VkDeviceSize requested_size) {
