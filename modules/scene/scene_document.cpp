@@ -1332,7 +1332,7 @@ SceneRenderView SceneDocument::build_render_view(
     SceneNodeId ground_id{};
     SceneGpuInstance ground{};
     bool has_ground = false;
-    bool terrain_visible = false;
+    SceneNodeId terrain_id{};
     bool sky_visible = false;
     bool sun_visible = false;
     bool ocean_visible = false;
@@ -1414,9 +1414,8 @@ SceneRenderView SceneDocument::build_render_view(
                         {w.transparency, w.sound_volume, std::cos(heading), std::sin(heading)}});
                 }
             }
-            terrain_visible =
-                terrain_visible ||
-                slot.value.kind == SceneNodeKind::terrain;
+            if (!terrain_id && slot.value.kind == SceneNodeKind::terrain)
+                terrain_id = id_for_index(index);
             sky_visible =
                 sky_visible ||
                 slot.value.kind == SceneNodeKind::environment;
@@ -1508,7 +1507,7 @@ SceneRenderView SceneDocument::build_render_view(
         .local_lights = light_output,
         .revision = content_revision_,
         .has_ground = has_ground,
-        .terrain_visible = terrain_visible,
+        .terrain_visible = static_cast<bool>(terrain_id),
         .snow_surface = snow_surface,
         .sky_visible = sky_visible,
         .sun_visible = sun_visible,
@@ -1521,6 +1520,7 @@ SceneRenderView SceneDocument::build_render_view(
         .local_lights_overflow = local_lights_overflow,
         .vegetation_overflow = vegetation_overflow,
         .ground_id = ground_id,
+        .terrain_id = terrain_id,
         .cube_ids = render_cube_ids_,
         .ocean_bathymetry = ocean_bathymetry,
     };

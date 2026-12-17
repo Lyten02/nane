@@ -66,6 +66,15 @@ GrassWindUniform project_wind(const NaneVegetationV1* provider, const GrassWindS
 
 namespace {
 
+#if NANE_EDITOR_ENABLED
+// lodKeep uses 4x4 or 8x8 ordered dithering. Retain the low pixel bits
+// when moving the viewport over a tiny, private depth and ID target.
+constexpr std::int32_t pick_tile_size = 8;
+constexpr VkOffset2D pick_tile_pixel(VkOffset2D pixel) noexcept {
+    return {pixel.x % pick_tile_size, pixel.y % pick_tile_size};
+}
+#endif
+
 struct Vertex {
     float position[3];
     float normal[3];
@@ -932,6 +941,14 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     max_skinned_pool_vertices_ = std::min<std::uint32_t>(
         16'777'216U, context.properties().limits.maxStorageBufferRange /
                          static_cast<std::uint32_t>(model_vertex_stride_));
+    if (editor_output_enabled_) {
+        const std::size_t capacity = scene_draw_capacity_;
+        selection_.instance_tags.reserve(capacity + 1U);
+        selection_.draws.reserve(capacity * 2U);
+        selection_.node_tags.resize(max_scene_nodes);
+        selection_.others.reserve(max_scene_nodes);
+        selection_.hierarchy.reserve(max_scene_nodes);
+    }
     editor_scene_instances_.reserve(
         scene_draw_capacity_);
     local_lights_.reserve(maximum_local_lights);
@@ -1064,6 +1081,9 @@ void VulkanRenderer::shutdown() noexcept {
     destroy_display_mapping_resources();
 #if NANE_EDITOR_ENABLED
     destroy_editor_viewport();
+    selection_ = {};
+    pending_pick_.reset();
+    completed_pick_.reset();
     editor_scene_instances_.clear();
     model_occluders_.clear();
     clear_sky_occluders();
@@ -1193,6 +1213,22 @@ void VulkanRenderer::create_frame_contexts() {
                 scene_instance_capacity * sizeof(RuntimeGpuInstance);
             const std::uint64_t scene_upload_bytes =
                 scene_buffer_bytes + scene_instance_capacity * 2U * sizeof(std::uint32_t);
+            if (editor_output_enabled_) {
+                frame.pick_ids.create_render_target(*context_, pick_tile_size, pick_tile_size, VK_FORMAT_R32_UINT,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, VK_FILTER_NEAREST, "editor pick IDs");
+                frame.pick_depth.create_render_target(*context_, pick_tile_size, pick_tile_size, swapchain_.depth_format(),
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+                    VK_FILTER_NEAREST, "editor pick depth");
+                frame.pick_readback.create(*context_, sizeof(std::uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                    "editor picked instance");
+                frame.selection_tags.create(*context_, (scene_instance_capacity + 1U) * sizeof(std::uint32_t),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO,
+                    VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                    "editor selection tags");
+            }
             frame.scene_instance_buffer.create(
                 *context_,
                 static_cast<VkDeviceSize>(scene_buffer_bytes),
@@ -1259,6 +1295,10 @@ void VulkanRenderer::destroy_frame_contexts() noexcept {
 #if NANE_EDITOR_ENABLED
         frame.game_ui_vertex_buffer.destroy();
         frame.game_ui_vertex_count = 0U;
+        frame.selection_tags.destroy();
+        frame.pick_ids.destroy();
+        frame.pick_depth.destroy();
+        frame.pick_readback.destroy();
         frame.scene_upload_buffer.destroy();
         frame.scene_instance_buffer.destroy();
 #endif
@@ -1323,6 +1363,14 @@ void VulkanRenderer::create_editor_viewport(const VkExtent2D extent) {
             "The swapchain color format cannot be sampled by the editor "
             "viewport.");
     }
+    VkFormatProperties mask_properties{};
+    vkGetPhysicalDeviceFormatProperties(context_->physical_device(), VK_FORMAT_R32_UINT, &mask_properties);
+    constexpr auto required_mask_features = required_color_features | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    if ((mask_properties.optimalTilingFeatures & required_mask_features) != required_mask_features)
+        fatal("Editor selection requires a sampled R32_UINT color attachment with transfer source support.");
+    editor_viewport_.selection_mask.create_render_target(*context_, extent.width, extent.height, VK_FORMAT_R32_UINT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_FILTER_NEAREST, "editor selection mask");
     editor_viewport_.color.create_render_target(
         *context_,
         extent.width,
@@ -1348,6 +1396,7 @@ void VulkanRenderer::create_editor_viewport(const VkExtent2D extent) {
 }
 
 void VulkanRenderer::destroy_editor_viewport() noexcept {
+    editor_viewport_.selection_mask.destroy();
     editor_viewport_.depth.destroy();
     editor_viewport_.color.destroy();
     editor_viewport_.color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1386,6 +1435,7 @@ bool VulkanRenderer::prepare_editor_viewport(VkExtent2D extent) {
     destroy_anti_aliasing_targets();
     destroy_editor_viewport();
     create_editor_viewport(extent);
+    bind_selection_resources();
     create_anti_aliasing_targets();
     fsr3_upscaler_.initialize(*context_, extent);
     if (anti_aliasing_.method == AntiAliasingMethod::fsr3 &&
@@ -3530,6 +3580,64 @@ std::optional<SceneNodeId> VulkanRenderer::pick_editor_scene(
     return pick.node ? std::optional{pick.node} : std::nullopt;
 }
 
+void VulkanRenderer::set_editor_selection(
+    const SceneDocument& scene, const ScenePick active, const std::span<const SceneNodeId> others) {
+    if (!editor_output_enabled_ || !authored_scene_enabled_) return;
+    auto& selection = selection_;
+    if (!selection.dirty && active.node == selection.active.node && active.placement == selection.active.placement &&
+        std::ranges::equal(others, selection.others)) return;
+    selection.dirty = false;
+    selection.active = active;
+    selection.others.assign(others.begin(), others.end());
+    selection.visible = false;
+    if (!scene.valid(active.node)) return;
+
+    // Preorder propagates a folder or prefab selection even through collapsed rows.
+    // Children selected separately keep their own outline and active status.
+    auto& nodes = selection.node_tags;
+    std::ranges::fill(nodes, 0U);
+    for (const auto id : others)
+        if (scene.valid(id)) nodes[id.index] = id.index + 1U;
+    nodes[active.node.index] = (active.node.index + 1U) | 0x80000000U;
+    scene.build_hierarchy_rows(selection.hierarchy, {}, SceneHierarchyScope::all);
+    auto& tags = selection.instance_tags;
+    tags.assign(scene_metadata_.size() + 1U, 0U);
+    for (const auto& row : selection.hierarchy) {
+        auto& tag = nodes[row.id.index];
+        if (!tag && row.depth) {
+            const auto parent = scene.parent(row.id);
+            assert(parent && parent.index < nodes.size());
+            tag = nodes[parent.index];
+        }
+        if (row.id == terrain_id_) tags[0] = tag;
+    }
+    // Entry zero belongs to the built-in heightfield. All other entries use
+    // source indices, independent of camera culling, sorting and LOD fades.
+    for (std::size_t i = 0; i < scene_metadata_.size(); ++i) {
+        const auto& record = scene_metadata_[i];
+        const auto id = record.selection_id();
+        if (!scene.valid(id) || (id == active.node && active.placement && record.placement != active.placement))
+            continue;
+        tags[i + 1U] = nodes[id.index];
+    }
+    selection.visible = std::ranges::any_of(tags, [](auto tag) { return tag != 0U; });
+    selection.batches_dirty = true;
+    ++selection.revision;
+}
+
+bool VulkanRenderer::request_viewport_pick(const ViewportPick& pick) noexcept {
+    if (pending_pick_ || !editor_output_enabled_ || !authored_scene_enabled_ || !editor_scene_visible_ ||
+        mode_ != RunMode::scene || !(pick.uv.x >= 0 && pick.uv.x <= 1 && pick.uv.y >= 0 && pick.uv.y <= 1))
+        return false;
+    pending_pick_ = pick;
+    pending_pick_->result.reset();
+    return true;
+}
+
+std::optional<ViewportPick> VulkanRenderer::take_viewport_pick() noexcept {
+    return std::exchange(completed_pick_, std::nullopt);
+}
+
 ScenePick VulkanRenderer::pick_editor_instance(
     glm::vec3 ray_origin, glm::vec3 ray_direction, SceneNodeId restrict_to) const noexcept {
     const float length_squared = glm::dot(ray_direction, ray_direction);
@@ -3676,6 +3784,9 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     has_grass_waves_ = false;
     scene_wind_ = {};
     alpha_masked_model_instances_ = 0U;
+    selection_.dirty = true;
+    selection_.visible = false;
+    ++pick_generation_;
     scene_metadata_.clear();
     local_lights_.clear();
     runtime_light_count_ = 0;
@@ -3981,6 +4092,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         }
     }
     editor_terrain_visible_ = view.terrain_visible;
+    terrain_id_ = view.terrain_id;
     editor_sky_visible_ = view.sky_visible;
     editor_sun_visible_ = view.sun_visible;
     if (cpu_count) {
@@ -4358,6 +4470,9 @@ void VulkanRenderer::reset_editor_asset_cache([[maybe_unused]] bool keep_texture
     }
     visible_model_draws_.clear();
     editor_scene_instances_.clear();
+    selection_.dirty = true;
+    selection_.visible = false;
+    ++pick_generation_;
     editor_model_assets_.clear();
     editor_model_asset_lookup_.clear();
     prev_committed_runtime_revision_ = 0U;
@@ -5376,6 +5491,10 @@ void VulkanRenderer::detect_msaa_support() {
     msaa_supported_sample_counts_ =
         limits.framebufferColorSampleCounts &
         limits.framebufferDepthSampleCounts & color & depth;
+#if NANE_EDITOR_ENABLED
+    if (editor_output_enabled_)
+        msaa_supported_sample_counts_ &= exact_format_samples(VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+#endif
     msaa_supported_sample_counts_ |= VK_SAMPLE_COUNT_1_BIT;
 
     const auto sampled_depth = exact_format_samples(
@@ -5422,6 +5541,7 @@ void VulkanRenderer::prepare_msaa_targets_for_frame(const std::size_t frame_inde
     const VkSampleCountFlagBits samples = is_msaa(anti_aliasing_.method)
         ? vk_msaa_samples(anti_aliasing_.method) : VK_SAMPLE_COUNT_1_BIT;
     if (targets.color && targets.color.samples() == samples) return;
+    targets.selection_mask.destroy();
     targets.depth.destroy();
     targets.color.destroy();
     targets.depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -5435,6 +5555,13 @@ void VulkanRenderer::prepare_msaa_targets_for_frame(const std::size_t frame_inde
         fatal("Cannot create MSAA targets for an empty extent.");
     }
     const bool four_samples = samples == VK_SAMPLE_COUNT_4_BIT;
+#if NANE_EDITOR_ENABLED
+    if (editor_output_enabled_) {
+        targets.selection_mask.create_multisampled_render_target(*context_, extent.width, extent.height,
+            VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, samples,
+            "MSAA editor selection mask");
+    }
+#endif
     targets.color.create_multisampled_render_target(
         *context_, extent.width, extent.height, aa_color_format,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -5618,6 +5745,7 @@ void VulkanRenderer::destroy_anti_aliasing_targets() noexcept {
 #endif
     destroy_subsurface_targets();
     for (auto& resources : anti_aliasing_frames_) {
+        resources.msaa.selection_mask.destroy();
         resources.msaa.depth.destroy();
         resources.msaa.color.destroy();
         resources.msaa.depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -5836,6 +5964,26 @@ void VulkanRenderer::destroy_subsurface_descriptors() noexcept {
     }
 }
 
+#if NANE_EDITOR_ENABLED
+void VulkanRenderer::bind_selection_resources() noexcept {
+    // Only during initial setup or after all uses of the old viewport have retired.
+    if (!editor_output_enabled_ || !authored_scene_enabled_) return;
+    const auto& mask = editor_viewport_.selection_mask;
+    const VkDescriptorImageInfo image{mask.sampler(), mask.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    for (auto& frame : frames_) {
+        const VkDescriptorBufferInfo buffer{frame.selection_tags.handle(), 0, frame.selection_tags.size()};
+        const std::array writes{
+            VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = frame.scene_descriptor_set, .dstBinding = 7, .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer},
+            VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = frame.scene_descriptor_set, .dstBinding = 8, .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image}};
+        vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+}
+#endif
+
 void VulkanRenderer::create_descriptors() {
     constexpr std::uint32_t descriptor_set_count =
         max_frames_in_flight * 2U;
@@ -5846,11 +5994,11 @@ void VulkanRenderer::create_descriptors() {
         },
         VkDescriptorPoolSize{
             .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .descriptorCount = descriptor_set_count * 3U,
+            .descriptorCount = descriptor_set_count * 4U,
         },
         VkDescriptorPoolSize{
             .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .descriptorCount = descriptor_set_count * 3U,
+            .descriptorCount = descriptor_set_count * 4U,
         },
     };
     const VkDescriptorPoolCreateInfo pool_info{
@@ -6075,6 +6223,9 @@ void VulkanRenderer::create_descriptors() {
             vkUpdateDescriptorSets(context_->device(), 1, &write, 0, nullptr);
         }
     }
+#if NANE_EDITOR_ENABLED
+    bind_selection_resources();
+#endif
 }
 
 void VulkanRenderer::create_anti_aliasing_descriptors() {
@@ -8386,10 +8537,16 @@ void VulkanRenderer::create_pipeline() {
                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                      .descriptorCount = 1,
                                      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT},
+        VkDescriptorSetLayoutBinding{7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     const VkDescriptorSetLayoutCreateInfo descriptor_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = static_cast<std::uint32_t>(bindings.size()),
+#if NANE_EDITOR_ENABLED
+        .bindingCount = editor_output_enabled_ ? static_cast<std::uint32_t>(bindings.size()) : 7U,
+#else
+        .bindingCount = 7U,
+#endif
         .pBindings = bindings.data(),
     };
     VK_CHECK(vkCreateDescriptorSetLayout(
@@ -10363,6 +10520,65 @@ void VulkanRenderer::create_pipeline() {
             return define_pipeline(info, debug_name);
         };
 
+#if NANE_EDITOR_ENABLED
+    if (editor_output_enabled_ && authored_scene_enabled_) {
+        constexpr VkFormat mask_format = VK_FORMAT_R32_UINT;
+        auto target = rendering_info;
+        target.pColorAttachmentFormats = &mask_format;
+        auto depth = depth_stencil;
+        depth.depthWriteEnable = VK_FALSE;
+        depth.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+        const std::array entries{VkSpecializationMapEntry{11U, 0U, sizeof(VkBool32)},
+                                 VkSpecializationMapEntry{7U, sizeof(VkBool32), sizeof(VkBool32)}};
+        auto samples = multisampling;
+        const auto make_mask = [&](const char* vertex, const char* fragment,
+                                   VkPipelineVertexInputStateCreateInfo input, std::uint32_t attributes,
+                                   bool procedural = false) {
+            const bool terrain = input.pVertexBindingDescriptions == &terrain_vertex_binding;
+            auto mask_stages = stages;
+            mask_stages[0].module = cached_shader(vertex);
+            const std::array<VkBool32, 2> values{depth.depthWriteEnable, VK_TRUE};
+            const VkSpecializationInfo specialize{procedural ? 2U : 1U, entries.data(), sizeof(values), values.data()};
+            mask_stages[0].pSpecializationInfo = &specialize;
+            mask_stages[1].module = cached_shader(fragment);
+            mask_stages[1].pSpecializationInfo = nullptr;
+            input.vertexAttributeDescriptionCount = attributes;
+            auto info = pipeline_info;
+            info.pStages = mask_stages.data();
+            info.pNext = &target;
+            info.pMultisampleState = &samples;
+            info.pDepthStencilState = &depth;
+            info.pVertexInputState = &input;
+            if (terrain) info.pInputAssemblyState = &terrain_input_assembly;
+            if (attributes > 1U) info.pDynamicState = &model_dynamic_state;
+            auto* result = define_pipeline(info, depth.depthWriteEnable ? "editor pixel pick" : "editor selection mask");
+            result->compile();
+            return result;
+        };
+        const auto make_geometry = [&](SpatialPipelines& mask, VkSampleCountFlagBits count) {
+            samples.rasterizationSamples = count;
+            mask.scene = make_mask("selection.vert.spv", "selection.frag.spv", vertex_input, 1);
+            mask.terrain = make_mask("selection_terrain.vert.spv", "selection.frag.spv", terrain_vertex_input, 1);
+            mask.models = make_mask("selection_model.vert.spv", "selection_model.frag.spv", editor_model_depth_vertex_input, 2);
+            mask.models->grass = make_mask("selection_model.vert.spv", "selection_model.frag.spv", editor_model_depth_vertex_input, 2, true);
+            mask.models->card = make_mask("selection_card.vert.spv", "selection_card.frag.spv", editor_model_depth_vertex_input, 2);
+            mask.spom_models = make_mask("selection_spom.vert.spv", "selection_spom.frag.spv", editor_model_vertex_input, 3);
+        };
+        make_geometry(selection_geometry_, VK_SAMPLE_COUNT_1_BIT);
+        for (std::size_t i = 0; i < msaa_samples.size(); ++i)
+            if (msaa_supported_sample_counts_ & msaa_samples[i])
+                make_geometry(selection_msaa_geometry_[i], msaa_samples[i]);
+        // Resolve the nearest fragment, including overlapping transparent surfaces,
+        // without changing scene depth or requiring per-sample ID readbacks.
+        depth.depthWriteEnable = VK_TRUE;
+        depth.depthCompareOp = VK_COMPARE_OP_GREATER;
+        make_geometry(pick_geometry_, VK_SAMPLE_COUNT_1_BIT);
+        selection_outline_ = create_fullscreen_pipeline("selection_outline.frag.spv", color_format,
+            pipeline_layout_, hud_blend_attachment, VK_FORMAT_UNDEFINED, "editor selection outline");
+        selection_outline_->compile();
+    }
+#endif
+
     if (fog_supported_) {
         auto fog_blend_attachment = hud_blend_attachment;
         // Fog changes radiance only; preserve scene alpha used by other passes.
@@ -10723,6 +10939,10 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     graphics_pipelines_.clear();
     pipeline_shaders_.clear();
 #if NANE_EDITOR_ENABLED
+    selection_geometry_ = {};
+    pick_geometry_ = {};
+    for (auto& mask : selection_msaa_geometry_) mask = {};
+    selection_outline_ = nullptr;
     cpu_particle_pipeline_ = nullptr;
     particle_pipeline_ = nullptr;
     decal_pipeline_ = nullptr;
@@ -10945,6 +11165,26 @@ bool VulkanRenderer::draw_frame(
         frame.snow_revision = snow_surface_.revision();
     }
     complete_screenshot(frame);
+#if NANE_EDITOR_ENABLED
+    if (frame.pick) {
+        auto pick = *frame.pick;
+        frame.pick.reset();
+        // The normal frame fence also owns this four-byte readback. A scene
+        // rebuild may have assigned the same source index to another node.
+        if (frame.pick_generation == pick_generation_) {
+            std::uint32_t id{};
+            frame.pick_readback.invalidate(0, sizeof(id));
+            std::memcpy(&id, frame.pick_readback.mapped_data(), sizeof(id));
+            if (id == 0) pick.result = ScenePick{};
+            else if (id == 1) pick.result = ScenePick{terrain_id_};
+            else if (id - 2U < scene_metadata_.size()) {
+                const auto& meta = scene_metadata_[id - 2U];
+                pick.result = ScenePick{meta.selection_id(), meta.placement};
+            }
+        }
+        completed_pick_ = pick;
+    }
+#endif
     read_gpu_timestamps(frame, timings);
     read_gpu_visibility(frame);
     read_local_light_statistics(frame);
@@ -11416,6 +11656,8 @@ void VulkanRenderer::record_commands(
     VK_CHECK(vkBeginCommandBuffer(command_buffer, &begin_info));
 
 #if NANE_EDITOR_ENABLED
+    frames_[frame_index_].pick = std::exchange(pending_pick_, std::nullopt);
+    frames_[frame_index_].pick_generation = 0;
     if (!editor_scene_visible_) {
         auto& slot = frames_[frame_index_];
         slot.local_light_culling_was_updated = false;
@@ -11447,6 +11689,11 @@ void VulkanRenderer::record_commands(
     }
 #if NANE_EDITOR_ENABLED
     record_editor_scene_upload(command_buffer, frame);
+    if (selection_.visible && frame.selection_revision != selection_.revision) {
+        // This frame's fence has completed. Other frames keep their previous tags.
+        frame.selection_tags.write(std::as_bytes(std::span{selection_.instance_tags}));
+        frame.selection_revision = selection_.revision;
+    }
     frame.visibility_was_updated = gpu_visibility_active() && !gpu_visibility_bypassed_ &&
                                    (frame.visibility.scene_revision != gpu_scene_revision_ ||
                                     frame.visibility.view_revision != gpu_visibility_revision_);
@@ -11678,13 +11925,17 @@ void VulkanRenderer::record_commands(
             const TransparentModelPipelines* const transparent_pipelines = nullptr,
             GraphicsPipeline* const depth_write_editor_model_pipeline = nullptr,
             GraphicsPipeline* const depth_write_spom_editor_model_pipeline = nullptr,
-            bool visibility_only = false) {
+            bool visibility_only = false,
+            bool selection_pass = false,
+            std::optional<VkOffset2D> pick_pixel = std::nullopt) {
 #if !NANE_EDITOR_ENABLED
+            static_cast<void>(pick_pixel);
             static_cast<void>(editor_model_pipeline);
             static_cast<void>(spom_editor_model_pipeline);
             static_cast<void>(transparent_pipelines);
             static_cast<void>(depth_write_editor_model_pipeline);
             static_cast<void>(depth_write_spom_editor_model_pipeline);
+            static_cast<void>(selection_pass);
 #endif
             const bool instancing = mode_ == RunMode::instancing;
             bool draw_sky = !depth_only && !instancing;
@@ -12030,6 +12281,65 @@ void VulkanRenderer::record_commands(
                     VK_INDEX_TYPE_UINT16);
             };
             bind_builtin_meshes();
+#if NANE_EDITOR_ENABLED
+            if (selection_pass) {
+                ModelDrawState state{};
+                const auto emit_model = [&](std::size_t i) {
+                    assert(i < model_draws.size());
+                    const auto& draw = model_draws[i];
+                    const bool spom = draw.tessellation.enabled();
+                    const auto cull = (draw.coverage & material_coverage_two_sided_bit)
+                        ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+                    auto* pipeline = model_geometry_pipeline(spom ? spom_editor_model_pipeline : editor_model_pipeline, draw);
+                    record_model_draw(draw, i, pipeline, cull, spom, false, 0U, false, state);
+                };
+                if (pick_pixel) {
+                    // Translate the viewport, keeping perspective, derivatives and
+                    // the LOD dither phase of the clicked pixel. Only shade that pixel.
+                    const auto local = pick_tile_pixel(*pick_pixel);
+                    const VkViewport viewport{static_cast<float>(local.x - pick_pixel->x),
+                                              static_cast<float>(local.y - pick_pixel->y),
+                                              static_cast<float>(extent.width), static_cast<float>(extent.height), 0.F, 1.F};
+                    const VkRect2D scissor{local, {1, 1}};
+                    vkCmdSetViewport(command_buffer, 0, 1, &viewport);
+                    vkCmdSetScissor(command_buffer, 0, 1, &scissor);
+                    draw_builtin_instances();
+                    if (draw_terrain) emit_terrain(terrain_pipeline);
+                    for (std::size_t i = 0; i < model_draws.size(); ++i) emit_model(i);
+                    return;
+                }
+                // GPU draws refer to stable source ranges. CPU draws use compacted
+                // indices, so refresh their membership when the visible packet changes.
+                if (selection_.batches_dirty || selection_.gpu != gpu_visibility_active_ ||
+                    (!gpu_visibility_active_ && selection_.packet != packet_revision_)) {
+                    const auto selected_batch = [&](std::uint32_t first, std::uint32_t count) {
+                        const std::size_t end = std::size_t{first} + count;
+                        assert(end <= (gpu_visibility_active_ ? scene_metadata_.size() : visible_indices_.size()));
+                        for (std::size_t i = first; i < end; ++i) {
+                            const auto source = gpu_visibility_active_ ? i : lod_visibility_source(visible_indices_[i]);
+                            assert(source < scene_metadata_.size());
+                            if (selection_.instance_tags[source + 1U]) return true;
+                        }
+                        return false;
+                    };
+                    const auto builtins = gpu_visibility_active_ ? editor_ground_count_ + editor_cube_count_
+                                                                 : frame.scene_ground_count + frame.scene_cube_count;
+                    selection_.builtins = selected_batch(0, builtins);
+                    selection_.draws.clear();
+                    for (std::uint32_t i = 0; i < model_draws.size(); ++i) {
+                        const auto& draw = model_draws[i];
+                        if (selected_batch(draw.first_instance, draw.instance_count)) selection_.draws.push_back(i);
+                    }
+                    selection_.packet = packet_revision_;
+                    selection_.gpu = gpu_visibility_active_;
+                    selection_.batches_dirty = false;
+                }
+                if (selection_.builtins) draw_builtin_instances();
+                if (selection_.instance_tags[0]) emit_terrain(terrain_pipeline);
+                for (const auto i : selection_.draws) emit_model(i);
+                return;
+            }
+#endif
             if (mode_ == RunMode::instancing) {
                 vkCmdDrawIndexed(
                     command_buffer,
@@ -12391,6 +12701,77 @@ void VulkanRenderer::record_commands(
             static_cast<void>(water_pipelines);
 #endif
         };
+
+#if NANE_EDITOR_ENABLED
+    const bool highlight = selection_.visible && mode_ == RunMode::scene;
+    const auto record_selection_mask = [&](const GpuTexture& depth) {
+        // Keep one single-sample ID per visible pixel. Reuse the renderer's
+        // actual visibility lists, deformations and material coverage tests.
+        const auto& mask = editor_viewport_.selection_mask;
+        const bool multisampled = depth.samples() != VK_SAMPLE_COUNT_1_BIT;
+        const auto& msaa = anti_aliasing_frames_[frame_index_].msaa.selection_mask;
+        constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        constexpr auto output = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        transition_image(command_buffer, depth.image(), VK_IMAGE_ASPECT_DEPTH_BIT,
+            VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            tests | output, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+            tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        // Keep the exact per-sample depth test on slopes. Resolve IDs only after
+        // masking, since comparing center depth to sample zero loses whole faces.
+        if (multisampled) {
+            transition_image(command_buffer, msaa.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, output, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        }
+        transition_image(command_buffer, mask.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            output, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        const VkRenderingAttachmentInfo ids{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = multisampled ? msaa.view() : mask.view(),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .resolveMode = multisampled ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE,
+            .resolveImageView = multisampled ? mask.view() : VK_NULL_HANDLE,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = multisampled ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.color = {.uint32 = {0, 0, 0, 0}}}};
+        const VkRenderingAttachmentInfo loaded{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = depth.view(), .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        const VkRenderingInfo rendering{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, current_render_extent_}, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &ids, .pDepthAttachment = &loaded};
+        vkCmdBeginRendering(command_buffer, &rendering);
+        const auto& pipelines = multisampled ? selection_msaa_geometry_[msaa_index(anti_aliasing_.method)]
+                                             : selection_geometry_;
+        draw_geometry(current_render_extent_, nullptr, pipelines.scene, pipelines.models,
+                      pipelines.spom_models, pipelines.terrain, nullptr, nullptr, true,
+                      nullptr, nullptr, nullptr, false, true);
+        vkCmdEndRendering(command_buffer);
+        transition_image(command_buffer, mask.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            output, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    };
+    const auto composite_selection = [&] {
+        // Display space keeps the accent independent of exposure, bloom and temporal history.
+        const auto jitter = vulkan_pixel_jitter(current_jitter_);
+        const std::array params{static_cast<float>(current_render_extent_.width),
+                                static_cast<float>(current_render_extent_.height), jitter.x, jitter.y};
+        selection_outline_->bind(command_buffer);
+        vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0,
+                                1, &frame.scene_descriptor_set, 0, nullptr);
+        vkCmdPushConstants(command_buffer, pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(params), params.data());
+        vkCmdDraw(command_buffer, 3, 1, 0, 0);
+    };
+#else
+    constexpr bool highlight = false;
+#endif
 
     const auto prepassed_pipeline = [active_depth_prepass](
                                         GraphicsPipeline* normal,
@@ -12861,7 +13242,7 @@ void VulkanRenderer::record_commands(
             .loadOp = active_depth_prepass == DepthPrepass::off
                 ? VK_ATTACHMENT_LOAD_OP_CLEAR
                 : VK_ATTACHMENT_LOAD_OP_LOAD,
-            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .storeOp = highlight ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .clearValue = VkClearValue{.depthStencil = {0.0F, 0}},
         };
         const VkRenderingInfo rendering_info{
@@ -12920,6 +13301,22 @@ void VulkanRenderer::record_commands(
 #endif
         vkCmdEndRendering(command_buffer);
 #if NANE_EDITOR_ENABLED
+        if (highlight) {
+            record_selection_mask(editor_viewport_.depth);
+            transition_image(command_buffer, editor_viewport_.color.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            auto loaded = color_attachment;
+            loaded.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            auto overlay = rendering_info;
+            overlay.pColorAttachments = &loaded;
+            overlay.pDepthAttachment = nullptr;
+            vkCmdBeginRendering(command_buffer, &overlay);
+            composite_selection();
+            vkCmdEndRendering(command_buffer);
+        }
         if (editor_frame) {
             transition_tracked_image(
                 command_buffer,
@@ -13118,7 +13515,7 @@ void VulkanRenderer::record_commands(
             .loadOp = active_depth_prepass == DepthPrepass::off
                 ? VK_ATTACHMENT_LOAD_OP_CLEAR
                 : VK_ATTACHMENT_LOAD_OP_LOAD,
-            .storeOp = (sample_scene_depth || hiz_build_this_frame) && !multisampled
+            .storeOp = highlight || ((sample_scene_depth || hiz_build_this_frame) && !multisampled)
                 ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .clearValue = VkClearValue{.depthStencil = {0.0F, 0}},
         };
@@ -13219,6 +13616,9 @@ void VulkanRenderer::record_commands(
 #endif
         }
         vkCmdEndRendering(command_buffer);
+#if NANE_EDITOR_ENABLED
+        if (highlight) record_selection_mask(multisampled ? msaa_targets.depth : aa_resources.depth_attachment);
+#endif
         if (frame.timestamp_queries != VK_NULL_HANDLE) {
             vkCmdWriteTimestamp2(
                 command_buffer,
@@ -13723,6 +14123,7 @@ void VulkanRenderer::record_commands(
             draw_hud();
         }
 #if NANE_EDITOR_ENABLED
+        if (highlight) composite_selection();
         draw_game_ui(false);
 #endif
         vkCmdEndRendering(command_buffer);
@@ -13741,6 +14142,67 @@ void VulkanRenderer::record_commands(
 #endif
     }
 
+#if NANE_EDITOR_ENABLED
+    if (frame.pick && mode_ == RunMode::scene) {
+        const auto jitter = vulkan_pixel_jitter(current_jitter_);
+        const auto pixel = [](float uv, std::uint32_t extent, float offset) {
+            const auto size = static_cast<float>(extent);
+            return static_cast<std::int32_t>(std::clamp(uv * size + offset, 0.F, size - 1.F));
+        };
+        const VkOffset2D at{pixel(frame.pick->uv.x, current_render_extent_.width, jitter.x),
+                            pixel(frame.pick->uv.y, current_render_extent_.height, jitter.y)};
+        constexpr auto output = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        // These attachments belong exclusively to the frame whose fence we waited on.
+        transition_image(command_buffer, frame.pick_ids.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, output, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        transition_image(command_buffer, frame.pick_depth.image(), VK_IMAGE_ASPECT_DEPTH_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, tests,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        const VkRenderingAttachmentInfo ids{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = frame.pick_ids.view(), .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.color = {.uint32 = {0, 0, 0, 0}}}};
+        const VkRenderingAttachmentInfo depth{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = frame.pick_depth.view(), .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue = {.depthStencil = {0.F, 0}}};
+        const VkRenderingInfo rendering{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, {pick_tile_size, pick_tile_size}}, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &ids, .pDepthAttachment = &depth};
+        vkCmdBeginRendering(command_buffer, &rendering);
+        draw_geometry(current_render_extent_, nullptr, pick_geometry_.scene, pick_geometry_.models,
+                      pick_geometry_.spom_models, pick_geometry_.terrain, nullptr, nullptr, true,
+                      nullptr, nullptr, nullptr, false, true, at);
+        vkCmdEndRendering(command_buffer);
+        transition_image(command_buffer, frame.pick_ids.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            output, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        const auto local = pick_tile_pixel(at);
+        const VkBufferImageCopy copy{
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageOffset = {local.x, local.y, 0},
+            .imageExtent = {1, 1, 1}};
+        vkCmdCopyImageToBuffer(command_buffer, frame.pick_ids.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               frame.pick_readback.handle(), 1, &copy);
+        const VkBufferMemoryBarrier2 host{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = frame.pick_readback.handle(), .size = sizeof(std::uint32_t)};
+        const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &host};
+        vkCmdPipelineBarrier2(command_buffer, &dependency);
+        frame.pick_generation = pick_generation_;
+    }
+#endif
     record_frame_output(command_buffer, image_index
 #if NANE_EDITOR_ENABLED
         , editor_draw_data
@@ -14180,7 +14642,7 @@ std::uint64_t VulkanRenderer::msaa_resident_bytes() const noexcept {
         const std::uint64_t samples = resources.msaa.color.samples() ==
                 VK_SAMPLE_COUNT_4_BIT
             ? 4U : 2U;
-        result += pixels * samples * (8U + depth_bytes);
+        result += pixels * samples * (8U + depth_bytes + (resources.msaa.selection_mask ? 4U : 0U));
     }
     return result;
 }

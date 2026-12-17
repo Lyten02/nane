@@ -20,6 +20,9 @@ layout(location=15) flat in vec4 previousRay;
 #include "graphics_push.glsl"
 #endif
 
+#ifdef NANE_SELECTION
+#include "selection_fragment.glsl"
+#endif
 void main() {
     vec2 quality = cardQuality((pushConstants.padding>>19u)&3u);
     CardSample sampleData = sampleCard(quality);
@@ -59,5 +62,8 @@ void main() {
 #if defined(NANE_SSS_TEMPORAL) || defined(NANE_SSS_OUTPUT)
     outDepth=gl_FragDepth;
 #endif
+#endif
+#ifdef NANE_SELECTION
+    selected = selectionTag;
 #endif
 }

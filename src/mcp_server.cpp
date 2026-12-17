@@ -93,6 +93,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "project.plugins",
 #endif
     "editor.weather.preview",
+    "window.set_fullscreen",
     "debug.get_metrics", "debug.reset_metrics",
     "weather.get", "weather.set", "weather.simulate",
     "render.set_exposure",
@@ -891,6 +892,9 @@ void append_performance_tools(Json& tools) {
     plugin_tool["inputSchema"]["properties"]["action"]["enum"].push_back("open");
     tools.push_back(std::move(plugin_tool));
 #endif
+    tools.push_back(tool_definition("window.set_fullscreen", "Set fullscreen Scene View",
+        "Enter or leave fullscreen Scene View as with F11. Check fullscreen in editor.get_state after the window changes.",
+        object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
     tools.push_back(tool_definition("editor.weather.preview", "Preview scene weather",
         "Toggle cloud motion, rain and storms in Edit mode. Paused clouds stay visible and resume from the same wind position.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
@@ -962,9 +966,12 @@ void append_performance_tools(Json& tools) {
         object_schema(), true, false, true));
     tools.push_back(tool_definition(
         "editor.selection.set", "Set editor selection",
-        "Select a node, or clear with null. Supply both world-space ray vectors to pick a placement of this scatter node.",
-        object_schema(Json{{"id", optional_parent_schema}, {"ray_origin", vec3_schema}, {"ray_direction", vec3_schema}},
-                      Json::array({"id"})),
+        "Select by id or normalized viewport_x and viewport_y (top left is 0,0). Use extend to toggle membership. "
+        "A null id clears selection. A ray with an id picks a scatter placement.",
+        object_schema(Json{{"id", optional_parent_schema}, {"extend", Json{{"type", "boolean"}}},
+                           {"viewport_x", Json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
+                           {"viewport_y", Json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
+                           {"ray_origin", vec3_schema}, {"ray_direction", vec3_schema}}),
         false, false, true));
     tools.push_back(tool_definition(
         "editor.scene.list_nodes", "List scene nodes",
@@ -4676,8 +4683,22 @@ void append_performance_tools(Json& tools) {
         return true;
     }
     if (name == "editor.selection.set") {
-        if (!only_keys(arguments, {"id", "ray_origin", "ray_direction"}) || !arguments.contains("id")) {
-            error = "Expected id and optionally a picking ray";
+        if (arguments.contains("viewport_x") || arguments.contains("viewport_y")) {
+            const auto x = get_finite_float(arguments, "viewport_x", 0.F, 1.F);
+            const auto y = get_finite_float(arguments, "viewport_y", 0.F, 1.F);
+            if (!x || !y || !only_keys(arguments, {"viewport_x", "viewport_y", "extend"}) ||
+                (arguments.contains("extend") && !arguments["extend"].is_boolean())) {
+                error = "Expected viewport_x and viewport_y in [0,1] and an optional boolean extend";
+                return false;
+            }
+            command.viewport_pick = glm::vec2{*x, *y};
+            command.enabled = arguments.value("extend", false);
+            command.type = McpCommandType::editor_set_selection;
+            return true;
+        }
+        if (!only_keys(arguments, {"id", "extend", "ray_origin", "ray_direction"}) || !arguments.contains("id") ||
+            (arguments.contains("extend") && !arguments["extend"].is_boolean())) {
+            error = "Expected id and optionally boolean extend or a picking ray";
             return false;
         }
         if (!arguments["id"].is_null() &&
@@ -4685,7 +4706,13 @@ void append_performance_tools(Json& tools) {
             error = "id must contain index/generation or be null";
             return false;
         }
-        if (arguments.size() > 1 && (!command.node_id ||
+        const bool ray = arguments.contains("ray_origin") || arguments.contains("ray_direction");
+        command.enabled = arguments.value("extend", false);
+        if (command.enabled && (!command.node_id || ray)) {
+            error = "Group selection requires a node without a placement ray";
+            return false;
+        }
+        if (ray && (!command.node_id ||
             !parse_vec3(arguments, "ray_origin", command.pick_origin) ||
             !parse_vec3(arguments, "ray_direction", command.pick_direction) ||
             command.pick_direction == glm::vec3{})) {
@@ -5216,6 +5243,19 @@ void append_performance_tools(Json& tools) {
         command.type = McpCommandType::debug_reset_metrics;
         return require_empty();
     }
+    if (name == "window.set_fullscreen" ||
+        (profile != McpServerProfile::editor && name == "window.set_mouse_capture")) {
+        const auto enabled = get_bool(arguments, "enabled");
+        if (!enabled || arguments.size() != 1U) {
+            error = "enabled must be the only argument and a boolean";
+            return false;
+        }
+        command.type = name == "window.set_fullscreen"
+            ? McpCommandType::window_set_fullscreen
+            : McpCommandType::window_set_mouse_capture;
+        command.enabled = *enabled;
+        return true;
+    }
     if (profile == McpServerProfile::editor) {
         return command_from_editor_tool(name, arguments, command, error);
     }
@@ -5555,19 +5595,6 @@ void append_performance_tools(Json& tools) {
             error = "unsupported present mode";
             return false;
         }
-        return true;
-    }
-    if (name == "window.set_fullscreen" ||
-        name == "window.set_mouse_capture") {
-        const auto enabled = get_bool(arguments, "enabled");
-        if (!enabled || arguments.size() != 1U) {
-            error = "enabled must be the only argument and a boolean";
-            return false;
-        }
-        command.type = name == "window.set_fullscreen"
-            ? McpCommandType::window_set_fullscreen
-            : McpCommandType::window_set_mouse_capture;
-        command.enabled = *enabled;
         return true;
     }
     if (name == "window.set_size") {

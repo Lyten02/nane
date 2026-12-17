@@ -58,6 +58,9 @@ layout(location=15) flat out vec4 previousRay;
 #endif
 #endif
 invariant gl_Position;
+#ifdef NANE_SELECTION
+#include "selection_vertex.glsl"
+#endif
 void main() {
 #ifdef OCT_POINT
     vec3 radius=grassWind.impostorRadii.xyz;
@@ -81,6 +84,9 @@ void main() {
     uint token = frame.globalRotation.x>.5 ? visibleIndices[gl_InstanceIndex] : gl_InstanceIndex;
     uint index = lodSource(token);
     mat4 projection = frame.viewProjection;
+#endif
+#ifdef NANE_SELECTION
+    if (!selectedInstance(index)) return;
 #endif
     EditorInstanceData instance = instances[index];
     vec4 a=instance.modelRow0,b=instance.modelRow1,c=instance.modelRow2;

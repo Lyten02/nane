@@ -16,7 +16,7 @@ Select a folder, model, vegetation layer or planting preset. In **Inspector → 
 | Last mesh LOD | Sets the coarsest level of an authored mesh chain, from LOD 0 through LOD 5. Cluster selection uses its own hierarchy. |
 | Impostor scale | Multiplies the renderer switch diameter and the asset scale. Higher values switch sooner. Zero keeps the mesh. Renderer Off and missing bakes still take precedence. |
 
-For procedural vegetation, select a layer or preset in the hierarchy and **Shift-click** in the viewport to restrict picking to that group. Enable **Override picked instance**. The outline and focus shortcut follow that instance. A grass patch or intact stand is one instance. The individual blades or triangles inside the mesh share the setting.
+For procedural vegetation, select a layer or preset in the hierarchy and **Alt-click** in the viewport to restrict picking to that group. Enable **Override picked instance**. The outline and focus shortcut follow that instance. A grass patch or intact stand is one instance. The individual blades or triangles inside the mesh share the setting.
 
 Scenes and prefabs save optional `lod` objects with `detail_scale`, `max_level` and `impostor_scale`. Sparse `placement_lods` entries identify the patch, original candidate and optional split stand member independently of draw order. Density edits can temporarily hide a candidate. Replacing or reordering source patches or changing the random seed can change which plant occupies the slot. Reset stale overrides in the Inspector. For editor automation, `editor.selection.set` accepts a group handle and optional `ray_origin` and `ray_direction` vectors in world space and reports the picked placement.
 

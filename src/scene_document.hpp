@@ -292,6 +292,7 @@ struct SceneRenderView {
     bool local_lights_overflow = false;
     bool vegetation_overflow = false;
     SceneNodeId ground_id{};
+    SceneNodeId terrain_id{};
     std::span<const SceneNodeId> cube_ids{};
     std::shared_ptr<const OceanBathymetry> ocean_bathymetry{};
 };

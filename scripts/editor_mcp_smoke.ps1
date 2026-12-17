@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ExePath,
     [switch]$Validation,
+    [switch]$Fullscreen,
     [ValidateRange(320, 16384)]
     [int]$Width = 800,
     [ValidateRange(240, 16384)]
@@ -56,6 +57,24 @@ function Send-McpMessage {
         throw "Unexpected MCP response: $line"
     }
     return $response.result
+}
+
+function Set-SmokeSceneFullscreen([bool]$Enabled, [int]$RequestId) {
+    $request = Send-McpMessage @{
+        jsonrpc = '2.0'; id = $RequestId; method = 'tools/call'
+        params = @{ name = 'window.set_fullscreen'; arguments = @{ enabled = $Enabled } }
+    } $RequestId
+    if ($request.isError) { throw 'Fullscreen Scene View request failed' }
+    for ($i = 1; $i -le 60; ++$i) {
+        $state = Send-McpMessage @{
+            jsonrpc = '2.0'; id = ($RequestId + $i); method = 'tools/call'
+            params = @{ name = 'editor.get_state'; arguments = @{} }
+        } ($RequestId + $i)
+        if ($state.isError) { throw 'Unable to check fullscreen Scene View' }
+        if ($state.structuredContent.fullscreen -eq $Enabled) { return $state.structuredContent }
+        Start-Sleep -Milliseconds 30
+    }
+    throw 'Fullscreen Scene View did not reach the requested state'
 }
 
 try {
@@ -123,6 +142,7 @@ try {
         "editor.prefab.instantiate",
         "editor.prefab.unpack",
         "editor.selection.set",
+        "window.set_fullscreen",
         "editor.camera.focus_selection",
         "editor.landscape.create_flat_ground",
         "editor.landscape.scatter_model",
@@ -400,6 +420,22 @@ try {
     if ($selection.isError -or
         $selection.structuredContent.selection.index -ne $groundId.index) {
         throw "Unable to select the authored ground"
+    }
+
+    # The same toggle as Shift-click must promote the last remaining member.
+    foreach ($step in @(1, 2)) {
+        $toggle = Send-McpMessage @{
+            jsonrpc = "2.0"; id = (21000 + $step); method = "tools/call"
+            params = @{
+                name = "editor.selection.set"
+                arguments = @{ id = $folderId; extend = $true }
+            }
+        } (21000 + $step)
+        $expected = if ($step -eq 1) { $folderId } else { $groundId }
+        if ($toggle.isError -or $toggle.structuredContent.selection_count -ne (3 - $step) -or
+            $toggle.structuredContent.selection.index -ne $expected.index) {
+            throw "Group selection failed to toggle the folder and restore the ground"
+        }
     }
 
     $groundUuid = $ground.structuredContent.node.uuid
@@ -1027,6 +1063,61 @@ try {
     } 19
     if ($undo.isError -or -not $undo.structuredContent.undone) {
         throw "Editor undo failed"
+    }
+
+    # Both clicks intersect the front object's world bounds. Only the center
+    # hits its thin diagonal mesh. The second click must reach the back wall.
+    $wall = Send-McpMessage @{
+        jsonrpc = '2.0'; id = 21010; method = 'tools/call'
+        params = @{ name = 'editor.scene.create_node'; arguments = @{
+            kind = 'cube'; name = 'Pick wall'; translation = @(0, 500, -8); scale = @(12, 12, 1)
+        } }
+    } 21010
+    $bar = Send-McpMessage @{
+        jsonrpc = '2.0'; id = 21011; method = 'tools/call'
+        params = @{ name = 'editor.scene.create_node'; arguments = @{
+            kind = 'cube'; name = 'Pick diagonal'; translation = @(0, 500, 0)
+            rotation_degrees = @(0, 0, 45); scale = @(4, 0.15, 0.15)
+        } }
+    } 21011
+    if ($wall.isError -or $bar.isError) { throw 'Unable to create overlapping pick targets' }
+    $selectBar = Send-McpMessage @{
+        jsonrpc = '2.0'; id = 21012; method = 'tools/call'
+        params = @{ name = 'editor.selection.set'; arguments = @{ id = $bar.structuredContent.node.id } }
+    } 21012
+    $focusBar = Send-McpMessage @{
+        jsonrpc = '2.0'; id = 21013; method = 'tools/call'
+        params = @{ name = 'editor.camera.focus_selection'; arguments = @{} }
+    } 21013
+    if ($selectBar.isError -or $focusBar.isError) { throw 'Unable to frame the diagonal' }
+    if ($Fullscreen) {
+        $entered = Set-SmokeSceneFullscreen $true 21100
+        if ($entered.selection.index -ne $bar.structuredContent.node.id.index) {
+            throw 'Lost the active selection when entering fullscreen'
+        }
+    }
+    foreach ($step in @(0, 1, 2)) {
+        $pick = Send-McpMessage @{
+            jsonrpc = '2.0'; id = (21014 + $step); method = 'tools/call'
+            params = @{ name = 'editor.selection.set'; arguments = @{
+                viewport_x = 0.5; viewport_y = $(if ($step) { 0.4 } else { 0.5 }); extend = ($step -ne 0)
+            } }
+        } (21014 + $step)
+        $hit = if ($step) { $wall } else { $bar }
+        $active = if ($step -eq 1) { $wall } else { $bar }
+        if ($pick.isError -or $pick.structuredContent.hit.index -ne $hit.structuredContent.node.id.index -or
+            $pick.structuredContent.selection.index -ne $active.structuredContent.node.id.index -or
+            $pick.structuredContent.selection_count -ne (1 + $step % 2)) {
+            throw "Viewport pick $step missed the visible mesh or toggled the wrong node"
+        }
+    }
+
+    if ($Fullscreen) {
+        $restored = Set-SmokeSceneFullscreen $false 21200
+        if ($restored.selection.index -ne $bar.structuredContent.node.id.index -or
+            $restored.selection_count -ne 1 -or $restored.gizmo.operation -ne $entered.gizmo.operation) {
+            throw 'Lost the selection or gizmo operation when leaving fullscreen'
+        }
     }
 
     $quit = Send-McpMessage @{

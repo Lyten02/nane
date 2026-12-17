@@ -141,6 +141,16 @@ Compile-Shader -Source 'editor_model.vert' -Output 'editor_model.mesh.spv' -Extr
 Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_depth.frag' -Output 'editor_model_depth_temporal.frag.spv' -ExtraArguments @('-DNANE_TEMPORAL_COVERAGE=1')
 Compile-Shader -Source 'editor_model_depth.vert' -Output 'editor_model_depth_coverage.vert.spv' -ExtraArguments @('-DNANE_DEPTH_MATERIAL_COVERAGE=1')
+$selection = @('-DNANE_SELECTION=1')
+Compile-Shader -Source 'triangle_edges.vert' -Output 'selection.vert.spv' -ExtraArguments $selection
+Compile-Shader -Source 'triangle_edges.vert' -Output 'selection_terrain.vert.spv' -ExtraArguments ($selection + '-DNANE_EDGE_TERRAIN=1')
+Compile-Shader -Source 'editor_model_depth.vert' -Output 'selection_model.vert.spv' -ExtraArguments ($selection + '-DNANE_DEPTH_MATERIAL_COVERAGE=1')
+Compile-Shader -Source 'editor_model_depth.frag' -Output 'selection_model.frag.spv' -ExtraArguments $selection
+Compile-Shader -Source 'spom.vert' -Output 'selection_spom.vert.spv' -ExtraArguments ($selection + '-DNANE_SPOM_DEPTH=1')
+Compile-Shader -Source 'spom_depth.frag' -Output 'selection_spom.frag.spv' -ExtraArguments $selection
+foreach ($stage in @('vert', 'frag')) {
+    Compile-Shader -Source "octahedral_impostor.$stage" -Output "selection_card.$stage.spv" -ExtraArguments ($selection + '-DOCT_DEPTH=1')
+}
 Compile-Shader -Source 'triangle_edges.vert' -Output 'triangle_edges_terrain.vert.spv' -ExtraArguments @('-DNANE_EDGE_TERRAIN=1')
 Compile-Shader -Source 'triangle_edges.frag' -Output 'triangle_edges_plain.frag.spv' -ExtraArguments @('-DNANE_EDGE_PLAIN=1')
 Compile-Shader -Source 'cluster_select.comp' -Output 'cluster_select_shadow.comp.spv' -ExtraArguments @('-DNANE_CLUSTER_SHADOW=1')

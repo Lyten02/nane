@@ -342,6 +342,7 @@ struct McpCommand {
     bool smaa_mode_supplied = false;
     SceneNodeId node_id{};
     glm::vec3 pick_origin{}, pick_direction{};
+    std::optional<glm::vec2> viewport_pick{};
     SceneNodeId parent_id{};
     SceneUuid node_uuid{};
     ColliderComponent collider{};

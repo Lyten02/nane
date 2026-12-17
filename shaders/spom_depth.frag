@@ -19,6 +19,9 @@ layout(location = 13) flat in uint inLodToken;
 layout(depth_less) out float gl_FragDepth;
 layout(location = 0) out uvec4 outVisibility;
 #endif
+#ifdef NANE_SELECTION
+#include "selection_fragment.glsl"
+#endif
 void main()
 {
 #ifdef NANE_SPOM_SHADOW
@@ -46,5 +49,8 @@ void main()
     outVisibility = uvec4(inLodToken, uint(gl_PrimitiveID), floatBitsToUint(hit.depth),
                           floatBitsToUint(gl_FragDepth));
 #endif
+#endif
+#ifdef NANE_SELECTION
+    selected = selectionTag;
 #endif
 }

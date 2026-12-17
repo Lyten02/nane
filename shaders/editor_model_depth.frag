@@ -17,6 +17,9 @@ layout(set = 0, binding = 0, std140) uniform CoverageFrame {
 } frame;
 layout(set = 1, binding = 0) uniform sampler2D materialBaseColorTexture;
 layout(push_constant) uniform MaterialCoveragePush { layout(offset = 12) uint coverage; } material;
+#ifdef NANE_SELECTION
+#include "selection_fragment.glsl"
+#endif
 void main()
 {
     const vec2 uvDx = dFdx(inUv), uvDy = dFdy(inUv);
@@ -25,5 +28,12 @@ void main()
         const float alpha = textureGrad(materialBaseColorTexture, inUv, uvDx, uvDy).a * inBaseColor.a;
         if (!materialKeepsAlpha(material.coverage, alpha)) discard;
     }
+#ifdef NANE_SELECTION
+    if (materialIsTransparent(material.coverage) && !materialIsExplicitGlass(material.coverage) &&
+        textureGrad(materialBaseColorTexture, inUv, uvDx, uvDy).a * inBaseColor.a < 0.01) discard;
+#endif
     if (!lodKeep(inLodToken, uvec2(gl_FragCoord.xy))) discard;
+#ifdef NANE_SELECTION
+    selected = selectionTag;
+#endif
 }

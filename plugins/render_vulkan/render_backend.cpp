@@ -742,6 +742,17 @@ std::uint64_t Renderer::editor_viewport_generation() const noexcept {
     return state_->renderer.editor_viewport_generation();
 }
 
+void Renderer::set_editor_selection(const SceneDocument& scene, ScenePick active, std::span<const SceneNodeId> others) {
+    state_->renderer.set_editor_selection(scene, active, others);
+}
+bool Renderer::request_viewport_pick(const ViewportPick& pick) noexcept {
+    return state_->renderer.request_viewport_pick(pick);
+}
+
+std::optional<ViewportPick> Renderer::take_viewport_pick() noexcept {
+    return state_->renderer.take_viewport_pick();
+}
+
 ScenePick Renderer::pick_editor_instance(glm::vec3 origin, glm::vec3 direction, SceneNodeId restrict_to) const noexcept {
     return state_->renderer.pick_editor_instance(origin, direction, restrict_to);
 }

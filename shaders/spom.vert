@@ -61,6 +61,9 @@ layout(location = 8) out vec3 outWorldBitangent;
 #endif
 #endif
 invariant gl_Position;
+#ifdef NANE_SELECTION
+#include "selection_vertex.glsl"
+#endif
 
 void main()
 {
@@ -70,6 +73,9 @@ void main()
 #else
     const uint token = frame.globalRotation.x > 0.5 ? visibleIndices[gl_InstanceIndex] : uint(gl_InstanceIndex);
     const uint source = lodSource(token);
+#endif
+#ifdef NANE_SELECTION
+    if (!selectedInstance(source)) return;
 #endif
     EditorInstanceData instance = instances[source];
     mat3 linear = transpose(mat3(instance.modelRow0.xyz, instance.modelRow1.xyz, instance.modelRow2.xyz));

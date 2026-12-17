@@ -931,7 +931,7 @@ void EditorApplication::initialize(const CliOptions& options) {
     last_title_update_ = now;
     running_ = true;
     std::cout
-        << "Editor controls: LMB select, W/E/R gizmo, F focus, Ctrl+D "
+        << "Editor controls: LMB select, Shift+LMB toggle group, W/E/R gizmo, F focus, Ctrl+D "
            "duplicate, Delete remove, RMB + WASD fly camera, F11 fullscreen Scene View, "
            "F9 viewport statistics. Play controls: "
            "WASD move/turn, Shift run, Space jump, mouse orbit, "
@@ -1163,6 +1163,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         FrameTimings timings{};
         const std::uint64_t viewport_generation_before =
             renderer_.editor_viewport_generation();
+        ui_.update_selection_highlight(scene_, renderer_);
         renderer_.set_weather(scene_.weather);
         renderer_.update_baked_probe_volume(scene_);
         if (ui_.weather_playback_enabled()) {
@@ -1172,6 +1173,18 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             timings, camera_.view_matrix(),
             (ui_updated || ui_.main_has_scene() || renderer_.screenshot_pending()) ? draw_data : nullptr);
         plugins.after_render({.editor_preview = ui_.play_state() == EditorPlayState::edit, .submitted = rendered});
+        if (const auto pick = renderer_.take_viewport_pick()) {
+            if (!pick->result || !ui_.apply_viewport_pick(scene_, *pick)) {
+                if (pick->token)
+                    complete_mcp_result(pick->token, false, "Scene or selection changed during viewport picking");
+            } else if (pick->token) {
+                Json result{{"selection", node_id_json(ui_.selected_node())},
+                            {"selection_count", ui_.selected_node() ? 1U + ui_.additional_selection().size() : 0U},
+                            {"hit", node_id_json(pick->result->node)}};
+                if (pick->result->placement) result["placement"] = pick->result->placement;
+                complete_mcp_result(pick->token, true, "Viewport pick completed", result.dump());
+            }
+        }
         if (options_.mcp_stdio) {
             complete_mcp_screenshot();
         }
@@ -1862,6 +1875,13 @@ void EditorApplication::execute_mcp_command(
     }
 
     switch (command.type) {
+    case McpCommandType::window_set_fullscreen:
+        if (!ui_.set_scene_fullscreen(command.enabled)) {
+            fail(std::string("Unable to change fullscreen Scene View: ") + SDL_GetError());
+            return;
+        }
+        succeed("Fullscreen request accepted", Json{{"enabled", command.enabled}});
+        return;
     case McpCommandType::editor_set_geometry_lod:
         if (!renderer_.set_cluster_lod(command.enabled)) {
             fail("Cluster LOD is unavailable with the current GPU or visibility backend.");
@@ -1888,6 +1908,7 @@ void EditorApplication::execute_mcp_command(
             Json{
                 {"protocol_version", "2025-11-25"},
                 {"mode", play_state},
+                {"fullscreen", (SDL_GetWindowFlags(window_.get()) & SDL_WINDOW_FULLSCREEN) != 0},
                 {"wireframe", renderer_.wireframe()},
                 {"geometry_lod", renderer_.cluster_lod_enabled() ? "cluster" : "mesh"},
                 {"assets_pending", renderer_.assets_pending()},
@@ -2044,6 +2065,7 @@ void EditorApplication::execute_mcp_command(
                 {"content_revision", scene_.content_revision()},
                 {"structure_revision", scene_.structure_revision()},
                 {"selection", node_id_json(ui_.selected_node())},
+                {"selection_count", ui_.selected_node() ? 1U + ui_.additional_selection().size() : 0U},
                 {"gizmo", Json{
                     {"operation", std::string(gizmo_operation_token(
                         ui_.gizmo_operation()))},
@@ -2098,6 +2120,11 @@ void EditorApplication::execute_mcp_command(
         return;
     }
     case McpCommandType::editor_set_selection: {
+        if (command.viewport_pick) {
+            if (!ui_.request_viewport_pick(scene_, renderer_, *command.viewport_pick, command.enabled, {}, command.token))
+                fail("Viewport picking requires an available scene in Edit mode");
+            return;
+        }
         PlacementId placement = 0;
         if (command.pick_direction != glm::vec3{}) {
             placement = renderer_.pick_editor_instance(
@@ -2107,13 +2134,20 @@ void EditorApplication::execute_mcp_command(
                 return;
             }
         }
-        if (!ui_.select_node(scene_, command.node_id, placement)) {
+        if (command.enabled) {
+            if (!scene_.valid(command.node_id)) {
+                fail("scene node handle is stale or invalid");
+                return;
+            }
+            ui_.pick_node(scene_, command.node_id, true);
+        } else if (!ui_.select_node(scene_, command.node_id, placement)) {
             fail("scene node handle is stale or invalid");
             return;
         }
-        Json result{{"selection", node_id_json(ui_.selected_node())}};
+        Json result{{"selection", node_id_json(ui_.selected_node())},
+                    {"selection_count", ui_.selected_node() ? 1U + ui_.additional_selection().size() : 0U}};
         if (placement) result["placement"] = placement;
-        succeed(command.node_id ? "scene node selected" : "scene selection cleared", std::move(result));
+        succeed(ui_.selected_node() ? "scene selection updated" : "scene selection cleared", std::move(result));
         return;
     }
     case McpCommandType::editor_list_nodes: {
@@ -3762,9 +3796,7 @@ void EditorApplication::execute_mcp_command(
             fail("unable to delete scene subtree");
             return;
         }
-        if (!scene_.valid(ui_.selected_node())) {
-            static_cast<void>(ui_.select_node(scene_, {}));
-        }
+        ui_.prune_selection(scene_);
         succeed(
             "scene subtree deleted",
             Json{{"deleted", node_id_json(command.node_id)}});
@@ -4267,7 +4299,6 @@ void EditorApplication::execute_mcp_command(
     case McpCommandType::render_set_lod_fade:
     case McpCommandType::test_set_roof:
     case McpCommandType::render_set_present_mode:
-    case McpCommandType::window_set_fullscreen:
     case McpCommandType::window_set_size:
     case McpCommandType::window_set_mouse_capture:
     case McpCommandType::input_key:

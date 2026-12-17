@@ -569,6 +569,9 @@ public:
     [[nodiscard]] std::uint64_t editor_viewport_generation() const noexcept {
         return editor_viewport_generation_;
     }
+    void set_editor_selection(const SceneDocument& scene, ScenePick active, std::span<const SceneNodeId> others);
+    [[nodiscard]] bool request_viewport_pick(const ViewportPick& pick) noexcept;
+    [[nodiscard]] std::optional<ViewportPick> take_viewport_pick() noexcept;
     [[nodiscard]] ScenePick pick_editor_instance(
         glm::vec3 ray_origin, glm::vec3 ray_direction, SceneNodeId restrict_to = {}) const noexcept;
     [[nodiscard]] std::optional<SceneNodeId> pick_editor_scene(
@@ -630,6 +633,7 @@ public:
 private:
     struct AntiAliasingFrameResources {
         struct MsaaTargets {
+            GpuTexture selection_mask{};
             GpuTexture color{};
             GpuTexture depth{};
             VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -665,6 +669,7 @@ private:
     };
 #if NANE_EDITOR_ENABLED
     struct EditorViewportResources {
+        GpuTexture selection_mask{};
         GpuTexture color{};
         GpuTexture depth{};
         VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1339,6 +1344,22 @@ private:
     std::optional<ScreenshotCapture> completed_screenshot_{};
 #if NANE_EDITOR_ENABLED
     EditorViewportResources editor_viewport_{};
+    void bind_selection_resources() noexcept;
+    struct Selection {
+        ScenePick active{};
+        std::vector<SceneNodeId> others;
+        std::vector<SceneHierarchyRow> hierarchy;
+        std::vector<std::uint32_t> node_tags, instance_tags;
+        std::vector<std::uint32_t> draws;
+        std::uint64_t revision = 0, packet = 0;
+        bool dirty = true, visible = false, batches_dirty = true, gpu = false, builtins = false;
+    } selection_{};
+    SpatialPipelines selection_geometry_{}, pick_geometry_{};
+    std::optional<ViewportPick> pending_pick_{}, completed_pick_{};
+    SceneNodeId terrain_id_{};
+    std::uint64_t pick_generation_ = 1;
+    std::array<SpatialPipelines, 2> selection_msaa_geometry_{};
+    GraphicsPipeline* selection_outline_{};
     VkDescriptorSetLayout editor_material_descriptor_set_layout_ =
         VK_NULL_HANDLE;
     VkDescriptorPool editor_material_descriptor_pool_ =

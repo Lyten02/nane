@@ -38,11 +38,17 @@ layout(location = 6) out vec2 outUv;
 #endif
 layout(location = 13) flat out uint outLodToken;
 invariant gl_Position;
+#ifdef NANE_SELECTION
+#include "selection_vertex.glsl"
+#endif
 
 void main()
 {
     const uint token = frame.globalRotation.x > 0.5
         ? visibleIndices[gl_InstanceIndex] : uint(gl_InstanceIndex);
+#ifdef NANE_SELECTION
+    if (!selectedInstance(lodSource(token))) return;
+#endif
     const EditorInstanceData instance = instances[lodSource(token)];
     vec3 sourcePosition = inPosition;
     vec2 surfaceUv = vec2(inUv.x, 1.0 - inUv.y);

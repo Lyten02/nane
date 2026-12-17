@@ -63,6 +63,16 @@ struct RenderExtent {
     std::uint32_t width{}, height{};
 };
 
+// A click travels with its frame. The caller owns the document and selection
+// epochs. An absent result means cancelled, an empty ScenePick means background.
+struct ViewportPick {
+    glm::vec2 uv{};
+    std::uint64_t document{}, revision{}, selection_epoch{}, token{};
+    SceneNodeId restrict_to{};
+    bool extend{};
+    std::optional<ScenePick> result{};
+};
+
 struct RenderDeviceInfo {
     std::string_view backend, name;
     std::uint32_t vendor_id{}, device_id{}, driver_version{};
@@ -303,6 +313,9 @@ public:
     [[nodiscard]] bool prepare_editor_viewport(RenderExtent extent);
     [[nodiscard]] RenderExtent editor_viewport_extent() const noexcept;
     [[nodiscard]] std::uint64_t editor_viewport_generation() const noexcept;
+    void set_editor_selection(const SceneDocument& scene, ScenePick active, std::span<const SceneNodeId> others);
+    [[nodiscard]] bool request_viewport_pick(const ViewportPick& pick) noexcept;
+    [[nodiscard]] std::optional<ViewportPick> take_viewport_pick() noexcept;
     [[nodiscard]] ScenePick pick_editor_instance(
         glm::vec3 ray_origin, glm::vec3 ray_direction, SceneNodeId restrict_to = {}) const noexcept;
     [[nodiscard]] std::optional<SceneNodeId> pick_editor_scene(

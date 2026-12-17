@@ -618,11 +618,6 @@ namespace {
     return lhs.width == rhs.width && lhs.height == rhs.height;
 }
 
-struct EditorViewportRay {
-    glm::vec3 origin{};
-    glm::vec3 direction{};
-};
-
 [[nodiscard]] glm::mat4 editor_projection(
     const float width,
     const float height,
@@ -639,6 +634,12 @@ struct EditorViewportRay {
         camera_near,
         camera_far);
 }
+
+#ifdef NANE_EDITOR_WHITEBOX
+struct EditorViewportRay {
+    glm::vec3 origin{};
+    glm::vec3 direction{};
+};
 
 [[nodiscard]] std::optional<EditorViewportRay> viewport_ray(
     const ImVec2 mouse,
@@ -678,6 +679,7 @@ struct EditorViewportRay {
         .direction = direction / std::sqrt(length_squared),
     };
 }
+#endif
 
 [[nodiscard]] ImGuizmo::OPERATION imguizmo_operation(
     const EditorGizmoOperation operation) noexcept {
@@ -1983,6 +1985,17 @@ void EditorUi::shutdown() noexcept {
     pending_open_scene_path_.clear();
 }
 
+bool EditorUi::set_scene_fullscreen(const bool enabled) {
+    if (enabled == ((SDL_GetWindowFlags(main_window_) & SDL_WINDOW_FULLSCREEN) != 0)) return true;
+    if (ImGui::GetTopMostPopupModal()) return SDL_SetError("Close the editor modal before changing fullscreen mode");
+    if (!SDL_SetWindowFullscreen(main_window_, enabled)) return false;
+    if (game_mouse_window_id_ != 0U) {
+        set_game_mouse_capture(nullptr);
+        game_mouse_capture_requested_ = true;
+    }
+    return true;
+}
+
 void EditorUi::process_event(const SDL_Event& event) {
     if (renderer_ != nullptr) {
         if (track_window_ && (event.type == SDL_EVENT_WINDOW_MOVED ||
@@ -2083,11 +2096,8 @@ void EditorUi::process_event(const SDL_Event& event) {
             }
             if (event.key.key == SDLK_F11 && ImGui::GetTopMostPopupModal() == nullptr) {
                 const bool enter = !(SDL_GetWindowFlags(main_window_) & SDL_WINDOW_FULLSCREEN);
-                if (!SDL_SetWindowFullscreen(main_window_, enter)) {
+                if (!set_scene_fullscreen(enter)) {
                     std::fprintf(stderr, "Unable to toggle fullscreen Scene View: %s\n", SDL_GetError());
-                } else if (game_mouse_window_id_ != 0U) {
-                    set_game_mouse_capture(nullptr);
-                    game_mouse_capture_requested_ = true;
                 }
                 return;
             }
@@ -2277,12 +2287,59 @@ void EditorUi::synchronize_renderer(Renderer& renderer) {
     }
 }
 
-void EditorUi::pick_node(SceneDocument& scene, SceneNodeId id, const bool extend) {
+void EditorUi::prune_selection(SceneDocument& scene) {
+    if (group_anchor_ != selected_node_) additional_selection_.clear();
+    std::erase_if(additional_selection_, [&](SceneNodeId id) { return !scene.valid(id); });
+    if (scene.valid(selected_node_)) return;
+    if (additional_selection_.empty()) {
+        static_cast<void>(select_node(scene, {}));
+        return;
+    }
+    selected_node_ = additional_selection_.back();
+    additional_selection_.pop_back();
+    group_anchor_ = selected_node_;
     placement_pick_ = {};
-    if (!extend || !id || !scene.valid(selected_node_)) {
+    name_buffer_node_ = {};
+    inspector_edit_snapshot_.reset();
+    gizmo_edit_snapshot_.reset();
+}
+
+void EditorUi::update_selection_highlight(const SceneDocument& scene, Renderer& renderer) const {
+    const bool show = play_state_ == EditorPlayState::edit && scene.valid(selected_node_);
+    const auto placement = placement_pick_.node == selected_node_ ? placement_pick_.placement : 0;
+    renderer.set_editor_selection(scene, show ? ScenePick{selected_node_, placement} : ScenePick{},
+                                  show ? additional_selection() : std::span<const SceneNodeId>{});
+}
+
+bool EditorUi::request_viewport_pick(const SceneDocument& scene, Renderer& renderer, glm::vec2 uv,
+                                     bool extend, SceneNodeId restrict_to, std::uint64_t token) const {
+    return play_state_ == EditorPlayState::edit && renderer.request_viewport_pick({
+        .uv = uv, .document = scene.instance_id(), .revision = scene.content_revision(),
+        .selection_epoch = selection_epoch_, .token = token, .restrict_to = restrict_to, .extend = extend});
+}
+
+bool EditorUi::apply_viewport_pick(SceneDocument& scene, const ViewportPick& pick) {
+    // A delayed click must not override a later hierarchy selection, an undo,
+    // a scene replacement or a switch to Play. Consecutive clicks stay ordered.
+    if (!pick.result || play_state_ != EditorPlayState::edit || pick.document != scene.instance_id() ||
+        pick.revision != scene.content_revision() || pick.selection_epoch != selection_epoch_) return false;
+    const auto hit = *pick.result;
+    if (hit.node && !scene.valid(hit.node)) return false;
+    if (pick.restrict_to && (pick.restrict_to != hit.node || !hit.placement)) return true;
+    if (pick.extend) pick_node(scene, hit.node, true);
+    else if (!select_node(scene, hit.node, hit.placement)) return false;
+    selection_epoch_ = pick.selection_epoch;
+    return true;
+}
+
+void EditorUi::pick_node(SceneDocument& scene, SceneNodeId id, const bool extend) {
+    if (extend && !scene.valid(id)) return;
+    placement_pick_ = {};
+    if (!extend || !scene.valid(selected_node_)) {
         static_cast<void>(select_node(scene, id));
         return;
     }
+    ++selection_epoch_;
     if (group_anchor_ != selected_node_) additional_selection_.clear();
     if (id == selected_node_) {
         if (!additional_selection_.empty()) {
@@ -2296,8 +2353,12 @@ void EditorUi::pick_node(SceneDocument& scene, SceneNodeId id, const bool extend
         selected_node_ = id;
     }
     group_anchor_ = selected_node_;
+    for (auto ancestor = scene.parent(selected_node_); ancestor; ancestor = scene.parent(ancestor))
+        scene.set_expanded(ancestor, true);
+    hierarchy_revision_ = 0U;
     name_buffer_node_ = {};
     inspector_edit_snapshot_.reset();
+    gizmo_edit_snapshot_.reset();
 }
 
 std::vector<SceneNodeId> EditorUi::selection_roots(const SceneDocument& scene) const {
@@ -2352,6 +2413,7 @@ bool EditorUi::select_node(
     if (id && !scene.valid(id)) {
         return false;
     }
+    ++selection_epoch_;
     additional_selection_.clear();
     group_anchor_ = {};
     const auto selected = scene.node(id);
@@ -2537,12 +2599,17 @@ void EditorUi::begin_frame(
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0F);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0F);
-        if (ImGui::Begin("##FullscreenScene", nullptr, ImGuiWindowFlags_NoDecoration |
-                ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
-            draw_scene_image(scene, renderer, performance, now, true);
+        const bool visible = ImGui::Begin("##FullscreenScene", nullptr, ImGuiWindowFlags_NoDecoration |
+            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleVar(3);
+        if (visible) {
+            if (play_state_ == EditorPlayState::edit)
+                draw_viewport_content(scene, renderer, camera, performance, now, true);
+            else
+                draw_scene_image(scene, renderer, performance, now, true);
         }
         ImGui::End();
-        ImGui::PopStyleVar(3);
     } else {
         build_workspace(scene, renderer, camera, performance, now);
     }
@@ -2620,7 +2687,10 @@ void EditorUi::build_workspace(
 #ifdef NANE_EDITOR_WHITEBOX
     white_box_.draw_panel(play_state_ == EditorPlayState::edit && !sequencer_preview_active());
 #endif
-    build_viewport(scene, renderer, camera, performance, now);
+    ImGui::SetNextWindowSize(ImVec2(900.0F, 620.0F), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Scene View", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+        draw_viewport_content(scene, renderer, camera, performance, now, false);
+    ImGui::End();
     build_assets(scene, renderer);
     build_landscape(scene, renderer, camera);
     if (import_dialog_requested_) {
@@ -3365,7 +3435,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
                     selected,
                     node.visible);
             if (row_result.selected) {
-                pick_node(scene, row.id, ImGui::GetIO().KeyCtrl);
+                pick_node(scene, row.id, ImGui::GetIO().KeyShift || ImGui::GetIO().KeyCtrl);
                 focus_inspector_ = true;
             }
             if (row_result.expansion_toggled) {
@@ -3430,9 +3500,11 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
             ImGuiWindowFlags_AlwaysAutoResize)) {
         const auto candidate = scene.node(delete_confirmation_);
         if (candidate) {
-            ImGui::Text(
-                "Delete \"%s\" and all of its children?",
-                candidate->get().name.c_str());
+            if (delete_confirmation_ == selected_node_ && !additional_selection().empty()) {
+                ImGui::Text("Delete all %zu selected nodes and their children?", additional_selection().size() + 1U);
+            } else {
+                ImGui::Text("Delete \"%s\" and all of its children?", candidate->get().name.c_str());
+            }
             ImGui::TextDisabled(
                 "The deleted subtree can be restored with Undo.");
             if (ImGui::Button("Delete")) {
@@ -3574,6 +3646,10 @@ void EditorUi::build_inspector(
     }
     SceneNode& node = selected->get();
     const SceneNode node_before_edit = node;
+    if (!additional_selection().empty()) {
+        ImGui::TextColored(EditorUiKit::color(EditorTone::primary),
+            "%zu selected  /  Active object", additional_selection().size() + 1U);
+    }
     ui_kit_.panel_header(
         node_icon(node.kind),
         node.name.c_str(),
@@ -3736,7 +3812,7 @@ void EditorUi::build_inspector(
                     changed = true;
                 }
             }
-            ImGui::TextWrapped("Shift-click in the viewport to pick one instance of this group.");
+            ImGui::TextWrapped("Alt-click in the viewport to pick one instance of this group.");
             if (node.placement_lods) {
                 ImGui::TextDisabled("%zu instance overrides", node.placement_lods->size());
                 if (ImGui::SmallButton("Reset all instance overrides")) {
@@ -6728,6 +6804,9 @@ void draw_spline_and_camera_wireframe(
             ? IM_COL32(255, 224, 96, 240)
             : IM_COL32(150, 210, 235, 175);
         const glm::vec3 origin = glm::vec3(cam.world_matrix[3]);
+        // Looking through a camera leaves only its floating blue frame on screen.
+        ImVec2 projected_origin{};
+        if (!is_selected && !project_point(origin, projected_origin)) continue;
         const auto safe_norm = [](const glm::vec3 v, const glm::vec3 fb) noexcept {
             const float ls = glm::dot(v, v);
             return ls > 1.0e-6F ? v / std::sqrt(ls) : fb;
@@ -7189,23 +7268,13 @@ void EditorUi::draw_scene_image(
     }
 }
 
-void EditorUi::build_viewport(
+void EditorUi::draw_viewport_content(
     SceneDocument& scene,
     Renderer& renderer,
     FlyCamera& camera,
     const PerformanceSnapshot& performance,
-    const std::chrono::steady_clock::time_point now) {
-    ImGui::SetNextWindowSize(
-        ImVec2(900.0F, 620.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(
-            "Scene View",
-            nullptr,
-            ImGuiWindowFlags_NoScrollbar |
-                ImGuiWindowFlags_NoScrollWithMouse)) {
-        ImGui::End();
-        return;
-    }
-
+    const std::chrono::steady_clock::time_point now,
+    const bool fullscreen) {
     const bool editable = play_state_ == EditorPlayState::edit;
     viewport_focused_ = ImGui::IsWindowFocused(
         ImGuiFocusedFlags_RootAndChildWindows);
@@ -7249,24 +7318,24 @@ void EditorUi::build_viewport(
         }
     }
 
-    draw_scene_image(scene, renderer, performance, now, false);
+    // The same image item defines picking coordinates and the gizmo rectangle
+    // in both the docked window and the borderless fullscreen window.
+    draw_scene_image(scene, renderer, performance, now, fullscreen);
     const bool viewport_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
     const bool viewport_hovered_now = viewport_hovered_;
     const ImVec2 image_minimum = ImGui::GetItemRectMin();
     const ImVec2 image_maximum = ImGui::GetItemRectMax();
-    ImGui::GetWindowDrawList()->AddRect(
-        image_minimum,
-        image_maximum,
-        ImGui::ColorConvertFloat4ToU32(
-            EditorUiKit::border_color()),
-        3.0F,
-        0,
-        1.0F);
-    ui_kit_.viewport_badge(ImVec2(image_minimum.x + 10.0F, image_maximum.y - 35.0F),
-        editable ? (placing_piece ? "LMB Place  /  Esc Finish" : "Scene View") :
-        play_state_ == EditorPlayState::paused ? "Paused" :
-        game_mouse_window_id_ != 0U ? "Playing  /  Esc Release" : "Playing  /  Click to capture",
-        editable ? EditorTone::neutral : EditorTone::success);
+    if (!fullscreen) {
+        ImGui::GetWindowDrawList()->AddRect(image_minimum, image_maximum,
+            ImGui::ColorConvertFloat4ToU32(EditorUiKit::border_color()), 3.0F);
+    }
+    if (!fullscreen || placing_piece) {
+        ui_kit_.viewport_badge(ImVec2(image_minimum.x + 10.0F, image_maximum.y - 35.0F),
+            editable ? (placing_piece ? "LMB Place  /  Esc Finish" : "Scene View") :
+            play_state_ == EditorPlayState::paused ? "Paused" :
+            game_mouse_window_id_ != 0U ? "Playing  /  Esc Release" : "Playing  /  Click to capture",
+            editable ? EditorTone::neutral : EditorTone::success);
+    }
 
     const float image_width = image_maximum.x - image_minimum.x;
     const float image_height = image_maximum.y - image_minimum.y;
@@ -7274,43 +7343,6 @@ void EditorUi::build_viewport(
     const glm::mat4 view = camera.view_matrix();
     const glm::mat4 projection = editor_projection(
         image_width, image_height, viewport_fov);
-    if (const auto bounds = renderer.editor_node_bounds(
-            selected_node_, placement_pick_.node == selected_node_ ? placement_pick_.placement : 0)) {
-        ImVec2 selection_minimum(
-            std::numeric_limits<float>::infinity(),
-            std::numeric_limits<float>::infinity());
-        ImVec2 selection_maximum(
-            -std::numeric_limits<float>::infinity(),
-            -std::numeric_limits<float>::infinity());
-        std::uint32_t projected_corners = 0U;
-        for (const glm::vec3 corner : bounds_corners(*bounds)) {
-            const glm::vec4 clip =
-                projection * view * glm::vec4(corner, 1.0F);
-            if (!std::isfinite(clip.w) || clip.w <= 0.0F) {
-                continue;
-            }
-            const glm::vec3 ndc = glm::vec3(clip) / clip.w;
-            const ImVec2 screen{
-                image_minimum.x + (ndc.x * 0.5F + 0.5F) * image_width,
-                image_minimum.y + (0.5F - ndc.y * 0.5F) * image_height,
-            };
-            selection_minimum.x = std::min(selection_minimum.x, screen.x);
-            selection_minimum.y = std::min(selection_minimum.y, screen.y);
-            selection_maximum.x = std::max(selection_maximum.x, screen.x);
-            selection_maximum.y = std::max(selection_maximum.y, screen.y);
-            ++projected_corners;
-        }
-        if (projected_corners >= 2U) {
-            ImGui::GetWindowDrawList()->AddRect(
-                selection_minimum,
-                selection_maximum,
-                ImGui::ColorConvertFloat4ToU32(
-                    EditorUiKit::color(EditorTone::primary)),
-                2.0F,
-                0,
-                1.5F);
-        }
-    }
 
     draw_collider_wireframe(
         ImGui::GetWindowDrawList(),
@@ -7477,7 +7509,10 @@ void EditorUi::build_viewport(
 
     bool gizmo_over = false;
     bool gizmo_using = false;
-    if (editable && !placing_piece && !sequencer_preview_active() && scene.valid(selected_node_) &&
+    // A small object's gizmo can cover its whole silhouette. Shift-click
+    // must still toggle membership without starting an accidental drag.
+    const bool group_click = viewport_clicked && io.KeyShift;
+    if (editable && !group_click && !placing_piece && !sequencer_preview_active() && scene.valid(selected_node_) &&
         !selection_reserved(scene, true)) {
         if (auto world = scene_world_matrix(scene, selected_node_)) {
             ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
@@ -7570,21 +7605,14 @@ void EditorUi::build_viewport(
         }
     }
 #endif
-    if (viewport_clicked && editable && !placing_piece && !gizmo_over && !gizmo_using) {
-        const auto ray = viewport_ray(
-            io.MousePos, image_minimum, image_maximum, camera, viewport_fov);
-        if (ray) {
-            // A terrain tile or overlapping canopies may enclose the ray origin.
-            // Shift targets only placements of the selected scatter group.
-            const auto current = scene.node(selected_node_);
-            const bool within = io.KeyShift && current && (current->get().planting || current->get().vegetation);
-            const auto pick = renderer.pick_editor_instance(
-                ray->origin, ray->direction, within ? selected_node_ : SceneNodeId{});
-            if (!within || pick.node) {
-                pick_node(scene, pick.node, io.KeyCtrl && !within);
-                if (selected_node_ == pick.node) placement_pick_ = pick;
-            }
-        }
+    if (viewport_clicked && editable && !placing_piece && !gizmo_over && !gizmo_using &&
+        image_width > 1.F && image_height > 1.F) {
+        const auto current = scene.node(selected_node_);
+        const bool within = io.KeyAlt && current && (current->get().planting || current->get().vegetation);
+        const glm::vec2 uv{(io.MousePos.x - image_minimum.x) / image_width,
+                           (io.MousePos.y - image_minimum.y) / image_height};
+        static_cast<void>(request_viewport_pick(scene, renderer, uv, !within && (io.KeyShift || io.KeyCtrl),
+                                                within ? selected_node_ : SceneNodeId{}));
     }
     if (ImGui::BeginDragDropTarget()) {
         if (const ImGuiPayload* payload =
@@ -7693,7 +7721,6 @@ void EditorUi::build_viewport(
         }
         ImGui::EndChild();
     }
-    ImGui::End();
 }
 
 void EditorUi::build_external_game_window(
@@ -14063,9 +14090,7 @@ void EditorUi::apply_deferred_scene_commands(
             additional_selection_.clear();
             group_anchor_ = {};
         } else static_cast<void>(scene.destroy_subtree(pending_delete_));
-        if (!scene.valid(selected_node_)) {
-            selected_node_ = {};
-        }
+        prune_selection(scene);
     }
     pending_delete_ = {};
 }
@@ -14338,6 +14363,7 @@ GameplayFrameInput EditorUi::gameplay_input(
 }
 
 void EditorUi::start_play(SceneDocument& scene) {
+    ++selection_epoch_;
     stop_sequencer_preview(scene);
     if (play_state_ != EditorPlayState::edit) {
         return;

@@ -27,18 +27,24 @@ For a renderer comparison, set one of these environment variables to `0` before 
 | Action | Control |
 | --- | --- |
 | Fly around Scene View | Hold the right mouse button and use WASD. E/Q move vertically. Shift accelerates. |
-| Fill the screen with the rendered scene | F11 toggles fullscreen Scene View. Press it again to restore the editor layout. |
+| Fill the screen with the rendered scene | F11 toggles fullscreen Scene View. In Edit mode, click or Shift-click objects and use the gizmo with W, E or R. Press F11 again to restore the editor layout. |
 | Show or hide scene rendering statistics | F9 toggles FPS, CPU and GPU frame times, triangle and node counts, and render resolution in either view. |
-| Select and frame an object | Click the object or its Hierarchy entry, then press F. |
+| Select and frame an object | Click the object or its Hierarchy entry, then press F to frame the active object. Click empty space to clear. |
+| Select a group | Shift-click in Scene View or Hierarchy to add or remove an object. Ctrl-click also works. The last added object is active. |
+| Pick a scatter placement | With a layer or preset selected, Alt-click one of its instances in Scene View. |
 | Move, rotate or scale | W, E or R. Choose World or Local space. Hold Ctrl for temporary snapping. |
-| Duplicate or delete | Ctrl+D duplicates the subtree. Delete removes the selection. |
+| Duplicate or delete | Ctrl+D duplicates the selection. Delete removes it. Both include descendants. |
 | Test the scene | F5 enters Play. Pause freezes simulation. Stop restores the authoring snapshot and editor camera. |
 | Release or capture the pointer in Play | Esc releases the cursor. Click the viewport to resume camera input. |
 | Open a separate game window | Press F6 during Play. |
 | Quick save or load during Play | F5 saves. Shift+F9 loads the quick save. |
 | Test game movement | WASD moves, Shift runs and Space jumps. The game module may supply its own controls. |
 
-The Inspector edits the selected node's transform, render and gameplay components. Use **Animation & Gameplay** for animator state, variables, events and save slots. Use **Assets** for model and material manifests, prefabs, textures and audio. Preview an audio asset through the UI bus. Use **UI & Localization** to edit project UI data.
+In Edit mode, a click selects the nearest model surface under the pointer. Click through gaps in a mesh or alpha cutouts to select what you can see behind them. Shift-clicking empty space keeps the current group.
+
+The active object has a mint outline and the other selected objects have blue outlines. The tint follows visible surfaces, including a selected folder's contents. The gizmo transforms the group together. Selecting a parent and child applies the transform only once.
+
+The Inspector shows the selection count and edits the active node's transform, render and gameplay components. Use **Animation & Gameplay** for animator state, variables, events and save slots. Use **Assets** for model and material manifests, prefabs, textures and audio. Preview an audio asset through the UI bus. Use **UI & Localization** to edit project UI data.
 
 ## Import and place assets
 

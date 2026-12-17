@@ -7,7 +7,8 @@
 #include <cstdint>
 
 #if NANE_EDITOR_ENABLED
-#include "scene_document.hpp"
+#include "renderer.hpp"
+#include "gpu_texture.hpp"
 #endif
 
 namespace nane {
@@ -58,6 +59,12 @@ struct FrameContext {
     std::uint32_t screenshot_height = 0;
     VkFormat screenshot_format = VK_FORMAT_UNDEFINED;
 #if NANE_EDITOR_ENABLED
+    GpuBuffer selection_tags{};
+    std::uint64_t selection_revision = 0;
+    GpuTexture pick_ids{}, pick_depth{};
+    GpuBuffer pick_readback{};
+    std::optional<ViewportPick> pick{};
+    std::uint64_t pick_generation = 0;
     GpuBuffer scene_instance_buffer{};
     GpuBuffer scene_upload_buffer{};
     std::uint64_t scene_revision = 0U;

@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -38,6 +39,7 @@
 namespace nane {
 
 class Renderer;
+struct ViewportPick;
 struct VisibilitySettings;
 class EditorAgents;
 class AssetImportWorker;
@@ -135,6 +137,7 @@ public:
     void toggle_wireframe(Renderer& renderer);
     void shutdown() noexcept;
     void process_event(const SDL_Event& event);
+    [[nodiscard]] bool set_scene_fullscreen(bool enabled);
     void synchronize_renderer(Renderer& renderer);
     void request_quit() noexcept {
         quit_requested_ = true;
@@ -189,6 +192,16 @@ public:
     [[nodiscard]] bool gizmo_snap_enabled() const noexcept {
         return workspace_.snap;
     }
+    [[nodiscard]] std::span<const SceneNodeId> additional_selection() const noexcept {
+        return group_anchor_ == selected_node_ ? std::span<const SceneNodeId>(additional_selection_)
+                                               : std::span<const SceneNodeId>{};
+    }
+    void prune_selection(SceneDocument& scene);
+    void update_selection_highlight(const SceneDocument& scene, Renderer& renderer) const;
+    void pick_node(SceneDocument& scene, SceneNodeId id, bool extend);
+    [[nodiscard]] bool request_viewport_pick(const SceneDocument& scene, Renderer& renderer, glm::vec2 uv,
+                                             bool extend, SceneNodeId restrict_to = {}, std::uint64_t token = 0) const;
+    [[nodiscard]] bool apply_viewport_pick(SceneDocument& scene, const ViewportPick& pick);
     [[nodiscard]] bool select_node(
         SceneDocument& scene,
         SceneNodeId id, PlacementId placement = 0) noexcept;
@@ -399,12 +412,13 @@ private:
     void build_workspace(
         SceneDocument& scene, Renderer& renderer, FlyCamera& camera,
         const PerformanceSnapshot& performance, std::chrono::steady_clock::time_point now);
-    void build_viewport(
+    void draw_viewport_content(
         SceneDocument& scene,
         Renderer& renderer,
         FlyCamera& camera,
         const PerformanceSnapshot& performance,
-        std::chrono::steady_clock::time_point now);
+        std::chrono::steady_clock::time_point now,
+        bool fullscreen);
     void draw_scene_image(
         const SceneDocument& scene, Renderer& renderer, const PerformanceSnapshot& performance,
         std::chrono::steady_clock::time_point now, bool fullscreen);
@@ -527,11 +541,11 @@ private:
 
     std::vector<SceneNodeId> additional_selection_{};
     SceneNodeId group_anchor_{};
-    void pick_node(SceneDocument& scene, SceneNodeId id, bool extend);
     [[nodiscard]] std::vector<SceneNodeId> selection_roots(const SceneDocument& scene) const;
     void snap_selection(SceneDocument& scene, Renderer& renderer);
     SceneNodeId selected_node_{};
     ScenePick placement_pick_{};
+    std::uint64_t selection_epoch_ = 0;
     bool focus_inspector_ = false;
     SceneNodeId pending_delete_{};
     SceneNodeId pending_duplicate_{};
