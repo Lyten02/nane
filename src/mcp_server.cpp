@@ -49,7 +49,7 @@ using namespace std::chrono_literals;
 
 constexpr std::string_view protocol_version{"2025-11-25"};
 constexpr std::size_t maximum_input_message_bytes = 1024U * 1024U;
-constexpr std::array<std::string_view, 37> runtime_tool_names{
+constexpr std::array<std::string_view, 38> runtime_tool_names{
     "weather.get", "weather.set", "weather.simulate",
     "debug.get_capabilities",
     "debug.get_state",
@@ -73,6 +73,7 @@ constexpr std::array<std::string_view, 37> runtime_tool_names{
     "render.set_mesh_shaders",
     "render.set_depth_prepass",
     "render.set_lod_fade",
+    "render.set_impostors",
     "render.set_spherical_impostors",
     "render.set_foliage_alpha",
     "test.set_roof",
@@ -101,6 +102,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "render.set_anti_aliasing",
     "render.set_vegetation_aa",
     "render.set_mesh_shaders",
+    "render.set_impostors",
     "render.set_spherical_impostors",
     "render.set_foliage_alpha",
     "editor.get_state",
@@ -468,9 +470,20 @@ void append_weather_tools(Json& tools) {
         false, false, true);
 }
 
+[[nodiscard]] Json impostors_tool() {
+    return tool_definition("render.set_impostors", "Set impostor type and diagnostics",
+        "Select a baked representation and configure its projected switch diameter or temporary diagnostic view.",
+        object_schema(Json{{"type", {{"type","string"},{"enum",impostor_names}}},
+                           {"debug", {{"type","string"},{"enum",impostor_debug_names}}},
+                           {"quality", {{"type","string"},{"enum",impostor_quality_names}}},
+                           {"diameter_pixels", {{"type","number"},{"minimum",min_impostor_diameter_pixels},
+                                                {"maximum",max_impostor_diameter_pixels}}}}, Json::array()),
+        false,false,true);
+}
+
 [[nodiscard]] Json spherical_impostors_tool() {
     return tool_definition(
-        "render.set_spherical_impostors", "Set spherical tree impostors",
+        "render.set_spherical_impostors", "Switch spherical impostors",
         "Set distant tree impostors and optionally their projected switch diameter in pixels.",
         object_schema(Json{{"enabled", {{"type", "boolean"}}},
                            {"diameter_pixels", {{"type", "number"}, {"minimum", min_impostor_diameter_pixels},
@@ -514,6 +527,7 @@ void append_performance_tools(Json& tools) {
     append_weather_tools(tools);
     append_performance_tools(tools);
     tools.push_back(vegetation_aa_tool());
+    tools.push_back(impostors_tool());
     tools.push_back(spherical_impostors_tool());
     tools.push_back(foliage_alpha_tool());
     tools.push_back(tool_definition("render.set_mesh_shaders", "Toggle mesh shaders",
@@ -866,6 +880,7 @@ void append_performance_tools(Json& tools) {
     append_weather_tools(tools);
     append_performance_tools(tools);
     tools.push_back(vegetation_aa_tool());
+    tools.push_back(impostors_tool());
     tools.push_back(spherical_impostors_tool());
     tools.push_back(foliage_alpha_tool());
     tools.push_back(tool_definition("render.set_mesh_shaders", "Toggle mesh shaders",
@@ -947,8 +962,9 @@ void append_performance_tools(Json& tools) {
         object_schema(), true, false, true));
     tools.push_back(tool_definition(
         "editor.selection.set", "Set editor selection",
-        "Select one valid scene node in the live editor, reveal it in the hierarchy, or clear selection with null.",
-        object_schema(Json{{"id", optional_parent_schema}}, Json::array({"id"})),
+        "Select a node, or clear with null. Supply both world-space ray vectors to pick a placement of this scatter node.",
+        object_schema(Json{{"id", optional_parent_schema}, {"ray_origin", vec3_schema}, {"ray_direction", vec3_schema}},
+                      Json::array({"id"})),
         false, false, true));
     tools.push_back(tool_definition(
         "editor.scene.list_nodes", "List scene nodes",
@@ -4660,13 +4676,20 @@ void append_performance_tools(Json& tools) {
         return true;
     }
     if (name == "editor.selection.set") {
-        if (arguments.size() != 1U || !arguments.contains("id")) {
-            error = "id must be the only argument and contain index/generation or null";
+        if (!only_keys(arguments, {"id", "ray_origin", "ray_direction"}) || !arguments.contains("id")) {
+            error = "Expected id and optionally a picking ray";
             return false;
         }
         if (!arguments["id"].is_null() &&
             !parse_node_handle(arguments["id"], command.node_id)) {
             error = "id must contain index/generation or be null";
+            return false;
+        }
+        if (arguments.size() > 1 && (!command.node_id ||
+            !parse_vec3(arguments, "ray_origin", command.pick_origin) ||
+            !parse_vec3(arguments, "ray_direction", command.pick_direction) ||
+            command.pick_direction == glm::vec3{})) {
+            error = "Placement picking requires a node, ray_origin and a nonzero ray_direction";
             return false;
         }
         command.type = McpCommandType::editor_set_selection;
@@ -5084,6 +5107,31 @@ void append_performance_tools(Json& tools) {
         }
         command.type = McpCommandType::render_set_foliage_alpha;
         command.foliage_alpha_mode = *mode;
+        return true;
+    }
+    if (name == "render.set_impostors") {
+        if (arguments.empty() || !only_keys(arguments, {"type","debug","diameter_pixels","quality"})) {
+            error = "Expected type, debug, quality or diameter_pixels"; return false;
+        }
+        if (arguments.contains("type")) {
+            command.impostor_type = parse_impostor_option<ImpostorType>(get_string(arguments,"type").value_or(""),impostor_names);
+            if (!command.impostor_type) { error = "Invalid impostor type"; return false; }
+        }
+        if (arguments.contains("quality")) {
+            command.impostor_quality = parse_impostor_option<ImpostorQuality>(
+                get_string(arguments,"quality").value_or(""),impostor_quality_names);
+            if (!command.impostor_quality) { error = "Invalid impostor quality"; return false; }
+        }
+        if (arguments.contains("debug")) {
+            command.impostor_debug = parse_impostor_option<ImpostorDebug>(get_string(arguments,"debug").value_or(""),impostor_debug_names);
+            if (!command.impostor_debug) { error = "Invalid impostor debug view"; return false; }
+        }
+        if (arguments.contains("diameter_pixels")) {
+            command.impostor_diameter_pixels = get_finite_float(arguments,"diameter_pixels",
+                min_impostor_diameter_pixels,max_impostor_diameter_pixels);
+            if (!command.impostor_diameter_pixels) { error = "Invalid impostor diameter"; return false; }
+        }
+        command.type = McpCommandType::render_set_impostors;
         return true;
     }
     if (name == "render.set_spherical_impostors") {

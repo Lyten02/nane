@@ -5,6 +5,7 @@
 #include "scene_component_json.hpp"
 #include "vegetation_layer.hpp"
 #include "vegetation_preset.hpp"
+#include "object_lod_json.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -870,6 +871,10 @@ bool save_prefab_file(
                 encoded["parent"] =
                     static_cast<std::uint32_t>(record.parent_record_index - begin);
             }
+            if (!write_object_lods(encoded, node)) {
+                error = "Invalid object or placement LOD settings.";
+                return false;
+            }
             if (node.kind == SceneNodeKind::vegetation_preset) {
                 if (!node.planting || !node.planting->sources || !valid_planting_controls(*node.planting)) {
                     error = "Invalid vegetation preset.";
@@ -1527,6 +1532,10 @@ bool instantiate_prefab_file(
                 .npc_ai = npc_ai,
                 .parent_index = parent_index,
             });
+            if (!read_object_lods(encoded, parsed_nodes.back().value)) {
+                error = "Invalid prefab object or placement LOD settings.";
+                return false;
+            }
         }
     } catch (const std::exception&) {
         error = "Prefab JSON contains an invalid numeric or string value.";

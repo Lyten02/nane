@@ -916,7 +916,9 @@ void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameCont
     }
     shadow_uniforms.config = {source_count, group_count, update_mask,
                               visibility_settings_.lod ? 1U : 0U};
-    shadow_uniforms.params = {visibility_settings_.lod_pixel_error * 1.25F, 0.0F, 0.0F, 0.0F};
+    shadow_uniforms.params = {visibility_settings_.lod_pixel_error * 1.25F,
+        visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod
+            ? visibility_settings_.impostor_diameter_pixels : 0.F, 0.F, 0.F};
     f.shadow_uniform.write(std::as_bytes(std::span{&shadow_uniforms, 1}));
 
     const VkDeviceSize cmd_bytes =
@@ -968,7 +970,7 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
     visibility_commands_.clear();
     const auto count = static_cast<std::uint32_t>(scene_metadata_.size());
     const auto group = [&](std::uint32_t first, std::uint32_t instances,
-                           std::int32_t vertex_offset, bool force_lod0, VisibilityGroup data, glm::vec4 lod_sphere = {}, glm::vec4 impostor_sphere = {}) {
+                           std::int32_t vertex_offset, bool force_lod0, VisibilityGroup data, glm::vec4 lod_sphere = {}, glm::vec4 impostor_sphere = {}, float diameter_scale = 1.F) {
         const auto g = static_cast<std::uint32_t>(visibility_groups_.size());
         data.range = {first, instances, static_cast<std::uint32_t>(vertex_offset), force_lod0 ? 1U : 0U};
         data.lod_sphere = lod_sphere;
@@ -976,7 +978,10 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
         visibility_groups_.push_back(data);
         for (auto i = first; i < first + instances; ++i) {
             const auto &bounds = scene_metadata_[i].local_bounds;
-            visibility_sources_[i] = {{bounds.center, float(g)}, {bounds.extent, 0.F}};
+            static_assert(max_scene_draw_capacity + 2U <= VisibilitySource::group_mask && model_lod_count <= 8);
+            const auto& policy = scene_metadata_[i].lod;
+            const auto packed = g | (policy.detail_units() << 19U) | (policy.max_level << 29U);
+            visibility_sources_[i] = {bounds.center, packed, {bounds.extent, diameter_scale * policy.impostor_scale}};
         }
         for (std::size_t lod = 0; lod < model_lod_count; ++lod) {
             visibility_commands_.push_back({data.counts[lod], 0U, data.firsts[lod], vertex_offset,
@@ -990,7 +995,9 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
         const bool spom = draw.tessellation.enabled();
         const bool skinned = draw.uses_skinned_pool && !editor_model_assets_[draw.asset_index].skinned_lods;
         group(draw.first_instance, draw.instance_count, draw.vertex_offset, spom || skinned,
-              model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned), mesh.lod_sphere, mesh.impostor_sphere);
+              model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned), mesh.lod_sphere, mesh.impostor_sphere,
+              // Negative scales route spherical shadows through the original mesh.
+              editor_model_assets_[draw.asset_index].active_card ? mesh.impostor_diameter_scale : -mesh.impostor_diameter_scale);
     }
     mesh_commands_.clear();
     if (mesh_commands_pipeline_.get() && !cluster_lod_enabled_) {
@@ -1002,7 +1009,7 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
             const bool dynamic_shell = (draw.coverage & material_impostor_lighting_bit) &&
                 ((draw.coverage & material_grass_wind_bit) || part.material.model == MaterialModel::gpu_grass ||
                  part.material.model == MaterialModel::strand_hair);
-            draw.mesh_shader_eligible = asset.meshlet_address && !dynamic_shell && !draw.uses_skinned_pool && !draw.vertex_offset &&
+            draw.mesh_shader_eligible = !is_card(part.impostor_type) && asset.meshlet_address && !dynamic_shell && !draw.uses_skinned_pool && !draw.vertex_offset &&
                 draw.instance_count <= limits.maxMeshWorkGroupCount[1] &&
                 std::ranges::all_of(part.meshlet_lods, [&](auto range) {
                     return range.count <= limits.maxMeshWorkGroupCount[0] &&
@@ -1102,7 +1109,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
                 }
                 for (std::uint32_t i = node_record_heads_[node]; i != UINT32_MAX;
                      i = node_record_next_[i]) {
-                    const auto group = static_cast<std::uint32_t>(visibility_sources_[i].center.w);
+                    const auto group = visibility_sources_[i].group_lod & VisibilitySource::group_mask;
                     if (group >= 2U && group - 2U < editor_model_draws_.size() &&
                         (editor_model_draws_[group - 2U].coverage & material_coverage_transparent_mask) != 0U) {
                         continue;
@@ -1150,8 +1157,8 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
             const Bounds local = posed_submesh_bounds(draw);
             for (auto i = draw.first_instance; i < draw.first_instance + draw.instance_count; ++i) {
                 auto& source = visibility_sources_[i];
-                source.center = glm::vec4(local.center, source.center.w);
-                source.extent = glm::vec4(local.extent, 0.F);
+                source.center = local.center;
+                source.extent = glm::vec4(local.extent, source.extent.w);
             }
         }
         packet_skin_palette_revision_ = skin_palette_revision_;
@@ -1327,7 +1334,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         grid.depths(),
         frustum.covered_region() ? glm::vec4(frustum.covered_region()->center, 1.F) : glm::vec4(0),
         {frustum.covered_region() ? frustum.covered_region()->extent : glm::vec3(0),
-         scene_impostors_fit_ && visibility_settings_.spherical_impostors && visibility_settings_.lod
+         scene_impostors_fit_ && visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod
              ? (lod_fade_pattern_ == LodFadePattern::off ? -visibility_settings_.impostor_diameter_pixels : visibility_settings_.impostor_diameter_pixels)
              : 0.F}};
     if (!gpu_visibility_bypassed_) {
@@ -1588,12 +1595,14 @@ void VulkanRenderer::read_gpu_visibility(FrameContext &frame) {
     }
     // The frame fence has already completed. No GPU wait or allocation here.
     const auto bytes = f.readback.read_completed_bytes(visibility_header_bytes + (cluster_stride_words_ ? 2 * sizeof(std::uint32_t) : 0));
-    std::array<std::uint32_t, 6U + model_lod_count> counters{};
+    std::array<std::uint32_t, 7U + model_lod_count> counters{};
     std::memcpy(counters.data(), bytes.data(), sizeof(counters));
     auto &stats = visibility_statistics_;
     stats = {};
     stats.submitted = f.statistics_sources - counters[5 + model_lod_count];
     stats.impostors = counters[4 + model_lod_count];
+    stats.impostor_triangles = counters[6 + model_lod_count];
+    stats.impostor_atlas_bytes = impostor_atlas_bytes_;
     stats.visible = counters[0];
     stats.frustum_rejected = counters[1];
     stats.occlusion_rejected = counters[2];

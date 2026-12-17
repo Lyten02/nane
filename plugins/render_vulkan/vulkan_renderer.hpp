@@ -569,11 +569,13 @@ public:
     [[nodiscard]] std::uint64_t editor_viewport_generation() const noexcept {
         return editor_viewport_generation_;
     }
+    [[nodiscard]] ScenePick pick_editor_instance(
+        glm::vec3 ray_origin, glm::vec3 ray_direction, SceneNodeId restrict_to = {}) const noexcept;
     [[nodiscard]] std::optional<SceneNodeId> pick_editor_scene(
         glm::vec3 ray_origin,
         glm::vec3 ray_direction) const noexcept;
     [[nodiscard]] std::optional<Bounds> editor_node_bounds(
-        SceneNodeId id) const noexcept;
+        SceneNodeId id, PlacementId placement = 0) const noexcept;
     [[nodiscard]] const CookedModelCollision* editor_model_collision(
         std::string_view relative_path) const noexcept;
     [[nodiscard]] const CookedSkeletonAsset* find_model_skeleton(
@@ -686,6 +688,8 @@ private:
         glm::vec4 lod_sphere{};
         // Positive radius for source parts, negative for the single far shell.
         glm::vec4 impostor_sphere{};
+        ImpostorType impostor_type = ImpostorType::off;
+        float impostor_diameter_scale = 1.F;
         std::optional<Bounds> geometry_bounds{};
         std::vector<JointBounds> joint_bounds{};
         std::array<std::uint32_t, model_lod_count> lod_vertex_end{};
@@ -700,6 +704,8 @@ private:
     };
 
     struct EditorModelAsset {
+        ImpostorType preferred_impostor = ImpostorType::off;
+        bool active_card = false;
         std::string relative_path{};
         bool detail_aa = false;
         bool skinned_lods = false;
@@ -770,6 +776,7 @@ private:
         CookedTextureColorSpace color_space =
             CookedTextureColorSpace::unspecified;
         VkDeviceSize gpu_bytes = 0U;
+        bool impostor = false;
     };
 #endif
 
@@ -1342,6 +1349,8 @@ private:
         Bounds local_bounds{};
         bool occluder = false;
         SceneNodeId layer_id{};
+        PlacementId placement{};
+        ObjectLod lod{};
         [[nodiscard]] SceneNodeId selection_id() const noexcept { return layer_id ? layer_id : id; }
     };
     RuntimeTransforms runtime_transforms_{};
@@ -1403,6 +1412,7 @@ private:
     std::uint32_t scene_draw_capacity_ = default_scene_draw_capacity;
     bool cluster_lod_enabled_ = false, cluster_only_scene_ = false;
     bool scene_impostors_fit_ = true;
+    std::uint64_t impostor_atlas_bytes_ = 0;
     [[nodiscard]] bool build_editor_scene(const SceneRenderView& view, const std::filesystem::path& asset_root,
                                           std::string& error, bool include_impostors);
     DeviceObject<VkDescriptorSetLayout> cluster_layout_;
@@ -1480,6 +1490,7 @@ private:
         Bounds bounds;
         std::uint32_t draw;
         bool moving;
+        float impostor_scale;
     };
     std::vector<PointCaster> point_casters_{};
     std::vector<std::uint32_t> point_candidates_{};

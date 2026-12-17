@@ -60,7 +60,7 @@ function Compile-Shader {
         throw "glslangValidator failed for $Source"
     }
     if ($spirvOpt -and ($Source -like 'editor_model*.frag' -or
-            $Source -in @('spom_depth.frag', 'subsurface_blur.frag'))) {
+            $Source -in @('spom_depth.frag', 'subsurface_blur.frag', 'octahedral_impostor.frag'))) {
         & $spirvOpt -O $outputPath -o $outputPath
         if ($LASTEXITCODE -ne 0) {
             throw "spirv-opt failed for $Output"
@@ -111,6 +111,14 @@ foreach ($source in @('terrain.vert', 'terrain_aa.vert', 'scene.frag', 'scene_aa
         Compile-Shader -Source $source -Output ("snow_" + $stem + "_sss.frag.spv") -ExtraArguments @('-DNANE_SNOW_SURFACE=1', '-DNANE_SSS_OUTPUT=1')
     }
 }
+Compile-Shader -Source 'octahedral_impostor.vert' -Output 'octahedral_aa.vert.spv' -ExtraArguments @('-DNANE_SSS_TEMPORAL=1')
+Compile-Shader -Source 'octahedral_impostor.vert' -Output 'octahedral_depth.vert.spv' -ExtraArguments @('-DOCT_DEPTH=1')
+Compile-Shader -Source 'octahedral_impostor.vert' -Output 'octahedral_point.vert.spv' -ExtraArguments @('-DOCT_DEPTH=1','-DOCT_POINT=1')
+Compile-Shader -Source 'octahedral_impostor.vert' -Output 'octahedral_shadow.vert.spv' -ExtraArguments @('-DOCT_DEPTH=1','-DOCT_SHADOW=1')
+Compile-Shader -Source 'octahedral_impostor.frag' -Output 'octahedral_depth.frag.spv' -ExtraArguments @('-DOCT_DEPTH=1')
+Compile-Shader -Source 'octahedral_impostor.frag' -Output 'octahedral_sss.frag.spv' -ExtraArguments @('-DNANE_SSS_OUTPUT=1')
+Compile-Shader -Source 'octahedral_impostor.frag' -Output 'octahedral_aa.frag.spv' -ExtraArguments @('-DNANE_SSS_TEMPORAL=1')
+Compile-Shader -Source 'octahedral_impostor.frag' -Output 'octahedral_aa_sss.frag.spv' -ExtraArguments @('-DNANE_SSS_TEMPORAL=1','-DNANE_SSS_OUTPUT=1')
 Compile-Shader -Source 'spom.vert' -Output 'spom_aa.vert.spv' -ExtraArguments @('-DNANE_SSS_TEMPORAL=1')
 Compile-Shader -Source 'spom.vert' -Output 'spom_depth.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1')
 Compile-Shader -Source 'spom.vert' -Output 'spom_shadow.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1','-DNANE_SPOM_SHADOW=1')

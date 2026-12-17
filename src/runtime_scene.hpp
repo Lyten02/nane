@@ -70,6 +70,9 @@ struct VisibilitySettings {
     bool coarse_front_to_back = false;
     bool cpu_hierarchy = false;
     bool spherical_impostors = false;
+    ImpostorType impostor_type = ImpostorType::off;
+    ImpostorQuality impostor_quality = ImpostorQuality::automatic;
+    ImpostorDebug impostor_debug = ImpostorDebug::off;
     float cluster_error_pixels = 1.0F;
     float impostor_diameter_pixels = default_impostor_diameter_pixels;
     FoliageAlphaSettings foliage_alpha{};
@@ -78,7 +81,8 @@ struct VisibilityStatistics {
     std::uint32_t submitted = 0, visible = 0, frustum_rejected = 0, occlusion_rejected = 0;
     std::array<std::uint32_t, model_lod_count> lod_instances{};
     std::uint64_t triangles = 0, packet_revision = 0;
-    std::uint32_t impostors = 0;
+    std::uint32_t impostors = 0, impostor_triangles = 0;
+    std::uint64_t impostor_atlas_bytes = 0;
     std::uint32_t clusters = 0, cluster_leaves = 0, model_groups = 0, cluster_groups = 0;
 };
 } // namespace nane

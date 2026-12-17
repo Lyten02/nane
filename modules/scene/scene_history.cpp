@@ -20,6 +20,9 @@ SceneHistoryDelta::SceneHistoryDelta(const SceneDocument& before, const SceneDoc
     remember(&Doc::lod_fade);
     remember(&Doc::lod_error_pixels);
     remember(&Doc::spherical_impostors);
+    remember(&Doc::impostor_type);
+    remember(&Doc::impostor_quality);
+    if (before.model_impostors != after.model_impostors) remember(&Doc::model_impostors);
     if (before.impostor_diameter_pixels != after.impostor_diameter_pixels) remember(&Doc::impostor_diameter_pixels);
     if (before.foliage_alpha != after.foliage_alpha) remember(&Doc::foliage_alpha);
     if (before.vegetation_aa != after.vegetation_aa) remember(&Doc::vegetation_aa);

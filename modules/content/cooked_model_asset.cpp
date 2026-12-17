@@ -1366,6 +1366,60 @@ constexpr std::array<std::array<float, 3U>, 42U> hull_sample_directions{{
            out.half_extents[2] >= 0.0005F;
 }
 
+bool read_impostor_card(const Json& node, const std::filesystem::path& package,
+                        const CookedModelLoadOptions& options, ImpostorCard& card) {
+    CookedCollisionBox box{};
+    if (!read_collision_box_json(node,box) || !node.contains("grid") ||
+        !node["grid"].is_number_unsigned() || node["grid"]<4 || node["grid"]>16 ||
+        !node.contains("tile_size") || node["tile_size"] != impostor_tile || !node.contains("geometry"))
+        return false;
+    card.grid = node["grid"].get<unsigned>();
+    if (node.contains("diameter_scale") &&
+        !json_float_in_range(node,"diameter_scale",.0625F,1.F,card.diameter_scale)) return false;
+    card.center = {box.center[0],box.center[1],box.center[2]};
+    card.radii = {box.half_extents[0],box.half_extents[1],box.half_extents[2]};
+    const auto path = [&](const char* key, auto& dest) {
+        std::string name;
+        if (!json_string(node,key,options.maximum_reference_bytes,name) || name.empty() ||
+            name.find('\0')!=std::string::npos || path_escapes_root(path_from_utf8(name))) return false;
+        dest = (package/path_from_utf8(name)).lexically_normal();
+        return true;
+    };
+    if (!path("atlas",card.atlas) || !path("normal_depth",card.normal_depth) || !path("surface",card.surface)) return false;
+    const auto& geometry = node["geometry"];
+    std::string type;
+    if (!geometry.is_object() || !json_string(geometry,"type",32,type) || !geometry.contains("points")) return false;
+    const auto mode = parse_impostor_option<ImpostorGeometry>(type,impostor_geometry_names);
+    const auto& points = geometry["points"];
+    if (!mode || !points.is_array() || points.size()<3 || points.size()>max_card_points) return false;
+    card.geometry = *mode;
+    for (const auto& p : points) {
+        if (!p.is_array() || p.size()!=2) return false;
+        for (const auto& x : p) if (!x.is_number() || !(x>=0 && x<=1)) return false;
+        card.points.emplace_back(p[0].get<float>(),p[1].get<float>());
+    }
+    const auto& v = card.points;
+    if (*mode == ImpostorGeometry::convex_hull) {
+        for (std::size_t i=0; i<v.size(); ++i) {
+            const auto edge = v[(i+1)%v.size()]-v[i];
+            for (std::size_t j=2; j<v.size(); ++j) {
+                const auto d = v[(i+j)%v.size()]-v[i];
+                if (!(edge.x*d.y > edge.y*d.x)) return false;
+            }
+        }
+        return true;
+    }
+    if (v.size()%4 || v.size()>4*max_impostor_strips || (*mode==ImpostorGeometry::quad && v.size()!=4)) return false;
+    if (*mode == ImpostorGeometry::horizontal_strips &&
+        (!geometry.contains("strip_count") || geometry["strip_count"]!=v.size()/4)) return false;
+    for (std::size_t i=0; i<v.size(); i+=4) {
+        const auto a = v[i], b = v[i+2];
+        if (a.x>=b.x || a.y>=b.y || (i && a.y<v[i-1].y) ||
+            v[i+1]!=glm::vec2(b.x,a.y) || v[i+3]!=glm::vec2(a.x,b.y)) return false;
+    }
+    return true;
+}
+
 void build_triangle_collision_proxy(
     CookedModelAsset& asset,
     const std::size_t lod0_index_count) {
@@ -1724,6 +1778,24 @@ CookedModelLoadResult load_cooked_model_asset(
         if (!aa->is_string() || (*aa != "coverage" && *aa != "off"))
             return fail(CookedModelLoadErrorCode::invalid_json, "Unknown asset detail_aa setting.", model_diag_path);
         asset.detail_aa = *aa == "coverage";
+    }
+    if (const auto it = metadata.find("impostor_type"); it != metadata.end()) {
+        if (it->is_string()) asset.preferred_impostor = parse_impostor_option<ImpostorType>(
+            it->get_ref<const std::string&>(), impostor_names);
+        if (!asset.preferred_impostor || *asset.preferred_impostor == ImpostorType::per_model)
+            return fail(CookedModelLoadErrorCode::invalid_json, "Invalid preferred impostor type.", model_diag_path);
+    }
+    if (const auto it = metadata.find("impostors"); it != metadata.end()) {
+        if (!it->is_object() || !it->contains("version") || (*it)["version"]!=1)
+            return fail(CookedModelLoadErrorCode::invalid_json, "Unsupported impostor schema.", model_diag_path);
+        for (auto type : {ImpostorType::octahedral,ImpostorType::hemi_octahedral}) {
+            const auto node = it->find(impostor_names[static_cast<unsigned>(type)]);
+            if (node == it->end()) continue;
+            auto& card = asset.impostors.emplace_back();
+            card.type = type;
+            if (!read_impostor_card(*node,model_relative.parent_path(),options,card))
+                return fail(CookedModelLoadErrorCode::invalid_json, "Invalid impostor atlas, bounds or silhouette.", model_diag_path);
+        }
     }
     if (const auto it = metadata.find("spherical_impostor"); it != metadata.end()) {
         CookedCollisionBox box{};

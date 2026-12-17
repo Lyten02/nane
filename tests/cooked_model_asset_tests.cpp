@@ -352,6 +352,31 @@ int main() {
            lit_proxy->spherical_impostor->surface == package / "textures/surface.json",
            "relightable impostor resolves both linear maps in the model package");
 
+    auto& variants = impostor.metadata["impostors"];
+    variants["version"] = 1;
+    auto& card = variants["hemi_octahedral"];
+    card = proxy;
+    card["grid"] = 12;
+    card["tile_size"] = 64;
+    card["geometry"] = {{"type","horizontal_strips"},{"strip_count",2},
+        {"points", {{0,0},{1,0},{1,.5},{0,.5},{.25,.5},{.75,.5},{.75,1},{.25,1}}}};
+    variants["octahedral"] = card;
+    impostor.metadata["impostor_type"] = "per_model";
+    expect(has_error(load_proxy(),CookedModelLoadErrorCode::invalid_json), "model cannot select per_model");
+    impostor.metadata["impostor_type"] = "spherical";
+    const auto all = load_proxy();
+    expect(all && all->preferred_impostor==nane::ImpostorType::spherical && all->spherical_impostor && all->impostors.size()==2 &&
+        all->impostors[1].grid==12 && all->impostors[1].points.size()==8 &&
+        all->impostors[0].surface==package/"textures/surface.json","all baked variants coexist");
+    card["grid"] = 1;
+    expect(has_error(load_proxy(),CookedModelLoadErrorCode::invalid_json),"degenerate grid rejected");
+    card["grid"] = 8;
+    card["surface"] = "../escape.json";
+    expect(has_error(load_proxy(),CookedModelLoadErrorCode::invalid_json),"invalid card texture rejected");
+    card["surface"] = "textures/surface.json";
+    card["geometry"]["points"][4][1] = .25;
+    expect(has_error(load_proxy(),CookedModelLoadErrorCode::invalid_json),"overlapping strips rejected");
+
     Fixture optical = create_fixture(asset_root, "optical");
     for (const float ior : {1.0F, 1.0001234F, 2.417123F, std::numeric_limits<float>::max()}) {
         for (const char* model : {"standard", "unlit"}) {

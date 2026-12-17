@@ -161,7 +161,7 @@ void main()
     gl_FragDepth = gl_FragCoord.z;
 #endif
 #ifdef NANE_MESH_FRAGMENT
-    const uint sourceIndex = meshMaterial.x & 0x1ffffu;
+    const uint sourceIndex = meshMaterial.x & 0x3ffffu;
     const vec4 material = instances[sourceIndex].materialParameters;
     const vec4 color = instances[sourceIndex].baseColor;
     const bool shellDepth = (meshMaterial.x & (1u << 23u)) != 0u;

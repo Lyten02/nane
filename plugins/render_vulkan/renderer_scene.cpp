@@ -91,7 +91,7 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
         if (id.index < node_record_heads_.size()) {
             for (auto i = node_record_heads_[id.index]; i < visibility_sources_.size() &&
                  i < node_record_next_.size(); i = node_record_next_[i]) {
-                const auto group = static_cast<std::uint32_t>(visibility_sources_[i].center.w);
+                const auto group = visibility_sources_[i].group_lod & VisibilitySource::group_mask;
                 if (group < 2U || group - 2U >= editor_model_draws_.size()) continue;
                 auto& draw = editor_model_draws_[group - 2U];
                 if (draw.static_caster) {
@@ -118,6 +118,16 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
         settings.impostor_diameter_pixels = default_impostor_diameter_pixels;
     if (!valid_foliage_alpha_distance(settings.foliage_alpha.distance_m))
         settings.foliage_alpha.distance_m = FoliageAlphaSettings{}.distance_m;
+    settings.impostor_type = effective_impostor_type(settings.impostor_type, settings.spherical_impostors);
+    settings.spherical_impostors = settings.impostor_type == ImpostorType::spherical;
+    if (settings.impostor_type != visibility_settings_.impostor_type) {
+        // Re-select cached draw ranges on the next scene snapshot. Keep live transforms.
+        editor_scene_revision_ = 0;
+        reset_lod_fades_ = true;
+    }
+    if (settings.impostor_type != visibility_settings_.impostor_type ||
+        settings.impostor_quality != visibility_settings_.impostor_quality ||
+        settings.impostor_debug != visibility_settings_.impostor_debug) invalidate_temporal_history();
     const auto& previous_alpha = visibility_settings_.foliage_alpha;
     if (settings.foliage_alpha.mode != previous_alpha.mode ||
         (settings.foliage_alpha.mode == FoliageAlphaMode::distance && settings.foliage_alpha.distance_m != previous_alpha.distance_m))
@@ -492,6 +502,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
     }
     const bool test_occlusion = use_occlusion && occlusion.has_coverage();
     visibility_statistics_ = {};
+    visibility_statistics_.impostor_atlas_bytes = impostor_atlas_bytes_;
     visibility_statistics_.submitted = count;
     for (std::uint32_t i = 0; i < count; ++i) {
         if (!instance_visibility_[i]) {
@@ -553,6 +564,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             const float scale = lod_transform_scale(instance.model_row_0,
                 instance.model_row_1, instance.model_row_2);
             const auto &b = world_bounds_[i];
+            const auto& policy = scene_metadata_[i].lod;
             if (instance_visibility_[i] && submesh.impostor_sphere.w != 0.F) {
                 const glm::vec4 p(glm::vec3(submesh.impostor_sphere), 1.F);
                 const glm::vec3 anchor(glm::dot(instance.model_row_0, p), glm::dot(instance.model_row_1, p),
@@ -561,9 +573,9 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
                 const float depth = glm::dot(glm::row(vp, 3), glm::vec4(anchor, 1)) - radius;
                 const bool shell = submesh.impostor_sphere.w < 0.F;
                 unsigned coverage = 0;
-                if (scene_impostors_fit_ && visibility_settings_.spherical_impostors && visibility_settings_.lod && depth > 0.F) {
+                if (scene_impostors_fit_ && visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod && depth > 0.F) {
                     const float diameter = 2.F * radius * focal_pixels;
-                    const float limit = depth * visibility_settings_.impostor_diameter_pixels;
+                    const float limit = depth * visibility_settings_.impostor_diameter_pixels * submesh.impostor_diameter_scale * policy.impostor_scale;
                     if (!fade_enabled) coverage = diameter <= limit ? 254U : 0U;
                     else if (diameter <= .875F * limit) coverage = 254U;
                     else if (diameter < 1.125F * limit)
@@ -576,7 +588,10 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
                     instance_visibility_[i] = 0;
                     --visibility_statistics_.submitted;
                 }
-                if (shell && instance_visibility_[i]) ++visibility_statistics_.impostors;
+                if (shell && instance_visibility_[i]) {
+                    ++visibility_statistics_.impostors;
+                    visibility_statistics_.impostor_triangles += submesh.index_count/3;
+                }
             }
             LodProjection lod_view{};
             if (submesh.lod_sphere.w > 0.F) {
@@ -589,7 +604,8 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             }
             const unsigned lod =
                 (visibility_settings_.lod && (!draw.uses_skinned_pool || asset.skinned_lods))
-                    ? select_lod(submesh.lod_error, scale, lod_view.nearest_depth, lod_view.pixels,
+                    ? select_lod(std::span{submesh.lod_error}.first(policy.max_level + 1U),
+                                 scale * policy.effective_detail(), lod_view.nearest_depth, lod_view.pixels,
                                  instance_lods_[i], visibility_settings_.lod_pixel_error)
                     : 0;
             // Finite error also represents intentional removal in authored LODs.

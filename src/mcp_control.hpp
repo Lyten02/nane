@@ -43,6 +43,7 @@ enum class McpCommandType : std::uint8_t {
     render_set_mesh_shaders,
     render_set_depth_prepass,
     render_set_lod_fade,
+    render_set_impostors,
     render_set_spherical_impostors,
     render_set_foliage_alpha,
     test_set_roof,
@@ -321,6 +322,9 @@ struct McpCommand {
     float mouse_delta_y = 0.0F;
     float lod_fade_seconds = 0.25F;
     bool lod_fade_seconds_supplied = false;
+    std::optional<ImpostorType> impostor_type{};
+    std::optional<ImpostorQuality> impostor_quality{};
+    std::optional<ImpostorDebug> impostor_debug{};
     std::optional<float> impostor_diameter_pixels{};
     FoliageAlphaMode foliage_alpha_mode = FoliageAlphaMode::always;
     std::optional<float> foliage_alpha_distance_m{};
@@ -337,6 +341,7 @@ struct McpCommand {
     SmaaMode smaa_mode = SmaaMode::x1;
     bool smaa_mode_supplied = false;
     SceneNodeId node_id{};
+    glm::vec3 pick_origin{}, pick_direction{};
     SceneNodeId parent_id{};
     SceneUuid node_uuid{};
     ColliderComponent collider{};

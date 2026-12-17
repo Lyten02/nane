@@ -8,6 +8,7 @@
 #include "scene_component_json.hpp"
 #include "vegetation_layer.hpp"
 #include "vegetation_preset.hpp"
+#include "object_lod_json.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -915,7 +916,27 @@ bool save_scene_file(
         }
         metadata["lighting"] = lighting_json(*scene.lighting);
     }
-    if (scene.spherical_impostors) metadata["spherical_impostors"] = true;
+    const auto type = effective_impostor_type(scene.impostor_type, scene.spherical_impostors);
+    if (type == ImpostorType::spherical) metadata["spherical_impostors"] = true;
+    else if (is_card(type) || type == ImpostorType::per_model)
+        metadata["impostor_type"] = impostor_names[static_cast<unsigned>(type)];
+    if (static_cast<unsigned>(scene.impostor_quality) >= impostor_quality_names.size()) {
+        error = "Invalid impostor quality.";
+        return false;
+    }
+    if (scene.impostor_quality != ImpostorQuality::automatic)
+        metadata["impostor_quality"] = impostor_quality_names[static_cast<unsigned>(scene.impostor_quality)];
+    if (scene.model_impostors.size() > max_scene_nodes) {
+        error = "Too many per-model impostor settings.";
+        return false;
+    }
+    for (const auto& [path, choice] : scene.model_impostors) {
+        if (!valid_scene_asset_path(path) || choice >= ImpostorType::per_model) {
+            error = "Invalid per-model impostor setting.";
+            return false;
+        }
+        metadata["model_impostors"][path] = impostor_names[static_cast<unsigned>(choice)];
+    }
     if (scene.impostor_diameter_pixels != default_impostor_diameter_pixels) {
         if (!valid_impostor_diameter_pixels(scene.impostor_diameter_pixels)) {
             error = "Impostor switch diameter must be between 8 and 256 pixels.";
@@ -1060,6 +1081,10 @@ bool save_scene_file(
                     invalid_scene_node_index
             ? Json(nullptr)
             : Json(record.parent_record_index);
+        if (!write_object_lods(encoded, node)) {
+            error = "Invalid object or placement LOD settings.";
+            return false;
+        }
         if (node.kind == SceneNodeKind::vegetation_preset) {
             if (!node.planting || !node.planting->sources || !valid_planting_controls(*node.planting)) {
                 error = "Invalid vegetation preset.";
@@ -1835,6 +1860,10 @@ bool load_scene_file(
             node->get().vegetation = std::move(vegetation);
             node->get().planting = std::move(planting);
             node->get().detail_aa = detail_aa;
+            if (!read_object_lods(encoded, node->get())) {
+                error = "Invalid object or placement LOD settings.";
+                return false;
+            }
             ids.push_back(id);
         }
         if (root.contains("startup_camera")) {
@@ -1929,6 +1958,33 @@ bool load_scene_file(
         if (const auto v = root.find("spherical_impostors"); v != root.end()) {
             if (!v->is_boolean()) { error = "Scene spherical_impostors must be boolean."; return false; }
             loaded.spherical_impostors = v->get<bool>();
+        }
+        if (const auto v = root.find("impostor_type"); v != root.end()) {
+            const auto type = v->is_string() ? parse_impostor_option<ImpostorType>(
+                v->get_ref<const std::string&>(), impostor_names) : std::nullopt;
+            if (!type) { error = "Invalid scene impostor_type."; return false; }
+            loaded.impostor_type = *type;
+            loaded.spherical_impostors = *type == ImpostorType::spherical;
+        }
+        if (const auto v = root.find("impostor_quality"); v != root.end()) {
+            const auto quality = v->is_string() ? parse_impostor_option<ImpostorQuality>(
+                v->get_ref<const std::string&>(), impostor_quality_names) : std::nullopt;
+            if (!quality) { error = "Invalid scene impostor_quality."; return false; }
+            loaded.impostor_quality = *quality;
+        }
+        if (const auto v = root.find("model_impostors"); v != root.end()) {
+            if (!v->is_object() || v->size() > max_scene_nodes) {
+                error = "Expected a bounded map of model impostors."; return false;
+            }
+            for (const auto& [path, value] : v->items()) {
+                const auto type = value.is_string() ? parse_impostor_option<ImpostorType>(
+                    value.get_ref<const std::string&>(), impostor_names) : std::nullopt;
+                if (!valid_scene_asset_path(path) || !type || *type == ImpostorType::per_model) {
+                    error = "Invalid per-model impostor setting."; return false;
+                }
+                loaded.model_impostors.push_back({path, *type});
+            }
+            std::ranges::sort(loaded.model_impostors, {}, &ModelImpostor::path);
         }
         if (const auto v = root.find("foliage_alpha"); v != root.end()) {
             if (!v->is_object() || !v->contains("mode") || !(*v)["mode"].is_string()) {

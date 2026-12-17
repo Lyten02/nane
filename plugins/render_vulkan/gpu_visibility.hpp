@@ -10,11 +10,15 @@
 namespace nane {
 inline constexpr std::uint32_t max_shadow_draw_groups = 4096U;
 
-// Four aggregates, the per-level histogram, then drawn impostors and suppressed alternatives.
-inline constexpr VkDeviceSize visibility_header_bytes = (6U + model_lod_count) * sizeof(std::uint32_t);
+// Four aggregates, the per-level histogram, then impostors, suppressed alternatives and impostor triangles.
+inline constexpr VkDeviceSize visibility_header_bytes = (7U + model_lod_count) * sizeof(std::uint32_t);
 
 struct alignas(16) VisibilitySource {
-    glm::vec4 center{}, extent{};
+    glm::vec3 center{};
+    // 19 bits for the draw group, 10 for detail in 1/128 steps, 3 for the last mesh LOD.
+    std::uint32_t group_lod{};
+    glm::vec4 extent{};
+    static constexpr unsigned group_mask = (1U << 19U) - 1U;
 };
 struct alignas(16) VisibilityGroup {
     glm::uvec4 range{};

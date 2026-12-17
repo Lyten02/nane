@@ -10,6 +10,7 @@
 #include "motion_blur.hpp"
 #include "model_vertex_format.hpp"
 #include "mesh_shader_mode.hpp"
+#include "impostor.hpp"
 #include "render_fixture.hpp"
 #include "subsurface.hpp"
 #include "tone_mapping.hpp"
@@ -137,6 +138,9 @@ struct CliOptions {
     std::optional<MeshShaderMode> mesh_shaders{};
     std::optional<bool> cluster_lod{};
     std::optional<bool> spherical_impostors{};
+    std::optional<ImpostorType> impostor_type{};
+    std::optional<ImpostorQuality> impostor_quality{};
+    ImpostorDebug impostor_debug = ImpostorDebug::off;
     std::optional<float> cluster_error_pixels{};
     bool dynamic_shadows = true;
     bool coarse_front_to_back = false;

@@ -17,7 +17,6 @@ layout(set=0,binding=0,std140) uniform View {
 } view;
 #endif
 struct Instance { vec4 row0, row1, row2, material[6]; };
-struct Source { vec4 center, extent; };
 struct Draw { uint count, instances, first; int vertex; uint base; };
 struct Node { vec4 centerError, extent; uint first, count, end, leaves; };
 layout(set=0,binding=1,std430) readonly buffer Instances { Instance instances[]; };
@@ -32,7 +31,7 @@ layout(push_constant) uniform Parameters { uint sources, groups, cascade; float 
 void main() {
     uint id = gl_GlobalInvocationID.x;
     if (id >= config.sources) return;
-    uint group = uint(sources[id].center.w);
+    uint group = sourceGroup(sources[id]);
     uvec4 range = groups[group];
     if (range.x == 0xffffffffu) return;
     uint ordinal = id - range.y;
@@ -46,8 +45,9 @@ void main() {
         return; // A one-leaf material is already a single instanced cluster draw.
     }
     uint slot = coarse.base + ordinal;
-    Instance instance = instances[lodSource(indices[slot])];
-    float scale = lodTransformScale(instance.row0.xyz, instance.row1.xyz, instance.row2.xyz);
+    uint sourceId = lodSource(indices[slot]);
+    Instance instance = instances[sourceId];
+    float scale = lodTransformScale(instance.row0.xyz, instance.row1.xyz, instance.row2.xyz) * sourceDetail(sources[sourceId]);
     uint selected = 0u, leaves = 0u, triangles = 0u;
     uint end = nodes[range.x].end;
     for (uint i = range.x; i < end;) {

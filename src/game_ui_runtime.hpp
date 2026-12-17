@@ -66,6 +66,7 @@ struct GameUiHostState {
     float exposure_ev = 0.0F;
     float lod_error_pixels = 1.0F; // Cluster simplification tolerance in pixels.
     bool spherical_impostors = false;
+    ImpostorType impostor_type = ImpostorType::off;
     float impostor_diameter_pixels = default_impostor_diameter_pixels;
     FoliageAlphaSettings foliage_alpha{};
     bool bloom_enabled = false;
@@ -90,6 +91,7 @@ struct GameUiHostCallbacks {
     void (*set_sky_enabled)(void* user_data, bool enabled) noexcept = nullptr;
     void (*adjust_exposure_ev)(void* user_data, float delta_ev) noexcept = nullptr;
     void (*set_bloom_enabled)(void* user_data, bool enabled) noexcept = nullptr;
+    void (*set_impostor_type)(void* user_data, ImpostorType type) noexcept = nullptr;
     void (*set_spherical_impostors)(void* user_data, bool enabled) noexcept = nullptr;
     void (*set_impostor_diameter_pixels)(void* user_data, float pixels) noexcept = nullptr;
     void (*set_foliage_alpha)(void* user_data, FoliageAlphaSettings settings) noexcept = nullptr;

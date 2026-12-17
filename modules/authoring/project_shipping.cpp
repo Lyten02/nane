@@ -378,6 +378,7 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
             return false;
         }
         CookedModelAsset model = std::move(loaded).value();
+        for (const auto& card : model.impostors) out.alpha_cutoffs.emplace_back(utf8(card.atlas), .5F);
         if (model.spherical_impostor)
             out.alpha_cutoffs.emplace_back(utf8(model.spherical_impostor->atlas), .5F);
         for (const auto& material : model.materials) {

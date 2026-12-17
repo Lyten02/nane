@@ -132,7 +132,7 @@ void state_tests(Checks& check) {
 
 void token_tests(Checks& check) {
     static_assert(std::is_same_v<std::underlying_type_t<LodFadePattern>, std::uint32_t>);
-    static_assert(nane::lod_visibility_source(0xffffffffU) == 0x1ffffU);
+    static_assert(nane::lod_visibility_source(0xffffffffU) == 0x3ffffU);
     static_assert(nane::decode_lod_visibility(0xffffffffU).progress == 1.0F);
     static_assert(nane::decode_lod_visibility(0xffffffffU).pattern == LodFadePattern::bayer8);
     static_assert(nane::lod_fade_keep(42U, 0, 0)); // Legacy source-only token.
@@ -143,27 +143,27 @@ void token_tests(Checks& check) {
     for (const auto text : {"", "Bayer4", "bayer 4", "bayer16", " bayer8", "off "}) {
         check.expect(!nane::parse_lod_fade_pattern(text), "unknown or nonexact pattern tokens fail");
     }
-    check.expect(!nane::encode_lod_visibility(0x20000U, .5F, false, LodFadePattern::bayer4) &&
+    check.expect(!nane::encode_lod_visibility(0x40000U, .5F, false, LodFadePattern::bayer4) &&
                      !nane::encode_lod_visibility(0xffffffffU, .5F, false, LodFadePattern::off) &&
                      !nane::encode_lod_visibility(0, .5F, false, static_cast<LodFadePattern>(3)),
                  "invalid source and pattern cannot silently alias a valid token");
-    const auto all_bits = nane::encode_lod_visibility(0x1ffffU, 1.0F, true, LodFadePattern::bayer8);
+    const auto all_bits = nane::encode_lod_visibility(0x3ffffU, 1.0F, true, LodFadePattern::bayer8);
     check.expect(all_bits && *all_bits == 0xffffffffU, "all packed fields reach their exact maximum bits");
     const auto default_token = nane::encode_lod_visibility(0, 1.0F, false, LodFadePattern::off);
-    check.expect(default_token && *default_token == (0xfffU << 17U),
+    check.expect(default_token && *default_token == (0x7ffU << 18U),
                  "default off token retains the full progress endpoint without active flags");
 
-    for (std::uint32_t source = 0; source <= 0x1ffffU; ++source) {
+    for (std::uint32_t source = 0; source <= 0x3ffffU; ++source) {
         const auto token = nane::encode_lod_visibility(source, .25F, true, LodFadePattern::bayer8);
         if (!token) {
-            check.expect(false, "every 17-bit source is encodable");
+            check.expect(false, "every 18-bit source is encodable");
             break;
         }
-        check.expect((*token & 0x1ffffU) == source && nane::lod_visibility_source(*token) == source,
+        check.expect((*token & 0x3ffffU) == source && nane::lod_visibility_source(*token) == source,
                      "every source identity survives all non-source flags without aliasing");
     }
 
-    constexpr double quantization_tolerance = .5 / 4095.0;
+    constexpr double quantization_tolerance = .5 / 2047.0;
     for (std::uint32_t sample = 0; sample <= 32768U; ++sample) {
         const float phase = static_cast<float>(sample) / 32768.0F;
         const auto token = nane::encode_lod_visibility(17, phase, true, LodFadePattern::bayer4);
@@ -172,15 +172,15 @@ void token_tests(Checks& check) {
             break;
         }
         const auto decoded = nane::decode_lod_visibility(*token);
-        // Quantization bound concerns the exact rational q/4095; returning that
+        // Quantization bound concerns the exact rational q/2047; returning that
         // value as float adds at most half an ULP of floating-point rounding.
-        const auto q = (*token >> 17U) & 0xfffU;
-        const double exact_phase = static_cast<double>(q) / 4095.0;
+        const auto q = (*token >> 18U) & 0x7ffU;
+        const double exact_phase = static_cast<double>(q) / 2047.0;
         check.expect(std::abs(exact_phase - phase) <= quantization_tolerance &&
                          near(decoded.progress, exact_phase, .5 * std::numeric_limits<float>::epsilon()) &&
                          decoded.previous_role && decoded.active && decoded.source_id == 17 &&
                          decoded.pattern == LodFadePattern::bayer4,
-                     "12-bit phase quantization obeys half-step error and independent fields decode");
+                     "11-bit phase quantization obeys half-step error and independent fields decode");
     }
     for (const float phase : {-2.0F, 2.0F, std::numeric_limits<float>::quiet_NaN(),
                              std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
@@ -212,15 +212,15 @@ void mask_tests(Checks& check) {
                 check.expect(nane::lod_fade_bayer_rank(pattern, x, y, seed) ==
                                  nane::lod_fade_bayer_rank(pattern, x + 2U, y + 3U),
                              "shared source seed offsets x and y using documented low bits");
-                check.expect(nane::lod_fade_bayer_rank(pattern, x, y, 0x1ffffU) ==
+                check.expect(nane::lod_fade_bayer_rank(pattern, x, y, 0x3ffffU) ==
                                  nane::lod_fade_bayer_rank(pattern, x + side - 1U, y + side - 1U),
                              "maximum source seed wraps within Bayer tile");
             }
         }
         // Exhaust every representable phase and every pixel/rank for each
         // pattern. Complementarity is checked separately from expected area.
-        for (std::uint32_t q = 0; q <= 4095; ++q) {
-            const float phase = static_cast<float>(q) / 4095.0F;
+        for (std::uint32_t q = 0; q <= 2047; ++q) {
+            const float phase = static_cast<float>(q) / 2047.0F;
             const auto current = nane::encode_lod_visibility(37, phase, false, pattern);
             const auto previous = nane::encode_lod_visibility(37, phase, true, pattern);
             if (!current || !previous) {
@@ -237,11 +237,11 @@ void mask_tests(Checks& check) {
                     kept_current += static_cast<unsigned>(new_kept);
                 }
             }
-            const double exact_phase = static_cast<double>(q) / 4095.0;
+            const double exact_phase = static_cast<double>(q) / 2047.0;
             const auto expected_count = static_cast<unsigned>(std::floor(exact_phase * side * side + .5));
             check.expect(kept_current == expected_count,
                          "current mask coverage follows independent ordered-threshold area");
-            if (q == 0 || q == 4095) {
+            if (q == 0 || q == 2047) {
                 check.expect(nane::decode_lod_visibility(*previous).active &&
                                  kept_current == (q == 0 ? 0U : side * side),
                              "active endpoints discard all new pixels at zero and all old pixels at one");

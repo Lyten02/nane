@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(nane VERSION 0.1.15 LANGUAGES C CXX)
+project(nane VERSION 0.1.16 LANGUAGES C CXX)
 
 include(FetchContent)
 include(ExternalProject)
@@ -302,6 +302,7 @@ if(NANE_HAS_authoring)
     add_executable(nane_asset_lod_cooker
         tools/asset_lod_cooker.cpp
         tools/spherical_impostor_baker.cpp
+        tools/octahedral_impostor_baker.cpp
     )
     target_link_libraries(nane_asset_lod_cooker PRIVATE
         nane_engine meshoptimizer nlohmann_json::nlohmann_json)

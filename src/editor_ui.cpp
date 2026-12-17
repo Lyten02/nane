@@ -2278,6 +2278,7 @@ void EditorUi::synchronize_renderer(Renderer& renderer) {
 }
 
 void EditorUi::pick_node(SceneDocument& scene, SceneNodeId id, const bool extend) {
+    placement_pick_ = {};
     if (!extend || !id || !scene.valid(selected_node_)) {
         static_cast<void>(select_node(scene, id));
         return;
@@ -2347,7 +2348,7 @@ void EditorUi::snap_selection(SceneDocument& scene, Renderer& renderer) {
 
 bool EditorUi::select_node(
     SceneDocument& scene,
-    const SceneNodeId id) noexcept {
+    const SceneNodeId id, PlacementId placement) noexcept {
     if (id && !scene.valid(id)) {
         return false;
     }
@@ -2356,6 +2357,7 @@ bool EditorUi::select_node(
     const auto selected = scene.node(id);
     focus_inspector_ = selected.has_value();
     selected_node_ = id;
+    placement_pick_ = {id, placement};
     name_buffer_node_ = {};
     inspector_edit_snapshot_.reset();
     gizmo_edit_snapshot_.reset();
@@ -2412,7 +2414,8 @@ bool EditorUi::focus_selection(
     }
     glm::vec3 target{};
     float distance = 4.0F;
-    if (const auto bounds = renderer.editor_node_bounds(selected_node_)) {
+    if (const auto bounds = renderer.editor_node_bounds(
+            selected_node_, placement_pick_.node == selected_node_ ? placement_pick_.placement : 0)) {
         target = bounds->center;
         distance = std::clamp(
             glm::length(bounds->extent) * 2.6F,
@@ -3646,6 +3649,22 @@ void EditorUi::build_inspector(
         if (uses_model_asset(node.kind)) {
             ui_kit_.property_row("Asset");
             ImGui::TextWrapped("%s", node.asset_path.c_str());
+            if (valid_scene_asset_path(node.asset_path)) {
+                ui_kit_.property_row("Impostor");
+                const auto choice = model_impostor(scene.model_impostors, node.asset_path);
+                int index = choice ? 1 + static_cast<int>(*choice) : 0;
+                if (ImGui::Combo("##ModelImpostor", &index,
+                                 "Asset default\0Off\0Spherical\0Octahedral\0Hemi-Octahedral\0")) {
+                    if (!inspector_edit_snapshot_) inspector_edit_snapshot_ = scene;
+                    scene.set_model_impostor(node.asset_path, index == 0 ? std::nullopt :
+                        std::optional(static_cast<ImpostorType>(index - 1)));
+                }
+                ImGui::SetItemTooltip("Shared by all instances of this model in this scene. Missing bakes use mesh geometry.");
+                if (renderer.visibility_settings().impostor_type != ImpostorType::per_model) {
+                    ui_kit_.property_row("Renderer");
+                    ImGui::TextWrapped("Global override active. Select Per model in Renderer.");
+                }
+            }
             ui_kit_.property_row("Detail AA");
             int detail_override = static_cast<int>(node.detail_aa);
             if (ImGui::Combo("##ObjectDetailAA", &detail_override, "Asset default\0Off\0Filtered coverage\0")) {
@@ -3654,6 +3673,78 @@ void EditorUi::build_inspector(
             }
         }
         ui_kit_.end_property_grid();
+    }
+
+    const bool scatter_group = node.kind == SceneNodeKind::vegetation_layer || node.kind == SceneNodeKind::vegetation_preset;
+    if (node.kind == SceneNodeKind::folder || node.kind == SceneNodeKind::model || scatter_group) {
+        ui_kit_.section_header(EditorIcon::cube, "Level of detail");
+        ObjectLod parent_lod{};
+        for (auto id = scene.parent(selected_node_); id; id = scene.parent(id)) {
+            const auto ancestor = scene.node(id);
+            if (ancestor && ancestor->get().lod) {
+                parent_lod = *ancestor->get().lod;
+                break;
+            }
+        }
+        const auto controls = [&](const char* label, std::optional<ObjectLod>& value, ObjectLod inherited) {
+            ImGui::PushID(label);
+            bool enabled = value.has_value();
+            bool edited = ImGui::Checkbox(label, &enabled);
+            auto settings = value.value_or(inherited);
+            ImGui::BeginDisabled(!enabled);
+            if (ui_kit_.begin_property_grid("ObjectLod")) {
+                ui_kit_.property_row("Detail scale");
+                edited |= ImGui::SliderFloat("##Detail", &settings.detail_scale, .125F, 4.F, "%.2fx",
+                    ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+                ImGui::SetItemTooltip("Higher values retain detail farther away. Applies to Mesh LOD and Cluster LOD.");
+                ui_kit_.property_row("Last mesh LOD");
+                int level = static_cast<int>(settings.max_level);
+                edited |= ImGui::SliderInt("##Last", &level, 0, int(model_lod_count) - 1, "LOD %d", ImGuiSliderFlags_AlwaysClamp);
+                settings.max_level = static_cast<unsigned>(level);
+                ImGui::SetItemTooltip("Coarsest allowed mesh level. LOD 0 keeps full geometry until the impostor switch.");
+                ui_kit_.property_row("Impostor scale");
+                edited |= ImGui::SliderFloat("##Impostor", &settings.impostor_scale, 0.F, 4.F, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("Multiplies the renderer and asset switch diameter. Higher switches closer. Zero disables impostors.");
+                ui_kit_.end_property_grid();
+            }
+            ImGui::EndDisabled();
+            if (edited && settings.valid()) value = enabled ? std::optional{settings} : std::nullopt;
+            ImGui::PopID();
+            return edited;
+        };
+        changed |= controls(node.kind == SceneNodeKind::model ? "Override object LOD" : "Override group LOD",
+                            node.lod, parent_lod);
+        if (scatter_group) {
+            const PlacementId key = placement_pick_.node == selected_node_ ? placement_pick_.placement : 0;
+            if (key) {
+                ImGui::TextDisabled("Patch %u   Candidate %u", unsigned(key >> 32U) + 1U,
+                                    static_cast<unsigned>(key) >> 10U);
+                if (key & 1023U) ImGui::TextDisabled("Stand member %u", unsigned(key & 1023U));
+                auto edit = node.placement_lods ? placement_lod(*node.placement_lods, key) : std::nullopt;
+                if (controls("Override picked instance", edit, node.lod.value_or(parent_lod))) {
+                    std::vector<PlacementLod> list;
+                    if (node.placement_lods) list = *node.placement_lods;
+                    const auto it = std::ranges::lower_bound(list, key, {}, &PlacementLod::id);
+                    if (it != list.end() && it->id == key) {
+                        if (edit) it->lod = *edit;
+                        else list.erase(it);
+                    } else if (edit && list.size() < max_scene_nodes) {
+                        list.insert(it, {key, *edit});
+                    }
+                    node.placement_lods = list.empty() ? nullptr :
+                        std::make_shared<const std::vector<PlacementLod>>(std::move(list));
+                    changed = true;
+                }
+            }
+            ImGui::TextWrapped("Shift-click in the viewport to pick one instance of this group.");
+            if (node.placement_lods) {
+                ImGui::TextDisabled("%zu instance overrides", node.placement_lods->size());
+                if (ImGui::SmallButton("Reset all instance overrides")) {
+                    node.placement_lods.reset();
+                    changed = true;
+                }
+            }
+        }
     }
 
     if ((node.planting || node.vegetation) && nane_service<NaneScatterV1>(project_services, "nane.vegetation.scatter")) {
@@ -7183,7 +7274,8 @@ void EditorUi::build_viewport(
     const glm::mat4 view = camera.view_matrix();
     const glm::mat4 projection = editor_projection(
         image_width, image_height, viewport_fov);
-    if (const auto bounds = renderer.editor_node_bounds(selected_node_)) {
+    if (const auto bounds = renderer.editor_node_bounds(
+            selected_node_, placement_pick_.node == selected_node_ ? placement_pick_.placement : 0)) {
         ImVec2 selection_minimum(
             std::numeric_limits<float>::infinity(),
             std::numeric_limits<float>::infinity());
@@ -7482,9 +7574,16 @@ void EditorUi::build_viewport(
         const auto ray = viewport_ray(
             io.MousePos, image_minimum, image_maximum, camera, viewport_fov);
         if (ray) {
-            const auto picked = renderer.pick_editor_scene(
-                ray->origin, ray->direction);
-            pick_node(scene, picked.value_or(SceneNodeId{}), io.KeyCtrl);
+            // A terrain tile or overlapping canopies may enclose the ray origin.
+            // Shift targets only placements of the selected scatter group.
+            const auto current = scene.node(selected_node_);
+            const bool within = io.KeyShift && current && (current->get().planting || current->get().vegetation);
+            const auto pick = renderer.pick_editor_instance(
+                ray->origin, ray->direction, within ? selected_node_ : SceneNodeId{});
+            if (!within || pick.node) {
+                pick_node(scene, pick.node, io.KeyCtrl && !within);
+                if (selected_node_ == pick.node) placement_pick_ = pick;
+            }
         }
     }
     if (ImGui::BeginDragDropTarget()) {
@@ -12974,8 +13073,12 @@ void EditorUi::commit_foliage_alpha(SceneDocument& scene, FoliageAlphaSettings s
 
 void EditorUi::commit_tree_impostors(SceneDocument& scene, const VisibilitySettings& settings) {
     if (play_state_ != EditorPlayState::edit || (scene.spherical_impostors == settings.spherical_impostors &&
+        scene.impostor_type == settings.impostor_type &&
+        scene.impostor_quality == settings.impostor_quality &&
         scene.impostor_diameter_pixels == settings.impostor_diameter_pixels)) return;
     checkpoint_scene(scene);
+    scene.impostor_type = settings.impostor_type;
+    scene.impostor_quality = settings.impostor_quality;
     scene.spherical_impostors = settings.spherical_impostors;
     scene.impostor_diameter_pixels = settings.impostor_diameter_pixels;
     scene.mark_content_changed();
@@ -13337,7 +13440,7 @@ void EditorUi::build_performance(
         renderer.set_visibility_settings(lod_settings);
         commit_foliage_alpha(scene, lod_settings.foliage_alpha);
     }
-    ImGui::SetItemTooltip("Applies to leaf cards and their shadows. Spherical tree impostors keep their silhouettes.");
+    ImGui::SetItemTooltip("Applies to leaf cards and their shadows. Baked impostors keep their silhouettes.");
     ImGui::BeginDisabled(lod_settings.foliage_alpha.mode != FoliageAlphaMode::distance);
     if (ImGui::SliderFloat("Leaf alpha distance", &lod_settings.foliage_alpha.distance_m,
                            min_foliage_alpha_distance_m, max_foliage_alpha_distance_m, "%.0f m",
@@ -13357,13 +13460,32 @@ void EditorUi::build_performance(
         ImGui::TextDisabled("%u vegetation / %u terrain draws",
                             mesh_stats.draw_commands - mesh_stats.terrain_commands, mesh_stats.terrain_commands);
     }
-    if (ImGui::Checkbox("Spherical tree impostors", &lod_settings.spherical_impostors)) {
+    int type = static_cast<int>(lod_settings.impostor_type);
+    if (ImGui::Combo("Impostor type", &type, impostor_labels.data(), static_cast<int>(impostor_labels.size()))) {
+        lod_settings.impostor_type = static_cast<ImpostorType>(type);
+        lod_settings.spherical_impostors = lod_settings.impostor_type == ImpostorType::spherical;
         renderer.set_visibility_settings(lod_settings);
         commit_tree_impostors(scene, lod_settings);
     }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-        ImGui::SetTooltip("Use baked views for distant trees in both Mesh LOD and Cluster LOD.");
-    ImGui::BeginDisabled(!lod_settings.spherical_impostors);
+    ImGui::SetItemTooltip("Per model uses Inspector settings and asset defaults. Missing bakes use mesh geometry.");
+    if (is_card(lod_settings.impostor_type) || lod_settings.impostor_type == ImpostorType::per_model) {
+        int quality = static_cast<int>(lod_settings.impostor_quality);
+        if (ImGui::Combo("Card quality", &quality, "Auto\0Performance\0Balanced\0Quality\0")) {
+            lod_settings.impostor_quality = static_cast<ImpostorQuality>(quality);
+            renderer.set_visibility_settings(lod_settings);
+            commit_tree_impostors(scene, lod_settings);
+        }
+        ImGui::SetItemTooltip("Auto blends one to three views at 24-32 px and enables parallax at 56-64 px. Spherical uses one view.");
+        int debug = static_cast<int>(lod_settings.impostor_debug);
+        if (ImGui::Combo("Impostor debug", &debug, "Off\0Wireframe\0Blend weights\0Depth\0Normals\0Quality tiers\0")) {
+            lod_settings.impostor_debug = static_cast<ImpostorDebug>(debug);
+            renderer.set_visibility_settings(lod_settings);
+        }
+    }
+    const auto& impostor_stats = renderer.visibility_statistics();
+    ImGui::TextDisabled("%u visible, %u triangles, %.2f MiB in atlases", impostor_stats.impostors,
+        impostor_stats.impostor_triangles, double(impostor_stats.impostor_atlas_bytes)/1048576.0);
+    ImGui::BeginDisabled(lod_settings.impostor_type == ImpostorType::off);
     ImGui::TextUnformatted("Impostor switch diameter");
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderFloat("##impostor_diameter", &lod_settings.impostor_diameter_pixels,
@@ -13371,7 +13493,7 @@ void EditorUi::build_performance(
         renderer.set_visibility_settings(lod_settings);
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) commit_tree_impostors(scene, lod_settings);
-    ImGui::SetItemTooltip("Projected tree diameter. Higher values switch to impostors closer to the camera.");
+    ImGui::SetItemTooltip("Projected model diameter. Higher values switch to impostors closer to the camera.");
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!renderer.cluster_lod_enabled());
     ImGui::TextUnformatted("CLOD polygon reduction with distance");

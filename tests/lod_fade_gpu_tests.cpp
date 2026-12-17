@@ -39,8 +39,8 @@ struct SubmissionRetirement {
     }
 };
 
-constexpr std::array<std::uint32_t, 8> sources{0, 1, 15, 16, 63, 64, 65537, 131071};
-constexpr std::uint32_t phase_count = 4096, period_pixels = 64;
+constexpr std::array<std::uint32_t, 8> sources{0, 1, 15, 16, 63, 64, 131072, 262143};
+constexpr std::uint32_t phase_count = 2048, period_pixels = 64;
 constexpr std::size_t coverage_count = sources.size() * 2;
 constexpr auto no_failure = std::numeric_limits<std::uint32_t>::max();
 // Explicit row-major ordered matrices are independent of lodKeep's bit loop.
@@ -102,8 +102,8 @@ std::array<CoverageCase, coverage_count> make_coverage() {
                 const auto matrix_index = static_cast<std::size_t>(y * side + x);
                 const auto rank = pattern == 1 ? bayer4[matrix_index] : bayer8[matrix_index];
                 // The normalized threshold is (rank + 1/2) / area. Solve
-                // q/4095 >= threshold using an exact integer ceiling.
-                const auto numerator = (2 * rank + 1) * 4095U;
+                // q/2047 >= threshold using an exact integer ceiling.
+                const auto numerator = (2 * rank + 1) * 2047U;
                 const auto denominator = 2 * side * side;
                 input.first_phase[pixel] = (numerator + denominator - 1) / denominator;
             }
@@ -117,14 +117,14 @@ std::uint32_t expected_token(std::uint32_t source, float phase, bool previous,
     // Independent arithmetic packing. The finite float input is exact in
     // double; this reference does not call either production encoder.
     const double clamped = std::clamp(static_cast<double>(phase), 0.0, 1.0);
-    const auto quantized = static_cast<std::uint32_t>(std::floor(clamped * 4095.0 + 0.5));
-    return source + quantized * 131072U + (previous ? 0x20000000U : 0U) +
+    const auto quantized = static_cast<std::uint32_t>(std::floor(clamped * 2047.0 + 0.5));
+    return source + quantized * 262144U + (previous ? 0x20000000U : 0U) +
         (pattern == nane::LodFadePattern::bayer8 ? 0x40000000U : 0U) +
         (pattern != nane::LodFadePattern::off ? 0x80000000U : 0U);
 }
 
 constexpr std::size_t finite_phase_count = 15;
-constexpr std::size_t encoder_count = sources.size() * 4 * finite_phase_count + 4095 * 3 * 4;
+constexpr std::size_t encoder_count = sources.size() * 4 * finite_phase_count + 2047 * 3 * 4;
 static_assert(encoder_count <= coverage_count * phase_count);
 static_assert(coverage_count * phase_count * period_pixels <= no_failure);
 
@@ -132,7 +132,7 @@ std::vector<EncoderCase> make_encoders() {
     std::vector<EncoderCase> inputs;
     inputs.reserve(encoder_count);
     constexpr std::array<std::uint32_t, 8> raw_tokens{
-        0, 0x1ffffU, 0x20000U, 0x80000000U, 0xffffffffU, 0x40012345U, 0x20010001U, 0x7fffffffU};
+        0, 0x3ffffU, 0x40000U, 0x80000000U, 0xffffffffU, 0x40012345U, 0x20010001U, 0x7fffffffU};
     const auto append = [&](std::uint32_t source, float phase) {
         for (const auto pattern : {nane::LodFadePattern::bayer4, nane::LodFadePattern::bayer8}) {
             for (const bool previous : {false, true}) {
@@ -140,7 +140,7 @@ std::vector<EncoderCase> make_encoders() {
                 inputs.push_back({{source, std::bit_cast<std::uint32_t>(phase),
                                    static_cast<std::uint32_t>(pattern), previous ? 1U : 0U},
                                   {expected_token(source, phase, previous, pattern), raw,
-                                   raw % 131072U, 0U}});
+                                   raw % 262144U, 0U}});
             }
         }
     };
@@ -153,8 +153,8 @@ std::vector<EncoderCase> make_encoders() {
         for (const auto phase : phases) append(source, phase);
     // Every half-step and its adjacent floats are strict CPU/GPU parity
     // cases. Sources rotate; both role/pattern flag combinations are tested.
-    for (std::uint32_t q = 0; q < 4095; ++q) {
-        const float tie = static_cast<float>((static_cast<double>(q) + .5) / 4095.0);
+    for (std::uint32_t q = 0; q < 2047; ++q) {
+        const float tie = static_cast<float>((static_cast<double>(q) + .5) / 2047.0);
         for (const auto phase : {std::nextafter(tie, 0.0F), tie, std::nextafter(tie, 1.0F)})
             append(sources[q % sources.size()], phase);
     }
@@ -176,7 +176,7 @@ void check_cpu_encoder(std::span<const EncoderCase> inputs) {
     }
     for (const auto pattern : {nane::LodFadePattern::off, nane::LodFadePattern::bayer4,
                                nane::LodFadePattern::bayer8}) {
-        for (const auto source : {131072U, no_failure})
+        for (const auto source : {262144U, no_failure})
             if (nane::encode_lod_visibility(source, .5F, false, pattern))
                 nane::fatal("CPU LOD encoder accepted an oversized source ID");
     }

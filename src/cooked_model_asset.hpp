@@ -151,8 +151,21 @@ struct SphericalImpostor {
     std::optional<std::filesystem::path> normal_depth, surface;
 };
 
+struct ImpostorCard {
+    ImpostorType type = ImpostorType::hemi_octahedral;
+    ImpostorGeometry geometry = ImpostorGeometry::horizontal_strips;
+    unsigned grid = 8;
+    float diameter_scale = 1.F;
+    std::filesystem::path atlas, normal_depth, surface;
+    glm::vec3 center{}, radii{};
+    // UV coordinates from the upper left, clockwise in image space.
+    std::vector<glm::vec2> points;
+};
+
 struct CookedModelAsset {
     std::optional<SphericalImpostor> spherical_impostor{};
+    std::vector<ImpostorCard> impostors{};
+    std::optional<ImpostorType> preferred_impostor{};
     std::filesystem::path metadata_relative_path{};
     std::filesystem::path mesh_relative_path{};
     std::filesystem::path skeleton_relative_path{};

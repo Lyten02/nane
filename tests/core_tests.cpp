@@ -142,12 +142,24 @@ int main(int argc, char** argv) {
         auto after = before;
         expect(after.destroy_subtree(child), "remove history subtree");
         auto replacement = after.create_node("Replacement", nane::SceneNodeKind::cube, root);
+        after.set_model_impostor("trees/tree.naneasset.json", nane::ImpostorType::spherical);
+        after.set_model_impostor("buildings/tower.naneasset.json", nane::ImpostorType::hemi_octahedral);
+        after.set_model_impostor("trees/tree.naneasset.json", nane::ImpostorType::off);
+        after.set_model_impostor("trees/tree.naneasset.json", std::nullopt);
+        after.impostor_quality = nane::ImpostorQuality::performance;
+        expect(after.model_impostors.size() == 1 &&
+            nane::model_impostor(after.model_impostors, "buildings/tower.naneasset.json") == nane::ImpostorType::hemi_octahedral,
+            "per-model changes keep asset defaults separate");
         nane::SceneHistoryDelta undo(before, after);
         auto restored = undo.restore(after);
+        expect(restored.model_impostors.empty() && restored.impostor_quality == nane::ImpostorQuality::automatic,
+            "undo restores automatic quality and asset defaults");
         expect(restored.find_by_uuid(child_uuid) == child && restored.has_collider(child) &&
             restored.parent(child) == root && !restored.valid(replacement) &&
             restored.content_revision() == before.content_revision(), "undo restores generation, UUID and components");
         auto redone = nane::SceneHistoryDelta(after, restored).restore(restored);
+        expect(redone.model_impostors == after.model_impostors && redone.impostor_quality == after.impostor_quality,
+            "redo restores per-model choices and quality");
         expect(redone.valid(replacement) && !redone.find_by_uuid(child_uuid) &&
             redone.content_revision() == after.content_revision(), "redo restores reused slot");
     }
@@ -1036,6 +1048,16 @@ int main(int argc, char** argv) {
     }
 
     {
+        const char* auto_args[]{"nane","--impostor-type","per_model","--impostor-quality","auto"};
+        const auto adaptive = nane::parse_cli_options(5, auto_args);
+        expect(adaptive && adaptive.options.impostor_type == nane::ImpostorType::per_model &&
+            adaptive.options.impostor_quality == nane::ImpostorQuality::automatic,"per-model automatic quality CLI");
+        const char* bad_quality[]{"nane","--impostor-quality","extreme"};
+        expect(!nane::parse_cli_options(3, bad_quality),"unknown impostor quality rejected");
+        const char* card_args[]{"nane","--impostor-type","octahedral","--impostor-debug","weights"};
+        const auto card_cli = nane::parse_cli_options(5,card_args);
+        expect(card_cli && card_cli.options.impostor_type == nane::ImpostorType::octahedral &&
+            card_cli.options.impostor_debug == nane::ImpostorDebug::weights, "card type and debug CLI");
         const char* arguments[]{"nane", "--mcp-stdio", "--no-audio"};
         expect(!nane::parse_cli_options(1, arguments).options.no_audio,
                "normal launches keep hardware audio enabled");
@@ -2478,6 +2500,34 @@ int main(int argc, char** argv) {
                    water_records[5].value.ocean.bend == -0.8F &&
                    water_records[5].value.ocean.width == nane::water_preset(nane::WaterKind::stream).width,
                    "flow shape, sound and omitted stream defaults persist");
+            local["impostor_type"] = "hemi_octahedral";
+            { std::ofstream output(invalid_material_file); output << local; }
+            expect(nane::load_scene_file(invalid_material_file,stream_scene,error) &&
+                   nane::save_scene_file(stream_scene,invalid_material_file,error) &&
+                   nane::load_scene_file(invalid_material_file,stream_scene,error) &&
+                   !stream_scene.spherical_impostors && stream_scene.impostor_type==nane::ImpostorType::hemi_octahedral,
+                   "explicit type overrides legacy bool and round-trips");
+            local["impostor_type"] = "per_model";
+            local["model_impostors"] = {{"models/car.naneasset.json","hemi_octahedral"},
+                {"models/tree.naneasset.json","spherical"},{"models/box.naneasset.json","off"}};
+            local["impostor_quality"] = "balanced";
+            { std::ofstream output(invalid_material_file); output << local; }
+            expect(nane::load_scene_file(invalid_material_file,stream_scene,error) &&
+                   nane::save_scene_file(stream_scene,invalid_material_file,error) &&
+                   nane::load_scene_file(invalid_material_file,stream_scene,error) &&
+                   stream_scene.impostor_type==nane::ImpostorType::per_model &&
+                   stream_scene.impostor_quality==nane::ImpostorQuality::balanced &&
+                   stream_scene.model_impostors.size()==3 &&
+                   nane::model_impostor(stream_scene.model_impostors, "models/tree.naneasset.json")==nane::ImpostorType::spherical &&
+                   nane::model_impostor(stream_scene.model_impostors, "models/box.naneasset.json")==nane::ImpostorType::off,
+                   "per-model choices and card quality round-trip");
+            for (const char* invalid : {"../escape.naneasset.json", "models/tree.naneasset.json"}) {
+                auto bad = local;
+                bad["model_impostors"][invalid] = invalid[0]=='.' ? "off" : "per_model";
+                { std::ofstream output(invalid_material_file); output << bad; }
+                expect(!nane::load_scene_file(invalid_material_file,stream_scene,error) &&
+                    stream_scene.model_impostors.size()==3, "invalid model impostor overrides rejected transactionally");
+            }
             auto legacy = valid_material_scene;
             legacy["nodes"][5].erase("ocean");
             { std::ofstream output(invalid_material_file); output << legacy; }
@@ -3230,6 +3280,40 @@ int main(int argc, char** argv) {
                 return a.model_row_0 == b.model_row_0 && a.model_row_1 == b.model_row_1 && a.model_row_2 == b.model_row_2;
             };
             const auto scene_file = layer_root / "meadow.json";
+            const nane::ObjectLod grass_lod{1.5F, .45F, 3};
+            const nane::ObjectLod picked_lod{2.F, 0.F, 1};
+            const auto picked = expected.back().placement;
+            {
+                auto hierarchy = meadow;
+                hierarchy.node(parent)->get().lod = grass_lod;
+                hierarchy.node(layer)->get().placement_lods =
+                    std::make_shared<const std::vector<nane::PlacementLod>>(
+                        std::vector<nane::PlacementLod>{{picked, picked_lod}});
+                const auto branch = hierarchy.create_node("Nested", nane::SceneNodeKind::folder, parent);
+                const auto model = hierarchy.create_node("Same asset", nane::SceneNodeKind::model, branch);
+                hierarchy.node(model)->get().asset_path = "plants/grass.naneasset.json";
+                build(hierarchy);
+                expect(models.size() == expected.size() + 1 && models.front().lod == grass_lod &&
+                       models[expected.size() - 1].lod == picked_lod && models.back().lod == grass_lod,
+                       "folder policy reaches nested models and scattered placements independently");
+                hierarchy.node(branch)->get().lod = picked_lod;
+                build(hierarchy);
+                expect(models.back().lod == picked_lod && models.front().lod == grass_lod,
+                       "nearest override wins without changing another instance of the asset");
+                hierarchy.node(model)->get().lod = nane::ObjectLod{};
+                hierarchy.mark_content_changed();
+                nane::SceneDocument saved;
+                expect(nane::save_scene_file(hierarchy,scene_file,error) && nane::load_scene_file(scene_file,saved,error) &&
+                       build(saved).models.size() == expected.size()+1 && models.back().lod == nane::ObjectLod{} &&
+                       models[expected.size()-1].lod == picked_lod && models.front().lod == grass_lod,
+                       "explicit default and sparse placement overrides survive scene IO");
+                hierarchy.node(model)->get().lod.reset();
+                hierarchy.node(branch)->get().lod.reset();
+                build(hierarchy);
+                expect(models.back().lod == grass_lod, "clearing child overrides restores inheritance");
+                hierarchy.node(layer)->get().lod = nane::ObjectLod{0.F,1.F,6};
+                expect(!nane::save_scene_file(hierarchy,scene_file,error), "invalid LOD cannot be saved");
+            }
             nane::SceneDocument loaded;
             expect(nane::save_scene_file(meadow, scene_file, error) && nane::load_scene_file(scene_file, loaded, error) &&
                    loaded.size() == 2 && std::ranges::equal(build(loaded).models, expected, same_rows),
@@ -3271,15 +3355,23 @@ int main(int argc, char** argv) {
                 p.clearings.push_back({"Glade",{},{2.F,2.F},35.F,{}});
                 expect(!apply().vegetation_overflow && models.size()==2 && models[0].layer_id==id,
                        "a clearing cuts individual roots inside a stand");
+                const auto member = models[0].placement;
+                grove.node(id)->get().lod = grass_lod;
+                grove.node(id)->get().placement_lods = std::make_shared<const std::vector<nane::PlacementLod>>(
+                    std::vector<nane::PlacementLod>{{member, picked_lod}});
                 expect(nane::save_scene_file(grove,scene_file,error) && nane::load_scene_file(scene_file,loaded,error) &&
-                       loaded.size()==1 && build(loaded).models.size()==2, "one planting preset round trips in a scene");
+                       loaded.size()==1 && build(loaded).models.size()==2 && models[0].lod==picked_lod &&
+                       models[1].lod==grass_lod, "separate stand members retain individual and preset LOD in a scene");
                 nane::SceneDocument instance;
                 expect(nane::save_prefab_file(grove,id,layer_root,path,error) &&
                        nane::instantiate_prefab_file(instance,layer_root,path,{},copy,error) &&
-                       build(instance).models.size()==2, "planting controls and sources survive prefab instantiation");
+                       build(instance).models.size()==2 && models[0].lod==picked_lod && models[1].lod==grass_lod,
+                       "placement overrides survive prefab instantiation");
                 p.mask_offset.x = 20;
                 expect(!apply().vegetation_overflow && models.size()==1 && models[0].asset_path==src->patches[0].asset,
                        "moving the clearing restores the original whole stand");
+                expect(models.front().lod == grass_lod && models.front().placement != member,
+                       "an instance override never transfers to a different compacted draw");
                 p.density=0;
                 expect(!apply().vegetation_overflow && models.empty(), "zero planting density clears every generated tree");
             }

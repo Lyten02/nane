@@ -191,7 +191,7 @@ public:
     }
     [[nodiscard]] bool select_node(
         SceneDocument& scene,
-        SceneNodeId id) noexcept;
+        SceneNodeId id, PlacementId placement = 0) noexcept;
     [[nodiscard]] bool duplicate_selection(
         SceneDocument& scene,
         std::uint32_t& duplicated_nodes,
@@ -531,6 +531,7 @@ private:
     [[nodiscard]] std::vector<SceneNodeId> selection_roots(const SceneDocument& scene) const;
     void snap_selection(SceneDocument& scene, Renderer& renderer);
     SceneNodeId selected_node_{};
+    ScenePick placement_pick_{};
     bool focus_inspector_ = false;
     SceneNodeId pending_delete_{};
     SceneNodeId pending_duplicate_{};

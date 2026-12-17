@@ -20,7 +20,6 @@ struct Instance {
     float indexOfRefraction; uint shadingModel; uint subsurfaceProfile; float subsurfaceStrength;
     vec4 previous0,previous1,previous2;
 };
-struct Source { vec4 center,extent; };
 struct Draw { uint indexCount,instanceCount,firstIndex; int vertexOffset; uint firstInstance; };
 layout(set=0,binding=1,std430) readonly buffer Instances { Instance instances[]; };
 layout(set=0,binding=2,std430) readonly buffer Sources { Source sources[]; };
@@ -142,7 +141,7 @@ uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uin
         depthBin=0u;
         return 2;
     }
-    groupIndex=uint(source.center.w);
+    groupIndex=sourceGroup(source);
     Group group=groups[groupIndex];
     lod=0;
     vec4 rowX=vec4(config.viewProjection[0].x,config.viewProjection[1].x,config.viewProjection[2].x,config.viewProjection[3].x);
@@ -154,7 +153,7 @@ uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uin
         float radius = abs(group.impostorSphere.w) * lodTransformScale(instance.row0.xyz, instance.row1.xyz, instance.row2.xyz);
         float nearDepth = dot(rowW, vec4(anchor, 1.0)) - radius;
         // A positive threshold blends across +/-12.5%; negative requests a hard switch.
-        float limit = abs(config.coverExtent.w) * nearDepth;
+        float limit = abs(config.coverExtent.w) * nearDepth * abs(source.extent.w);
         float diameter = 2.0 * radius * config.cameraPixels.w;
         uint coverage = 0u;
         if (limit > 0.0) {
@@ -183,11 +182,12 @@ uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uin
             vec3 worldAnchor = vec3(dot(instance.row0, anchor), dot(instance.row1, anchor), dot(instance.row2, anchor));
             distance = length(worldAnchor - config.cameraPixels.xyz) - group.lodSphere.w * scale;
         }
+        scale *= sourceDetail(source);
         vec2 maximumClip=vec2(abs(dot(rowX,vec4(center,1)))+dot(abs(rowX.xyz),extent),
             abs(dot(rowY,vec4(center,1)))+dot(abs(rowY.xyz),extent));
         vec2 maximumPixels=maximumClip/(config.guardError.xy*(1-config.guardError.xy));
         float projectedPixels=config.cameraPixels.w + (radial ? 0.0 : max(maximumPixels.x,maximumPixels.y)/max(distance, 1.e-6));
-        for (uint i=1;i<kModelLods;++i) {
+        for (uint i=1;i<=sourceLastLod(source);++i) {
             float budget=config.guardError.z*(i>history.y ? .8:1);
             // Positive authored error permits intentional empty geometry. Built-in
             // cube/ground groups and absent LOD slots have non-positive errors.
@@ -263,7 +263,10 @@ void main() {
         }
         atomicAdd(localCounts[kModelLods+2u],1); // Unique sources, independent of dual draws.
         atomicAdd(localCounts[kModelLods+3u],triangles);
-        if (groups[groupIndex].impostorSphere.w < 0.0) atomicAdd(localCounts[kModelLods+4u],1u);
+        if (groups[groupIndex].impostorSphere.w < 0.0) {
+            atomicAdd(localCounts[kModelLods+4u],1u);
+            atomicAdd(localCounts[kModelLods+6u],groups[groupIndex].counts[0]/3u);
+        }
     }
     else if (result==1) atomicAdd(localCounts[kModelLods+0u],1);
     else if (result==2) atomicAdd(localCounts[kModelLods+1u],1);
@@ -273,8 +276,8 @@ void main() {
     // workgroup shares one draw; reserve once per LOD/bin instead of serializing
     // tens of thousands of global atomics on one indirect instanceCount.
     uint first=gl_WorkGroupID.x*128;
-    uint commonGroup=uint(sources[first].center.w);
-    bool homogeneous=commonGroup==uint(sources[min(first+127,config.flags.x-1)].center.w);
+    uint commonGroup=sourceGroup(sources[first]);
+    bool homogeneous=commonGroup==sourceGroup(sources[min(first+127,config.flags.x-1)]);
 #ifdef NANE_VISIBILITY_BINNED
     if (homogeneous && lane<kModelLods*kDepthBins && localBinCounts[lane]>0u) {
         uint bLod=lane/kDepthBins;
@@ -292,6 +295,7 @@ void main() {
         atomicAdd(counters[1],localCounts[kModelLods+0u]); atomicAdd(counters[2],localCounts[kModelLods+1u]);
         atomicAdd(counters[3],localCounts[kModelLods+3u]);
         if (localCounts[kModelLods+4u] != 0u) atomicAdd(counters[kModelLods+4u],localCounts[kModelLods+4u]);
+        if (localCounts[kModelLods+6u] != 0u) atomicAdd(counters[kModelLods+6u],localCounts[kModelLods+6u]);
         if (localCounts[kModelLods+5u] != 0u) atomicAdd(counters[kModelLods+5u],localCounts[kModelLods+5u]);
     }
     if (lane < kModelLods && localCounts[lane] != 0u)

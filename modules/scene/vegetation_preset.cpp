@@ -187,7 +187,9 @@ bool append_vegetation_preset(const NaneScatterV1& scatter, const VegetationPres
             margin = std::min(margin, h.margin(xz));
         return margin;
     };
+    unsigned patch_index = 0;
     for (const auto& patch : p.sources->patches) {
+        const auto patch_id = patch_index++;
         const auto& layer = *patch.layer;
         const bool meadow = patch.cover == PlantingCover::sward || patch.cover == PlantingCover::flowers;
         const glm::vec2 origin{patch.origin.x, patch.origin.z};
@@ -205,13 +207,13 @@ bool append_vegetation_preset(const NaneScatterV1& scatter, const VegetationPres
         if (count > remaining) return false;
         remaining -= count;
         const auto patch_world = glm::translate(world, patch.origin);
-        const auto emit = [&](const glm::mat4& local, std::string_view asset) {
+        const auto emit = [&](const glm::mat4& local, std::string_view asset, PlacementId id) {
             if (out.size() >= max_scene_nodes) return false;
             const auto matrix = glm::transpose(patch_world * local);
             for (int k = 0; k < 3; ++k)
                 for (int axis = 0; axis < 4; ++axis)
                     if (!std::isfinite(matrix[k][axis])) return false;
-            out.push_back({matrix[0], matrix[1], matrix[2], asset, {}, patch.detail_aa, owner});
+            out.push_back({matrix[0], matrix[1], matrix[2], asset, {}, patch.detail_aa, owner, id});
             return true;
         };
         for (unsigned i = 0; i < count; ++i) {
@@ -236,7 +238,7 @@ bool append_vegetation_preset(const NaneScatterV1& scatter, const VegetationPres
                     }
                     if (gpu_grass_hash_unit(key + 1) >= coverage) continue;
                 }
-                if (!emit(local, patch.asset)) return false;
+                if (!emit(local, patch.asset, placement_id(patch_id, i))) return false;
                 continue;
             }
             const auto& stand = p.sources->stands[patch.stand];
@@ -253,7 +255,7 @@ bool append_vegetation_preset(const NaneScatterV1& scatter, const VegetationPres
                 fraction = .5F;
             if (fraction < 1.F) asset = &stand.density_models[fraction == .25F ? 0 : 1];
             if (margin >= radius) {
-                if (!emit(local, *asset)) return false;
+                if (!emit(local, *asset, placement_id(patch_id, i))) return false;
             } else {
                 const auto kept = std::max<std::size_t>(
                     1, static_cast<std::size_t>(std::nearbyint(static_cast<double>(stand.trees.size()) * fraction)));
@@ -268,11 +270,11 @@ bool append_vegetation_preset(const NaneScatterV1& scatter, const VegetationPres
                     if (forest_margin(origin + glm::vec2(root.x, root.z)) >= 0.F) surviving[survivors++] = t;
                 }
                 if (survivors == kept) {
-                    if (!emit(local, *asset)) return false;
+                    if (!emit(local, *asset, placement_id(patch_id, i))) return false;
                 } else {
                     for (const auto t : std::span{surviving}.first(survivors)) {
                         const auto& tree = stand.trees[t];
-                        if (!emit(local * tree.transform, tree.asset)) return false;
+                        if (!emit(local * tree.transform, tree.asset, placement_id(patch_id, i, t + 1U))) return false;
                     }
                 }
             }

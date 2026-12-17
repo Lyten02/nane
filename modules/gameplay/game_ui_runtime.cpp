@@ -876,11 +876,15 @@ void GameUiRuntime::activate_settings_item(
                     host_state_.lod_error_pixels + static_cast<float>(adjust_dir) * .1F, min_lod_error_pixels, max_lod_error_pixels));
             break;
         case 9U:
-            if (callbacks_.set_spherical_impostors)
+            if (callbacks_.set_impostor_type) {
+                constexpr int count = static_cast<int>(impostor_labels.size());
+                const int current = static_cast<int>(host_state_.impostor_type);
+                callbacks_.set_impostor_type(callbacks_.user_data, static_cast<ImpostorType>((current + (adjust_dir < 0 ? count - 1 : 1)) % count));
+            } else if (callbacks_.set_spherical_impostors)
                 callbacks_.set_spherical_impostors(callbacks_.user_data, !host_state_.spherical_impostors);
             break;
         case impostor_slider_row:
-            if (host_state_.spherical_impostors && callbacks_.set_impostor_diameter_pixels && adjust_dir != 0)
+            if ((host_state_.spherical_impostors || host_state_.impostor_type != ImpostorType::off) && callbacks_.set_impostor_diameter_pixels && adjust_dir != 0)
                 callbacks_.set_impostor_diameter_pixels(callbacks_.user_data, std::clamp(
                     host_state_.impostor_diameter_pixels + static_cast<float>(adjust_dir), min_impostor_diameter_pixels, max_impostor_diameter_pixels));
             break;
@@ -1118,7 +1122,7 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
         };
         if (drag_slider(lod_slider_row, host_state_.cluster_lod && callbacks_.set_lod_error_pixels, min_lod_error_pixels, max_lod_error_pixels,
                         .1F, host_state_.lod_error_pixels, callbacks_.set_lod_error_pixels) ||
-            drag_slider(impostor_slider_row, host_state_.spherical_impostors && callbacks_.set_impostor_diameter_pixels, min_impostor_diameter_pixels, max_impostor_diameter_pixels,
+            drag_slider(impostor_slider_row, (host_state_.spherical_impostors || host_state_.impostor_type != ImpostorType::off) && callbacks_.set_impostor_diameter_pixels, min_impostor_diameter_pixels, max_impostor_diameter_pixels,
                         1.F, host_state_.impostor_diameter_pixels, callbacks_.set_impostor_diameter_pixels) ||
             drag_slider(foliage_distance_row, host_state_.foliage_alpha.mode == FoliageAlphaMode::distance && callbacks_.set_foliage_alpha,
                         min_foliage_alpha_distance_m, max_foliage_alpha_distance_m, 1.F, host_state_.foliage_alpha.distance_m,
@@ -1817,7 +1821,7 @@ void GameUiRuntime::render_menu_overlay(
                     format = "%.0f m";
                 } else if (r == impostor_slider_row) {
                     left_lbl = resolve_loc(in.localization, "ui.settings.impostor_diameter");
-                    if (!host_state_.spherical_impostors) { right_val = bool_str(false); break; }
+                    if (!host_state_.spherical_impostors && host_state_.impostor_type == ImpostorType::off) { right_val = bool_str(false); break; }
                     value = host_state_.impostor_diameter_pixels;
                     low = min_impostor_diameter_pixels;
                     high = max_impostor_diameter_pixels;
@@ -1840,7 +1844,7 @@ void GameUiRuntime::render_menu_overlay(
             }
             case 9U:
                 left_lbl = resolve_loc(in.localization, "ui.settings.spherical_impostors");
-                right_val = bool_str(host_state_.spherical_impostors);
+                right_val = callbacks_.set_impostor_type ? impostor_labels[static_cast<unsigned>(host_state_.impostor_type)] : bool_str(host_state_.spherical_impostors);
                 break;
             case foliage_mode_row:
                 left_lbl = resolve_loc(in.localization, "ui.settings.foliage_alpha");

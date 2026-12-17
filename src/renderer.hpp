@@ -303,11 +303,13 @@ public:
     [[nodiscard]] bool prepare_editor_viewport(RenderExtent extent);
     [[nodiscard]] RenderExtent editor_viewport_extent() const noexcept;
     [[nodiscard]] std::uint64_t editor_viewport_generation() const noexcept;
+    [[nodiscard]] ScenePick pick_editor_instance(
+        glm::vec3 ray_origin, glm::vec3 ray_direction, SceneNodeId restrict_to = {}) const noexcept;
     [[nodiscard]] std::optional<SceneNodeId> pick_editor_scene(
         glm::vec3 ray_origin,
         glm::vec3 ray_direction) const noexcept;
     [[nodiscard]] std::optional<Bounds> editor_node_bounds(
-        SceneNodeId id) const noexcept;
+        SceneNodeId id, PlacementId placement = 0) const noexcept;
     [[nodiscard]] const CookedModelCollision* editor_model_collision(
         std::string_view relative_path) const noexcept;
     [[nodiscard]] const CookedSkeletonAsset* find_model_skeleton(

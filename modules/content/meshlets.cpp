@@ -11,7 +11,7 @@ namespace nane {
 PreparedMeshlets prepare_meshlets(const CookedModelAsset& model, MeshShaderMode mode, std::size_t byte_budget) {
     if (mode == MeshShaderMode::off || model.is_skinned()) return {};
     const bool terrain = std::ranges::any_of(model.materials, [](const auto& m) { return m.landscape_detail_texture.has_value(); });
-    const bool vegetation = model.vegetation || model.spherical_impostor.has_value() ||
+    const bool vegetation = model.vegetation || model.spherical_impostor.has_value() || !model.impostors.empty() ||
         std::ranges::any_of(model.materials, [](const auto& m) { return is_vegetation_material(m.factors); });
     if (!terrain && !vegetation) return {};
     if (mode != MeshShaderMode::on && mode != (terrain ? MeshShaderMode::terrain : MeshShaderMode::vegetation)) return {};

@@ -1,9 +1,10 @@
 // Material draws of one tree have different compacted source indices. Seed the
 // coverage mask with their common scene instance so the two representations complement.
 uint modelCoverageToken(uint token, float instanceId) {
-    return (token & 0x80000000u) == 0u ? token : (token & ~0x1ffffu) | (uint(instanceId) & 0x1ffffu);
+    return (token & 0x80000000u) == 0u ? token : (token & ~0x3ffffu) | (uint(instanceId) & 0x3ffffu);
 }
 
+// Spherical single-frame sampling.
 // Same orthographic atlas convention as the cooker. All vertices in an instance choose
 // one view from its center. Only UVs change as the camera orbits the stationary shell.
 vec2 sphericalImpostorUv(vec3 position, vec3 eye, vec4 r0, vec4 r1, vec4 r2, out vec4 depthRay) {

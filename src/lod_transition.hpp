@@ -81,14 +81,14 @@ inline void advance_lod_fade(
     if (state.progress == 1.0F) state.previous = state.current;
 }
 
-inline constexpr std::uint32_t lod_visibility_source_mask = 0x1ffffU;
-inline constexpr std::uint32_t lod_visibility_phase_max = 0xfffU;
-inline constexpr std::uint32_t lod_visibility_phase_shift = 17U;
+inline constexpr std::uint32_t lod_visibility_source_mask = 0x3ffffU;
+inline constexpr std::uint32_t lod_visibility_phase_max = 0x7ffU;
+inline constexpr std::uint32_t lod_visibility_phase_shift = 18U;
 inline constexpr std::uint32_t lod_visibility_previous_bit = 1U << 29U;
 inline constexpr std::uint32_t lod_visibility_bayer8_bit = 1U << 30U;
 inline constexpr std::uint32_t lod_visibility_active_bit = 1U << 31U;
 
-// Layout: source[0..16], rounded phase[17..28], previous role[29],
+// Layout: source[0..17], rounded phase[18..28], previous role[29],
 // Bayer8[30], active[31]. Non-finite phase means completed (1); finite values
 // clamp to [0,1]. Off tokens retain phase/role but their coverage is always full.
 // Bayer tokens MUST stay active even at phase 1: the previous role then keeps

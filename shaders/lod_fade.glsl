@@ -2,18 +2,18 @@
 #define NANE_LOD_FADE_GLSL
 // Bit layout and ordered ranks match lod_transition.hpp. Both LOD roles
 // use the same stable source and screen pixel, including the depth prepass.
-uint lodSource(uint token) { return token & 0x1ffffu; }
+uint lodSource(uint token) { return token & 0x3ffffu; }
 uint lodToken(uint source, float phase, bool previous, uint pattern) {
     phase = clamp(phase, 0.0, 1.0);
     // Recover the multiplication rounding residual at half-integer ties.
     // This matches the host's double product for every finite float phase
     // without requiring optional shaderFloat64 or shaderInt64 support.
-    precise float product = phase * 4095.0;
-    float residual = fma(phase, 4095.0, -product);
+    precise float product = phase * 2047.0;
+    float residual = fma(phase, 2047.0, -product);
     float fraction = fract(product);
     uint quantized = uint(floor(product)) + uint(fraction > 0.5 ||
         (fraction == 0.5 && residual >= 0.0));
-    return source | (quantized << 17u) | (previous ? (1u << 29u) : 0u) |
+    return source | (quantized << 18u) | (previous ? (1u << 29u) : 0u) |
         (pattern == 2u ? (1u << 30u) : 0u) | (1u << 31u);
 }
 bool lodKeep(uint token, uvec2 pixel) {
@@ -28,8 +28,8 @@ bool lodKeep(uint token, uvec2 pixel) {
         rank = (rank << 2u) | (((x ^ y) << 1u) | y);
     }
     // Integer comparison avoids CPU/GPU division-rounding differences.
-    uint phase = (token >> 17u) & 4095u;
-    bool current = phase * (2u << (bits * 2u)) >= (rank * 2u + 1u) * 4095u;
+    uint phase = (token >> 18u) & 2047u;
+    bool current = phase * (2u << (bits * 2u)) >= (rank * 2u + 1u) * 2047u;
     return (token & (1u << 29u)) != 0u ? !current : current;
 }
 #endif

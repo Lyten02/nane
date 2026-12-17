@@ -1302,6 +1302,19 @@ void SceneDocument::build_world_nodes(
     }
 }
 
+void SceneDocument::set_model_impostor(std::string_view path, std::optional<ImpostorType> choice) {
+    if (!valid_scene_asset_path(path) || (choice && *choice >= ImpostorType::per_model)) return;
+    const auto it = std::ranges::lower_bound(model_impostors, path, {}, &ModelImpostor::path);
+    if (it != model_impostors.end() && it->path == path) {
+        if (!choice) model_impostors.erase(it);
+        else if (it->type != *choice) it->type = *choice;
+        else return;
+    } else if (choice && model_impostors.size() < max_scene_nodes) {
+        model_impostors.insert(it, {std::string(path), *choice});
+    } else return;
+    mark_content_changed();
+}
+
 SceneRenderView SceneDocument::build_render_view(
     std::vector<SceneGpuInstance>& cube_output,
     std::vector<SceneModelInstance>& model_output,
@@ -1367,6 +1380,8 @@ SceneRenderView SceneDocument::build_render_view(
         }
         const auto &world_matrix = slot.world_matrix;
         const bool world_visible = slot.world_visible;
+        slot.resolved_lod = slot.value.lod.value_or(parent_id ? slots_[slot.parent].resolved_lod : ObjectLod{});
+        if (!slot.resolved_lod.valid()) slot.resolved_lod = {};
         if (!first_ocean_id_ && slot.value.kind == SceneNodeKind::ocean) first_ocean_id_ = id_for_index(index);
 
         if (world_visible) {
@@ -1450,17 +1465,21 @@ SceneRenderView SceneDocument::build_render_view(
                 }
             }
         } else if (world_visible && slot.value.kind == SceneNodeKind::vegetation_preset && slot.value.planting) {
+            const auto first = model_output.size();
             if (scatter && !append_vegetation_preset(*scatter, *slot.value.planting, world_matrix, id_for_index(index), remaining_candidates, model_output))
                 vegetation_overflow = true;
+            for (auto& instance : std::span{model_output}.subspan(first))
+                instance.lod = slot.value.resolve_placement(instance.placement, slot.resolved_lod);
         } else if (world_visible && uses_model_asset(slot.value.kind) && valid_scene_asset_path(slot.value.asset_path)) {
             const auto id = id_for_index(index);
-            const auto append = [&](const glm::mat4& matrix, SceneNodeId transform_id, SceneNodeId layer_id) {
+            const auto append = [&](const glm::mat4& matrix, SceneNodeId transform_id, SceneNodeId layer_id, PlacementId placement = 0) {
                 if (model_output.size() >= max_scene_nodes) {
                     vegetation_overflow = true;
                     return;
                 }
                 model_output.push_back({matrix_row(matrix, 0), matrix_row(matrix, 1), matrix_row(matrix, 2),
-                    slot.value.asset_path, transform_id, slot.value.detail_aa, layer_id});
+                    slot.value.asset_path, transform_id, slot.value.detail_aa, layer_id, placement,
+                    slot.value.resolve_placement(placement, slot.resolved_lod)});
             };
             if (slot.value.kind == SceneNodeKind::model) {
                 append(world_matrix, id, {});
@@ -1473,7 +1492,7 @@ SceneRenderView SceneDocument::build_render_view(
                     for (unsigned i = 0; i < count && !vegetation_overflow; ++i) {
                         if (const auto placement = vegetation_placement(*scatter, *layer, i)) {
                             const auto matrix = world_matrix * *placement;
-                            if (finite_matrix(matrix)) append(matrix, {}, id);
+                            if (finite_matrix(matrix)) append(matrix, {}, id, placement_id(0, i));
                         }
                     }
                 }
@@ -1485,6 +1504,7 @@ SceneRenderView SceneDocument::build_render_view(
         .ground = ground,
         .cubes = cube_output,
         .models = model_output,
+        .model_impostors = model_impostors,
         .local_lights = light_output,
         .revision = content_revision_,
         .has_ground = has_ground,

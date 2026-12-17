@@ -410,6 +410,22 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             if (!result.options.mesh_shaders) { result.error = invalid_value(argument.name, value); return result; }
             continue;
         }
+        if (argument.name == "--impostor-type" || argument.name == "--impostor-debug" ||
+            argument.name == "--impostor-quality") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            if (argument.name == "--impostor-type") {
+                result.options.impostor_type = parse_impostor_option<ImpostorType>(value, impostor_names);
+                if (!result.options.impostor_type) { result.error = invalid_value(argument.name, value); return result; }
+            } else if (argument.name == "--impostor-quality") {
+                result.options.impostor_quality = parse_impostor_option<ImpostorQuality>(value, impostor_quality_names);
+                if (!result.options.impostor_quality) { result.error = invalid_value(argument.name, value); return result; }
+            } else {
+                const auto mode = parse_impostor_option<ImpostorDebug>(value, impostor_debug_names);
+                if (!mode) { result.error = invalid_value(argument.name, value); return result; }
+                result.options.impostor_debug = *mode;
+            }
+            continue;
+        }
         if (argument.name == "--spherical-impostors") {
             if (!take_value(argument, index, argc, argv, value, result.error)) return result;
             if (value != "on" && value != "off") { result.error = invalid_value(argument.name, value); return result; }
@@ -1259,7 +1275,10 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --cluster-error PIXELS  Cluster screen error, 0.1..8 (default: project or 1)\n"
                   "  --wireframe             Start with triangle edges over the scene (F4 toggles)\n"
                   "  --mesh-shaders off|vegetation|terrain|on  Mesh shading for authored vegetation and landscape (default: project/off)\n"
-                  "  --spherical-impostors on|off  Baked distant trees in mesh and cluster modes (default: scene/off)\n"
+                  "  --impostor-type off|spherical|octahedral|hemi_octahedral|per_model  Distant geometry (default: scene)\n"
+                  "  --impostor-debug off|wireframe|weights|depth|normals|quality\n"
+                  "  --impostor-quality auto|performance|balanced|quality\n"
+                  "  --spherical-impostors on|off  Enable or disable spherical impostors\n"
                   "  --geometry-lod MODE     mesh or cluster (default: project)\n"
                   "  --lod on|off            Screen-error mesh/terrain LOD (default: on)\n"
                   "  --dynamic-shadows on|off  Authored casters and invalidation (default: on)\n"

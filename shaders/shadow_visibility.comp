@@ -9,7 +9,7 @@ layout(set = 0, binding = 0, std140) uniform ShadowUniforms {
     vec4 cascadePlanes[24];
     vec4 cascadePixelsPerMeter;
     uvec4 config; // x: sourceCount, y: groupCount, z: cascadeMask, w: lodEnabled
-    vec4 params;  // x: lodPixelError
+    vec4 params;  // x: lodPixelError, y: card diameter in shadow texels
 } shadowConfig;
 
 struct Instance {
@@ -18,10 +18,6 @@ struct Instance {
     vec4 previous0, previous1, previous2;
 };
 
-struct Source {
-    vec4 center;
-    vec4 extent;
-};
 
 
 struct Draw {
@@ -73,12 +69,17 @@ void main() {
             dot(abs(instance.row2.xyz), source.extent.xyz));
         const float scale = lodTransformScale(instance.row0.xyz, instance.row1.xyz, instance.row2.xyz);
 
-        groupIndex = uint(source.center.w);
+        groupIndex = sourceGroup(source);
         group = groups[groupIndex];
         const bool allowLod = shadowConfig.config.w != 0u && group.range.w == 0u;
 
         for (uint c = 0u; c < 4u; ++c) {
-            if (group.impostorSphere.w < 0.0 || (cascadeMask & (1u << c)) == 0u) {
+            // Independently select a single caster in the light projection. This
+            // decision is stable when the viewer turns and the cascade stays cached.
+            float radius = abs(group.impostorSphere.w)*scale;
+            bool card = source.extent.w>0.0 && shadowConfig.params.y>0.0 && radius>0.0 &&
+                2.0*radius*shadowConfig.cascadePixelsPerMeter[c] <= shadowConfig.params.y*source.extent.w;
+            if (card != (group.impostorSphere.w < 0.0) || (cascadeMask & (1u << c)) == 0u) {
                 continue;
             }
             bool inside = true;
@@ -95,9 +96,9 @@ void main() {
 
             uint lod = 0u;
             if (allowLod) {
-                const float ppm = shadowConfig.cascadePixelsPerMeter[c];
+                const float ppm = shadowConfig.cascadePixelsPerMeter[c] * sourceDetail(source);
                 const float budget = shadowConfig.params.x;
-                for (uint i = 1u; i < kModelLods; ++i) {
+                for (uint i = 1u; i <= sourceLastLod(source); ++i) {
                     if (!isinf(group.errors[i]) &&
                         (group.counts[i] > 0u || group.errors[i] > 0.0) &&
                         group.errors[i] * scale * ppm <= budget) {
@@ -115,9 +116,9 @@ void main() {
     barrier();
 
     const uint first = gl_WorkGroupID.x * 128u;
-    const uint commonGroup = uint(sources[first].center.w);
+    const uint commonGroup = sourceGroup(sources[first]);
     const bool homogeneous =
-        commonGroup == uint(sources[min(first + 127u, sourceCount - 1u)].center.w);
+        commonGroup == sourceGroup(sources[min(first + 127u, sourceCount - 1u)]);
     if (homogeneous && lane < 4u * kModelLods) {
         const uint c = lane / kModelLods;
         const uint l = lane % kModelLods;

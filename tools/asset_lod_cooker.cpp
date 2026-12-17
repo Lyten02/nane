@@ -1,6 +1,9 @@
 #include "cooked_model_asset.hpp"
 #include "model_lod.hpp"
 #include "png_encoder.hpp"
+#include "octahedral_impostor_baker.hpp"
+#include "texture_compression.hpp"
+#include <charconv>
 #include "spherical_impostor_baker.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -189,6 +192,77 @@ void cook_impostor(const std::filesystem::path& root, const std::filesystem::pat
     std::cout << path.generic_string() << ": 32 baked views, 20 shell triangles" << std::endl;
 }
 
+void cook_card(const std::filesystem::path& root, const std::filesystem::path& path,
+               const nane::CookedModelAsset& model, const nane::ImpostorBakeOptions& options) {
+    using namespace nane;
+    auto views = bake_impostor_card(model,root,options);
+    const std::string type(impostor_names[static_cast<unsigned>(options.type)]);
+    const auto stem = path.stem().stem().string() + "_" + type;
+    const auto package = root / path.parent_path();
+    std::filesystem::create_directories(package / "textures");
+    std::uint64_t bytes = 0;
+    const auto atlas = [&](std::string name, std::vector<std::uint8_t> pixels,
+                           CookedTextureSemantic semantic, const char* usage) {
+        const bool color = semantic == CookedTextureSemantic::base_color;
+        const auto texture = "textures/"+name+".nanetexture.json";
+        const auto source = "textures/"+name+(options.bc7 ? ".nanetex" : ".png");
+        Json doc{{"schema","nane.asset"},{"version",1},{"kind","texture"},{"name",name},{"usage",usage},
+                 {"color_space",color ? "srgb" : "linear"},{"clamp_to_edge",true},{"source",source}};
+        std::vector<std::uint8_t> payload;
+        if (options.bc7) {
+            CookedTextureAsset image;
+            image.semantic = semantic;
+            image.color_space = color ? CookedTextureColorSpace::srgb : CookedTextureColorSpace::linear;
+            image.width = image.height = static_cast<unsigned>(views.width);
+            image.row_stride_bytes = image.width*4;
+            image.pixels = std::move(pixels);
+            std::string error;
+            unsigned levels{};
+            if (!cook_texture_to_nanetex(image, color ? .5F : 0.F, CookedTexturePixelFormat::bc7_unorm,
+                                         payload,levels,error)) throw std::runtime_error(error);
+            bytes += payload.size()-nanetex_header_bytes;
+            doc["storage"]="bc7";
+        } else {
+            auto png = encode_png_rgba(pixels,views.width,views.height);
+            if (!png) throw std::runtime_error(png.error);
+            payload.assign(png.bytes.begin(),png.bytes.end());
+            for (int n=views.width; n; n/=2) bytes += std::uint64_t(n)*n*4;
+            doc["decode"]="deferred";
+        }
+        auto temp = package / source;
+        temp += ".tmp";
+        {
+            std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+            file.exceptions(std::ios::badbit | std::ios::failbit);
+            file.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+            file.close();
+        }
+        std::filesystem::rename(temp,package/source);
+        write_json(package/texture,doc);
+        return texture;
+    };
+    const auto c=views.center, r=views.radii;
+    Json geometry{{"type",impostor_geometry_names[static_cast<unsigned>(options.geometry)]}};
+    for (auto p : views.points) geometry["points"].push_back({p.x,p.y});
+    const bool strips = options.geometry == ImpostorGeometry::horizontal_strips;
+    if (strips) geometry["strip_count"] = views.points.size()/4;
+    auto metadata = read_json(root/path);
+    auto& variants = metadata["impostors"];
+    variants["version"]=1;
+    const auto previous = std::ranges::find(model.impostors,options.type,&ImpostorCard::type);
+    variants[type] = {{"grid",options.grid},{"tile_size",impostor_tile},{"geometry",std::move(geometry)},
+        {"center",{c.x,c.y,c.z}},{"half_extents",{r.x,r.y,r.z}},
+        {"atlas",atlas(stem,std::move(views.rgba),CookedTextureSemantic::base_color,"base_color")},
+        {"normal_depth",atlas(stem+"_NormalDepth",std::move(views.normal_depth),CookedTextureSemantic::normal,"normal")},
+        {"surface",atlas(stem+"_Surface",std::move(views.surface),CookedTextureSemantic::metallic_roughness,"metallic_roughness")}};
+    if (previous!=model.impostors.end() && previous->diameter_scale!=1.F)
+        variants[type]["diameter_scale"] = previous->diameter_scale;
+    write_json(root/path,metadata);
+    std::cout << path.generic_string() << ": " << type << " " << options.grid*options.grid << " views, "
+              << (strips ? views.points.size()/2 : views.points.size()-2) << " triangles, estimated atlas VRAM "
+              << bytes << " bytes incl. mips (" << (options.bc7 ? "BC7" : "RGBA8") << ")\n";
+}
+
 void inspect(const std::filesystem::path &root, const std::filesystem::path &path) {
     auto model = load(root,path);
     if (model.prebaked_lods) {
@@ -213,7 +287,30 @@ int main(int argc,char **argv) {
         const auto uv_policy = command == "cook-preserve-uv" ? nane::ModelLodUvPolicy::preserve_mapping
                                                              : nane::ModelLodUvPolicy::standard;
         const std::filesystem::path root(argv[2]);
-        for (int i = 3; i < argc; ++i) {
+        nane::ImpostorBakeOptions options;
+        int first = 3;
+        while (command == "cook-impostor" && first < argc && std::string_view(argv[first]).starts_with("--")) {
+            const std::string_view key(argv[first++]);
+            if (first >= argc) throw std::invalid_argument("Missing bake option value.");
+            const std::string_view value(argv[first++]);
+            if (key == "--type") {
+                const auto type = nane::parse_impostor_option<nane::ImpostorType>(value,nane::impostor_names);
+                if (!type || *type == nane::ImpostorType::off || *type == nane::ImpostorType::per_model) throw std::invalid_argument("Invalid impostor type.");
+                options.type = *type;
+            } else if (key == "--geometry") {
+                const auto geometry = nane::parse_impostor_option<nane::ImpostorGeometry>(value,nane::impostor_geometry_names);
+                if (!geometry) throw std::invalid_argument("Invalid impostor geometry.");
+                options.geometry = *geometry;
+            } else if (key == "--grid" || key == "--strips") {
+                auto& n = key == "--grid" ? options.grid : options.strips;
+                const auto end = value.data()+value.size();
+                const auto parsed = std::from_chars(value.data(),end,n);
+                if (parsed.ec != std::errc{} || parsed.ptr != end) throw std::invalid_argument("Invalid grid or strip count.");
+            } else if (key == "--format" && (value == "bc7" || value == "rgba8")) options.bc7 = value == "bc7";
+            else throw std::invalid_argument("Invalid bake option " + std::string(key));
+        }
+        if (first == argc) throw std::invalid_argument("No models specified.");
+        for (int i = first; i < argc; ++i) {
             const std::filesystem::path path(argv[i]);
             if (command == "inspect") {
                 inspect(root, path);
@@ -221,7 +318,8 @@ int main(int argc,char **argv) {
             }
             auto model = load(root, path);
             if (command == "cook-impostor") {
-                cook_impostor(root, path, model);
+                if (nane::is_card(options.type)) cook_card(root,path,model,options);
+                else cook_impostor(root, path, model);
                 continue;
             }
             if (command == "cook-vegetation" && (!model.vegetation || !model.generate_lods ||

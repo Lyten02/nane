@@ -1228,7 +1228,7 @@ bool save_project_manifest(
     }
     if (manifest.cluster_error_pixels != 1.F) encoded["cluster_error_pixels"] = manifest.cluster_error_pixels;
     if (manifest.scene_draw_capacity < default_scene_draw_capacity || manifest.scene_draw_capacity > max_scene_draw_capacity) {
-        error = "scene_draw_capacity must be between 100001 and 131072.";
+        error = "scene_draw_capacity must be between 100001 and 262144.";
         return false;
     }
     if (manifest.scene_draw_capacity != default_scene_draw_capacity) encoded["scene_draw_capacity"] = manifest.scene_draw_capacity;
@@ -1295,7 +1295,7 @@ bool load_project_manifest(
     if (const auto it = root.find("scene_draw_capacity"); it != root.end()) {
         if (!it->is_number_unsigned() || it->get<std::uint64_t>() < default_scene_draw_capacity ||
             it->get<std::uint64_t>() > max_scene_draw_capacity) {
-            error = "scene_draw_capacity must be between 100001 and 131072.";
+            error = "scene_draw_capacity must be between 100001 and 262144.";
             return false;
         }
         parsed.scene_draw_capacity = it->get<std::uint32_t>();

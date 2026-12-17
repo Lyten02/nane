@@ -49,6 +49,31 @@ using TransparentStringIndexMap =
     return lut;
 }
 
+void append_impostor_material(CookedModelAsset& model, const CookedModelSubmesh& part,
+                              const SphericalImpostor& proxy, bool card) {
+    CookedModelMaterial material{};
+    material.name = part.name;
+    material.base_color_texture = proxy.atlas;
+    material.factors.base_color = glm::vec4(1);
+    material.factors.roughness = 1.F;
+    material.coverage = material_coverage_alpha_mask_bit | material_coverage_detail_aa_bit | (32768U << 16U);
+    if (proxy.normal_depth && proxy.surface) {
+        material.normal_texture = proxy.normal_depth;
+        material.metallic_roughness_texture = proxy.surface;
+        material.coverage |= material_impostor_lighting_bit | material_coverage_packed_ao_bit;
+        material.factors.metallic = 1.F; // The surface atlas already contains final material factors.
+        material.factors.model = MaterialModel::subsurface;
+        material.factors.subsurface_profile = SubsurfaceProfile::foliage;
+        material.factors.subsurface_strength = 1.F;
+        const auto leaves = std::ranges::find_if(model.materials, [](const auto& source) {
+            return source.factors.subsurface_profile == SubsurfaceProfile::foliage;
+        });
+        if (leaves != model.materials.end()) material.factors.ior = leaves->factors.ior;
+    }
+    if (card) material.coverage |= material_coverage_two_sided_bit;
+    model.materials.push_back(std::move(material));
+}
+
 // Circumscribe the normalized source sphere. The atlas mask determines the visible silhouette.
 void append_spherical_impostor(CookedModelAsset& model, ClusterLodForest& clusters) {
     const auto& proxy = *model.spherical_impostor;
@@ -73,30 +98,43 @@ void append_spherical_impostor(CookedModelAsset& model, ClusterLodForest& cluste
     part.lod_error.fill(std::numeric_limits<float>::infinity());
     part.lod_error[0] = 0.F;
     for (auto index : faces) model.indices.push_back(first_vertex + index);
-    CookedModelMaterial material{};
-    material.name = part.name;
-    material.base_color_texture = proxy.atlas;
-    material.factors.base_color = glm::vec4(1);
-    material.factors.roughness = 1.F;
-    material.coverage = material_coverage_alpha_mask_bit | material_coverage_detail_aa_bit | (32768U << 16U);
-    if (proxy.normal_depth && proxy.surface) {
-        material.normal_texture = proxy.normal_depth;
-        material.metallic_roughness_texture = proxy.surface;
-        material.coverage |= material_impostor_lighting_bit | material_coverage_packed_ao_bit;
-        material.factors.metallic = 1.F; // The surface atlas already contains final material factors.
-        material.factors.model = MaterialModel::subsurface;
-        material.factors.subsurface_profile = SubsurfaceProfile::foliage;
-        material.factors.subsurface_strength = 1.F;
-        const auto leaves = std::ranges::find_if(model.materials, [](const auto& source) {
-            return source.factors.subsurface_profile == SubsurfaceProfile::foliage;
-        });
-        if (leaves != model.materials.end()) material.factors.ior = leaves->factors.ior;
-    }
-    model.materials.push_back(std::move(material));
+    append_impostor_material(model,part,proxy,false);
     if (!clusters.empty()) {
         clusters.push_back({ClusterLodNode{.center_error = glm::vec4(proxy.center, 0),
             .extent = glm::vec4(1.259F * proxy.radii, 0), .first_index = part.lod_first[0],
             .index_count = part.lod_count[0], .end = 1, .leaves = 1}});
+    }
+    model.submeshes.push_back(std::move(part));
+}
+
+void append_card(CookedModelAsset& model, ClusterLodForest& clusters, const ImpostorCard& card) {
+    CookedModelSubmesh part{.first_index = model.indices.size(),
+        .material_index = static_cast<unsigned>(model.materials.size()), .name = "Octahedral impostor"};
+    // One-hot barycentrics in the unused position slot permit true triangle wireframe
+    // without optional non-solid fill. UV is the vertex position in the rotating plane.
+    const auto end = static_cast<unsigned>(card.points.size());
+    const auto step = card.geometry == ImpostorGeometry::horizontal_strips ? 4U : end;
+    for (unsigned first = 0; first<end; first+=step)
+        for (unsigned i=first+1; i+1<first+step; ++i) {
+            const std::array triangle{first,i+1,i};
+            for (unsigned j=0; j<3; ++j) {
+                const auto uv = card.points[triangle[j]];
+                CookedModelVertex v{{}, {0,0,1}, {uv.x,uv.y}, {1,0,0,1}};
+                v.position[j] = 1.F;
+                model.indices.push_back(static_cast<unsigned>(model.vertices.size()));
+                model.vertices.push_back(v);
+            }
+        }
+    part.index_count = model.indices.size()-part.first_index;
+    part.lod_first[0] = static_cast<unsigned>(part.first_index);
+    part.lod_count[0] = static_cast<unsigned>(part.index_count);
+    part.lod_error.fill(std::numeric_limits<float>::infinity());
+    part.lod_error[0] = 0.F;
+    append_impostor_material(model,part,{card.atlas,card.center,card.radii,card.normal_depth,card.surface},true);
+    if (!clusters.empty()) {
+        clusters.push_back({ClusterLodNode{.center_error = glm::vec4(card.center,0),
+            .extent = glm::vec4(1.6F*card.radii,0), .first_index=part.lod_first[0],
+            .index_count=part.lod_count[0], .end=1, .leaves=1}});
     }
     model.submeshes.push_back(std::move(part));
 }
@@ -155,6 +193,8 @@ void append_spherical_impostor(CookedModelAsset& model, ClusterLodForest& cluste
         }
         optimize_model_geometry(model);
     }
+    if (model.is_skinned()) model.impostors.clear();
+    for (const auto& card : model.impostors) append_card(model,result.clusters,card);
     if (model.spherical_impostor && !model.is_skinned()) append_spherical_impostor(model, result.clusters);
     else model.spherical_impostor.reset();
     for (const auto &submesh : model.submeshes) {

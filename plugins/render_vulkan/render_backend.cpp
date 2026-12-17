@@ -742,6 +742,10 @@ std::uint64_t Renderer::editor_viewport_generation() const noexcept {
     return state_->renderer.editor_viewport_generation();
 }
 
+ScenePick Renderer::pick_editor_instance(glm::vec3 origin, glm::vec3 direction, SceneNodeId restrict_to) const noexcept {
+    return state_->renderer.pick_editor_instance(origin, direction, restrict_to);
+}
+
 std::optional<SceneNodeId> Renderer::pick_editor_scene(
         glm::vec3 ray_origin,
         glm::vec3 ray_direction) const noexcept {
@@ -749,8 +753,8 @@ std::optional<SceneNodeId> Renderer::pick_editor_scene(
 }
 
 std::optional<Bounds> Renderer::editor_node_bounds(
-        SceneNodeId id) const noexcept {
-    return state_->renderer.editor_node_bounds(id);
+        SceneNodeId id, PlacementId placement) const noexcept {
+    return state_->renderer.editor_node_bounds(id, placement);
 }
 
 const CookedModelCollision* Renderer::editor_model_collision(

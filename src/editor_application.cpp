@@ -832,7 +832,12 @@ void EditorApplication::initialize(const CliOptions& options) {
                                   options.dynamic_shadows};
     project_cluster_error_pixels_ = asset_root->cluster_error_pixels;
     renderer_.set_vegetation_aa(scene_.vegetation_aa);
-    visibility.spherical_impostors = options.spherical_impostors.value_or(scene_.spherical_impostors);
+    visibility.impostor_type = options.impostor_type.value_or(
+        options.spherical_impostors ? (*options.spherical_impostors ? ImpostorType::spherical : ImpostorType::off)
+        : effective_impostor_type(scene_.impostor_type,scene_.spherical_impostors));
+    visibility.spherical_impostors = visibility.impostor_type == ImpostorType::spherical;
+    visibility.impostor_debug = options.impostor_debug;
+    visibility.impostor_quality = options.impostor_quality.value_or(scene_.impostor_quality);
     visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
     visibility.foliage_alpha = scene_.foliage_alpha;
     visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
@@ -1028,7 +1033,12 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         if (ui_.consume_scene_replaced()) {
             renderer_.set_vegetation_aa(scene_.vegetation_aa);
             auto visibility = renderer_.visibility_settings();
-            visibility.spherical_impostors = options_.spherical_impostors.value_or(scene_.spherical_impostors);
+            visibility.impostor_type = options_.impostor_type.value_or(
+                options_.spherical_impostors ? (*options_.spherical_impostors ? ImpostorType::spherical : ImpostorType::off)
+                : effective_impostor_type(scene_.impostor_type,scene_.spherical_impostors));
+            visibility.spherical_impostors = visibility.impostor_type == ImpostorType::spherical;
+            visibility.impostor_debug = options_.impostor_debug;
+            visibility.impostor_quality = options_.impostor_quality.value_or(scene_.impostor_quality);
             visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
             visibility.foliage_alpha = scene_.foliage_alpha;
             visibility.cluster_error_pixels = options_.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
@@ -1219,6 +1229,7 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
             }
             out_state.sky_enabled = any_sky;
             out_state.exposure_ev = self->renderer_.exposure_settings().compensation_ev;
+            out_state.impostor_type = self->renderer_.visibility_settings().impostor_type;
             out_state.spherical_impostors = self->renderer_.visibility_settings().spherical_impostors;
             out_state.impostor_diameter_pixels = self->renderer_.visibility_settings().impostor_diameter_pixels;
             out_state.foliage_alpha = self->renderer_.visibility_settings().foliage_alpha;
@@ -1310,9 +1321,17 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
             auto* const self = static_cast<EditorApplication*>(ud);
             static_cast<void>(self->renderer_.set_bloom_enabled(enabled));
         },
+        .set_impostor_type = [](void* ud, ImpostorType type) noexcept {
+            auto& renderer = static_cast<EditorApplication*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            settings.impostor_type = type;
+            settings.spherical_impostors = type == ImpostorType::spherical;
+            renderer.set_visibility_settings(settings);
+        },
         .set_spherical_impostors = [](void* ud, bool enabled) noexcept {
             auto& renderer = static_cast<EditorApplication*>(ud)->renderer_;
             auto settings = renderer.visibility_settings();
+            settings.impostor_type = enabled ? ImpostorType::spherical : ImpostorType::off;
             settings.spherical_impostors = enabled;
             renderer.set_visibility_settings(settings);
         },
@@ -1880,6 +1899,11 @@ void EditorApplication::execute_mcp_command(
                 {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},
                 {"mesh_shader_terrain_draws", renderer_.mesh_shader_stats().terrain_commands},
                 {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
+                {"impostor_type", impostor_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_type)]},
+                {"impostor_debug", impostor_debug_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_debug)]},
+                {"impostor_quality", impostor_quality_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_quality)]},
+                {"impostor_triangles", renderer_.visibility_statistics().impostor_triangles},
+                {"impostor_atlas_bytes", renderer_.visibility_statistics().impostor_atlas_bytes},
                 {"impostor_diameter_pixels", renderer_.visibility_settings().impostor_diameter_pixels},
                 {"foliage_alpha", {{"mode", to_token(renderer_.visibility_settings().foliage_alpha.mode)},
                                   {"distance_m", renderer_.visibility_settings().foliage_alpha.distance_m}}},
@@ -2073,15 +2097,25 @@ void EditorApplication::execute_mcp_command(
             Json{{"material", material_snapshot_json(snapshot)}});
         return;
     }
-    case McpCommandType::editor_set_selection:
-        if (!ui_.select_node(scene_, command.node_id)) {
+    case McpCommandType::editor_set_selection: {
+        PlacementId placement = 0;
+        if (command.pick_direction != glm::vec3{}) {
+            placement = renderer_.pick_editor_instance(
+                command.pick_origin, command.pick_direction, command.node_id).placement;
+            if (!placement) {
+                fail("No placement of this node intersects the ray");
+                return;
+            }
+        }
+        if (!ui_.select_node(scene_, command.node_id, placement)) {
             fail("scene node handle is stale or invalid");
             return;
         }
-        succeed(
-            command.node_id ? "scene node selected" : "scene selection cleared",
-            Json{{"selection", node_id_json(ui_.selected_node())}});
+        Json result{{"selection", node_id_json(ui_.selected_node())}};
+        if (placement) result["placement"] = placement;
+        succeed(command.node_id ? "scene node selected" : "scene selection cleared", std::move(result));
         return;
+    }
     case McpCommandType::editor_list_nodes: {
         std::vector<SceneHierarchyRow> rows;
         rows.reserve(scene_.size());
@@ -4150,13 +4184,22 @@ void EditorApplication::execute_mcp_command(
         succeed("Leaf alpha mask updated", Json{{"mode", to_token(settings.foliage_alpha.mode)}, {"distance_m", settings.foliage_alpha.distance_m}});
         return;
     }
+    case McpCommandType::render_set_impostors:
     case McpCommandType::render_set_spherical_impostors: {
         auto settings = renderer_.visibility_settings();
-        settings.spherical_impostors = command.enabled;
+        if (command.type == McpCommandType::render_set_spherical_impostors)
+            settings.impostor_type = command.enabled ? ImpostorType::spherical : ImpostorType::off;
+        if (command.impostor_type) settings.impostor_type = *command.impostor_type;
+        if (command.impostor_debug) settings.impostor_debug = *command.impostor_debug;
+        if (command.impostor_quality) settings.impostor_quality = *command.impostor_quality;
+        settings.spherical_impostors = settings.impostor_type == ImpostorType::spherical;
         if (command.impostor_diameter_pixels) settings.impostor_diameter_pixels = *command.impostor_diameter_pixels;
         renderer_.set_visibility_settings(settings);
         ui_.commit_tree_impostors(scene_, settings);
-        succeed("Tree impostor setting applied", Json{{"enabled", settings.spherical_impostors},
+        succeed("Impostor setting applied", Json{{"enabled", settings.impostor_type != ImpostorType::off},
+                                                     {"type", impostor_names[static_cast<unsigned>(settings.impostor_type)]},
+                                                     {"debug", impostor_debug_names[static_cast<unsigned>(settings.impostor_debug)]},
+                                                     {"quality", impostor_quality_names[static_cast<unsigned>(settings.impostor_quality)]},
                                                      {"diameter_pixels", settings.impostor_diameter_pixels}});
         return;
     }

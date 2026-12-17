@@ -36,9 +36,9 @@ void writeMeshSurface(uint lane, uint sourceIndex)
     // channels for vertex-dependent wind, strand coverage and roughness.
     meshAux[lane] = grassWind.impostorRadii.w != 0.0 ? outShadowPosition :
                     vec4(outBaseColor.a, outMaterialParameters.yzw);
-    // Bits 0..16 hold the visibility source, 17..22 the material model, 23
+    // Bits 0..17 hold the visibility source, 18..22 the material model, 23
     // the payload kind and 24..31 the subsurface profile.
-    uint material = sourceIndex | (outMaterialModel << 17u) | (outSubsurfaceProfile << 24u);
+    uint material = sourceIndex | (outMaterialModel << 18u) | (outSubsurfaceProfile << 24u);
     if (grassWind.impostorRadii.w != 0.0) material |= 1u << 23u;
     meshMaterial[lane] = uvec4(material, outLodToken, floatBitsToUint(outDielectricF0),
                                floatBitsToUint(outSubsurfaceStrength));
@@ -56,7 +56,7 @@ void writeMeshSurface(uint lane, uint sourceIndex)
 #endif
 #define inLodToken meshMaterial.y
 #define inDielectricF0 uintBitsToFloat(meshMaterial.z)
-#define inMaterialModel ((meshMaterial.x >> 17u) & 63u)
+#define inMaterialModel ((meshMaterial.x >> 18u) & 31u)
 #define inSubsurfaceProfile (meshMaterial.x >> 24u)
 #define inSubsurfaceStrength uintBitsToFloat(meshMaterial.w)
 #endif

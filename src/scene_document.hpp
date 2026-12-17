@@ -9,6 +9,7 @@
 #include "lod_transition.hpp"
 #include "foliage_alpha.hpp"
 #include "model_lod_limits.hpp"
+#include "object_lod.hpp"
 #include "ocean_settings.hpp"
 #include "particle_effect.hpp"
 #include "pbr_material.hpp"
@@ -26,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <span>
@@ -167,6 +169,12 @@ struct SceneNode {
     SceneNodeKind kind = SceneNodeKind::folder;
     bool visible = true;
     bool expanded = true;
+    std::optional<ObjectLod> lod{};
+    // Immutable snapshots keep inspector undo and duplication cheap.
+    std::shared_ptr<const std::vector<PlacementLod>> placement_lods{};
+    [[nodiscard]] ObjectLod resolve_placement(PlacementId id, ObjectLod inherited) const noexcept {
+        return placement_lods ? placement_lod(*placement_lods, id).value_or(inherited) : inherited;
+    }
     friend bool operator==(const SceneNode&, const SceneNode&) = default;
 };
 
@@ -232,6 +240,13 @@ struct SceneModelInstance {
     ObjectAntiAliasing detail_aa = ObjectAntiAliasing::asset;
     // Static scatter instances can be picked as a layer without sharing a runtime transform.
     SceneNodeId layer_id{};
+    PlacementId placement{};
+    ObjectLod lod{};
+};
+
+struct ScenePick {
+    SceneNodeId node{};
+    PlacementId placement{};
 };
 
 struct ScenePunctualLight {
@@ -241,11 +256,26 @@ struct ScenePunctualLight {
 
 struct OceanBathymetry;
 
+// One choice per asset, including all of its individual and scattered instances.
+struct ModelImpostor {
+    std::string path;
+    ImpostorType type;
+    bool operator==(const ModelImpostor&) const = default;
+};
+
+[[nodiscard]] inline std::optional<ImpostorType> model_impostor(
+    std::span<const ModelImpostor> choices, std::string_view path) noexcept {
+    const auto it = std::ranges::lower_bound(choices, path, {}, &ModelImpostor::path);
+    if (it == choices.end() || it->path != path) return std::nullopt;
+    return it->type;
+}
+
 // Consume the borrowed instance spans before mutating the document or output vectors.
 struct SceneRenderView {
     SceneGpuInstance ground{};
     std::span<const SceneGpuInstance> cubes{};
     std::span<const SceneModelInstance> models{};
+    std::span<const ModelImpostor> model_impostors{};
     std::span<const ScenePunctualLight> local_lights{};
     std::uint64_t revision = 0U;
     bool has_ground = false;
@@ -293,6 +323,10 @@ public:
     std::optional<LodFadePattern> lod_fade{};
     std::optional<float> lod_error_pixels{}; // Serialized as cluster_error_pixels; applies only to CLOD.
     bool spherical_impostors = false;
+    ImpostorType impostor_type = ImpostorType::off;
+    ImpostorQuality impostor_quality = ImpostorQuality::automatic;
+    std::vector<ModelImpostor> model_impostors{}; // Sorted by asset path for lookup during batching.
+    void set_model_impostor(std::string_view path, std::optional<ImpostorType> choice);
     float impostor_diameter_pixels = default_impostor_diameter_pixels;
     FoliageAlphaSettings foliage_alpha{};
     bool vegetation_aa = false;
@@ -619,6 +653,7 @@ private:
         SceneNode value{};
         glm::mat4 world_matrix{1.0F};
         SceneTransform cached_transform{};
+        ObjectLod resolved_lod{};
         SceneNodeId cached_parent{};
         std::uint64_t world_revision = 0, cached_parent_revision = 0;
         bool cached_visible = false;
