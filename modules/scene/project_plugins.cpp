@@ -242,6 +242,7 @@ Json resolve(const ProjectLock& project, const fs::path& bin) {
             enabled = enabled && running.contains(name);
         }
         packages[id] = Json{{"standard", true}, {"direct", true}, {"enabled", enabled},
+                            {"development", spec.value("development", false)},
                             {"name", spec.value("name", id)}, {"version", spec.at("version")},
                             {"engine", spec.at("engine")}, {"binary", spec.at("binary")},
                             {"dependencies", spec.at("dependencies")}};
@@ -308,6 +309,7 @@ void ship(const fs::path& root, const fs::path& destination, const fs::path& bin
     for (const auto& id : ids) {
         auto p = packages.at(id);
         if (p.value("standard", false)) {
+            if (p.value("development", false)) continue;
             // The runtime bundler stages these from the selected Release bin.
             standard[id] = true;
             continue;

@@ -110,7 +110,11 @@ int Application::run(const int argc, char** argv) {
     set_crash_stage("initialize");
     initialize(parsed.options);
     if (options_.mcp_stdio) {
+#ifdef NANE_TEAM_UI
+        mcp_server_.start(team_.ui.enabled());
+#else
         mcp_server_.start();
+#endif
     }
     set_crash_stage("main_loop");
     main_loop(*plugins_);
@@ -197,6 +201,10 @@ void Application::initialize(const CliOptions& options) {
         apply_window_builtin_icon(window_.get(), BuiltinIconKind::engine);
     }
     const auto lighting = resolve_scene_lighting(options, scene_.lighting);
+#ifdef NANE_TEAM_UI
+    const bool enable_team = !options.benchmark && !offscreen_capture_ && !scene_asset_root.empty() &&
+        team_.eligible(renderer_,resolved_project_root);
+#endif
     set_crash_stage("renderer_init");
     renderer_.initialize(window_.get(), options.validation, options.present, options.initial_mode,
                          options.instances, options.gpu_workload_iterations, initial_aa,
@@ -273,6 +281,12 @@ void Application::initialize(const CliOptions& options) {
 #ifdef _WIN32
     const auto plugin_root = find_runtime_asset_root(options_.project_path);
     plugins_->load_project(plugin_root ? plugin_root->project_root : std::filesystem::path{}, false);
+#ifdef NANE_TEAM_UI
+    if (enable_team && plugin_root && plugin_root->project_owned) {
+        team_.path = plugin_root->path / plugin_root->startup_scene_relative_path;
+        team_.ui.bind(plugins_->services(),plugin_root->project_root);
+    }
+#endif
 #endif
     renderer_.bind_project_services(plugins_->services());
     renderer_.reset_weather(scene_.weather);
@@ -338,6 +352,9 @@ void Application::initialize(const CliOptions& options) {
         if (!options.mcp_stdio) {
             set_mouse_capture(true);
         }
+#ifdef NANE_TEAM_UI
+        if (team_.ui.enabled()) std::cout << "F2: annotate game objects and resume\n";
+#endif
         if (gameplay_.active()) {
             std::cout
                 << "Controls: mouse orbit, WASD move/turn, Shift run, "
@@ -1039,15 +1056,22 @@ void Application::main_loop(FramePlugins& plugins) {
             }
             if (!error.empty()) std::cerr << "Sublevel: " << error << '\n';
         }
-        plugins.before_update(camera_delta_seconds);
-        update_camera(camera_delta_seconds);
+#ifdef NANE_TEAM_UI
+        const bool overlay_active = team_.active;
+#else
+        constexpr bool overlay_active = false;
+#endif
+        if (!overlay_active) {
+            plugins.before_update(camera_delta_seconds);
+            update_camera(camera_delta_seconds);
+        }
         service_assets();
-        if (options_.animate_camera) {
+        if (options_.animate_camera && !overlay_active) {
             camera_animation_time_ += camera_delta_seconds;
             camera_ = FlyCamera({4.0F * static_cast<float>(std::sin(camera_animation_time_ * .6)),
                                  4, static_cast<float>(options_.camera_z)});
         }
-        if (options_.animate_scene && animated_node_) {
+        if (options_.animate_scene && animated_node_ && !overlay_active) {
             const double animation_delta_seconds =
                 options_.render_fixture == RenderFixture::motion_bars &&
                         options_.motion_fixture_fps != 0U
@@ -1079,7 +1103,11 @@ void Application::main_loop(FramePlugins& plugins) {
             renderer_.set_weather(scene_.weather);
             renderer_.update_baked_probe_volume(scene_);
             renderer_.update_rain_shelters(scene_, camera_.position());
-            const bool rendered = renderer_.draw_frame(timings, view);
+            ImDrawData* overlay{};
+#ifdef NANE_TEAM_UI
+            if (team_.active) overlay = team_.draw(renderer_,scene_,camera_);
+#endif
+            const bool rendered = renderer_.draw_frame(timings, view, overlay);
             plugins.after_render({.editor_preview = false, .submitted = rendered});
             if (options_.mcp_stdio) {
                 complete_mcp_screenshot();
@@ -1096,6 +1124,35 @@ void Application::main_loop(FramePlugins& plugins) {
     }
 }
 
+#ifdef NANE_TEAM_UI
+void Application::toggle_team() {
+    input_actions_.release_all();
+    pending_mouse_delta_x_ = pending_mouse_delta_y_ = 0;
+    mouse_left_down_ = mouse_left_pressed_ = false;
+    if (team_.active) {
+        if (!team_.ui.api->flush(*team_.ui.session)) return;
+        team_.ui.seed.clear();
+        team_.active = team_.waiting = false;
+        ++team_.token;
+        ImGui::GetIO().ClearInputKeys();
+        ImGui::GetIO().ClearInputMouse();
+        SDL_StopTextInput(window_.get());
+        renderer_.set_lighting_paused(gameplay_.game_ui().blocks_gameplay_simulation());
+        renderer_.set_weather_paused(false);
+        audio_engine_.set_gameplay_paused(team_.paused);
+        set_mouse_capture(team_.captured && SDL_GetKeyboardFocus() == window_.get());
+    } else {
+        team_.captured = mouse_captured_;
+        team_.paused = audio_engine_.gameplay_paused();
+        set_mouse_capture(false);
+        team_.start(window_.get(),renderer_);
+        renderer_.set_lighting_paused(true);
+        renderer_.set_weather_paused(true);
+        audio_engine_.set_gameplay_paused(true);
+    }
+}
+#endif
+
 void Application::process_event(const SDL_Event& event) {
     if (event.type == SDL_EVENT_QUIT) {
         running_ = false;
@@ -1106,6 +1163,17 @@ void Application::process_event(const SDL_Event& event) {
         renderer_.request_resize();
         return;
     }
+#ifdef NANE_TEAM_UI
+    if (team_.ui.enabled() && event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+        (event.key.key == SDLK_F2 || (team_.active && event.key.key == SDLK_ESCAPE && !ImGui::GetIO().WantTextInput))) {
+        toggle_team();
+        return;
+    }
+    if (team_.active) {
+        team_.event(event);
+        return;
+    }
+#endif
     if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         input_actions_.release_all();
         set_mouse_capture(false);
@@ -2347,6 +2415,21 @@ void Application::execute_mcp_command(const McpCommand& command) {
                 {"scope", "engine-local"},
             });
         return;
+    case McpCommandType::team_open:
+#ifdef NANE_TEAM_UI
+        if (team_.ui.enabled()) {
+            const bool open = std::string_view(command.text.data()) != "close";
+            if (open != team_.active) toggle_team();
+            if (command.viewport_pick) {
+                if (!team_.pick(renderer_,scene_,*command.viewport_pick)) return fail("Pick unavailable or pending");
+                team_.ui.seed = command.secondary_text.data();
+            }
+            succeed("Team overlay",Json{{"open",team_.active},{"picking",team_.waiting}});
+            return;
+        }
+#endif
+        fail("Team is not enabled for this game");
+        return;
     case McpCommandType::input_release_all:
         mcp_keys_down_.reset();
         mcp_keys_pressed_.reset();
@@ -2659,6 +2742,9 @@ void Application::shutdown() noexcept {
             ? &gameplay_renderer_bridge_
             : nullptr);
     loaded_game_module_.unload(&gameplay_);
+#ifdef NANE_TEAM_UI
+    team_.shutdown(renderer_);
+#endif
     renderer_.bind_project_services({});
     plugins_.reset();
     input_actions_.stop_rumble();

@@ -1,0 +1,8 @@
+{
+  "id": "team",
+  "name": "Team Board, Notes & Canvas",
+  "version": "1.0.0",
+  "engine": ">=0.1.16 <0.2.0",
+  "development": true,
+  "dependencies": []
+}

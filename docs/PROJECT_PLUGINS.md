@@ -19,6 +19,9 @@ an earlier standalone copy. Ship always uses the selected Release engine.
 | [Vegetation](../plugins/vegetation) | — | `NANE_PLUGIN_VEGETATION` |
 | [Scatter](../plugins/scatter) | Vegetation | `NANE_PLUGIN_SCATTER` |
 | [Landscape](../plugins/landscape) | — | `NANE_PLUGIN_LANDSCAPE` |
+| [Team board, notes and Canvas](TEAM.md) | Windows Vulkan GUI | `NANE_PLUGIN_TEAM` |
+
+Team is a development plugin. Bundle Runtime and Ship omit its DLL and project data.
 
 Disabling Weather stops all four dependent channels. Enabling Storm restores its standard
 dependencies. Individual choices such as a disabled Rain persist through a Weather toggle.
@@ -29,9 +32,9 @@ The engine reads `bin/plugins/standard.json` and verifies SHA-256, engine compat
 the exported plugin contract before starting each service. Missing DLLs and their dependent
 standard plugins are skipped. A present DLL with a mismatched hash is an error.
 Close the hosts and remove `bin/plugins/<id>` to uninstall a provider, or remove
-`bin/plugins` to uninstall all nine. This affects every project using that installation.
+`bin/plugins` to uninstall all standard providers. This affects every project using that installation.
 
-For a source build, remove any of the nine source directories listed above or set its option
+For a source build, remove any of the source directories listed above or set its option
 to `OFF`. The renderer, frame plugins and White Box use separate build options.
 The following commands disable the entire standard set in a configured Release tree.
 

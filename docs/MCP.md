@@ -13,6 +13,8 @@ The runtime, editor and studios can run as local MCP child processes. Start the 
 }
 ```
 
+With [Team](TEAM.md) enabled, `team.open` opens project records in the editor or the annotation panel in a development game. For offline inspection from a UID, use `nane_board --get UID`.
+
 Use `--project <game-directory>` to load a game. For editing, replace the executable with `nane_editor.exe`. MCP input stays inside the engine. For unattended playtests, use a private desktop so the operator keeps control of the interactive desktop.
 
 On Linux, use `build/linux-release/bin/nane` and `nane_editor` without the `.exe` suffix. The shared editor listens on the Unix socket `$XDG_RUNTIME_DIR/nane-editor-agents-<pid>`. Run `scripts/editor_agents_mcp.py` with the same `XDG_RUNTIME_DIR`. The `--playtest` adapter is Windows-only.

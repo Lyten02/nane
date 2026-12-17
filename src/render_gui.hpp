@@ -28,6 +28,8 @@ public:
     ~RenderGui();
     [[nodiscard]] static bool initialize_platform(SDL_Window* window);
     [[nodiscard]] static bool supports_platform_viewports(const Renderer& renderer) noexcept;
+    // Opt in before renderer initialization for an interactive game overlay.
+    static void request_pixel_picking(Renderer& renderer) noexcept;
     void initialize(Renderer& renderer, bool platform_viewports);
     void shutdown() noexcept;
     void new_frame();

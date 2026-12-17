@@ -49,7 +49,10 @@ using namespace std::chrono_literals;
 
 constexpr std::string_view protocol_version{"2025-11-25"};
 constexpr std::size_t maximum_input_message_bytes = 1024U * 1024U;
-constexpr std::array<std::string_view, 38> runtime_tool_names{
+constexpr auto runtime_tool_names = std::to_array<std::string_view>({
+#ifdef NANE_TEAM_UI
+    "team.open",
+#endif
     "weather.get", "weather.set", "weather.simulate",
     "debug.get_capabilities",
     "debug.get_state",
@@ -86,9 +89,12 @@ constexpr std::array<std::string_view, 38> runtime_tool_names{
     "input.mouse_button",
     "input.release_all",
     "engine.quit",
-};
+});
 
 constexpr auto editor_tool_names = std::to_array<std::string_view>({
+#ifdef NANE_TEAM_UI
+    "team.open",
+#endif
 #if defined(_WIN32) && !defined(NANE_GAME_RUNTIME_ONLY)
     "project.plugins",
 #endif
@@ -500,6 +506,14 @@ void append_weather_tools(Json& tools) {
 }
 
 void append_performance_tools(Json& tools) {
+#ifdef NANE_TEAM_UI
+    tools.push_back(tool_definition("team.open","Open Team",
+        "Editor: board, notes, annotate selection, canvas, or record by UID. Dev: open, pick at normalized "
+        "viewport_x and viewport_y, or close to resume. Text on a new note or canvas saves it in the project.",
+        object_schema(Json{{"action",{{"type","string"}}},{"text",{{"type","string"}}},
+            {"uid",{{"type","string"}}},{"viewport_x",{{"type","number"}}},{"viewport_y",{{"type","number"}}}},
+            Json::array({"action"})),false,false,false));
+#endif
     tools.push_back(tool_definition(
         "debug.get_metrics",
         "Get performance metrics",
@@ -5121,6 +5135,46 @@ void append_performance_tools(Json& tools) {
     command = {};
     command.token = token;
 
+#ifdef NANE_TEAM_UI
+    if (name == "team.open") {
+        const auto action = get_string(arguments,"action");
+        if (!action || !copy_command_text(*action,command.text,error,"action")) {
+            error = "Expected a Team action";
+            return false;
+        }
+        const bool editor = profile == McpServerProfile::editor;
+        const bool pick = !editor && *action == "pick";
+        const bool note = editor && (*action == "annotate" || *action == "canvas");
+        if (pick) {
+            const auto x = get_finite_float(arguments,"viewport_x",0,1);
+            const auto y = get_finite_float(arguments,"viewport_y",0,1);
+            if (!x || !y || !only_keys(arguments,{"action","viewport_x","viewport_y","text"})) {
+                error = "Use normalized viewport_x and viewport_y";
+                return false;
+            }
+            command.viewport_pick = glm::vec2(*x,*y);
+        } else if (editor && *action == "record") {
+            const auto id = get_string(arguments,"uid");
+            if (!id || !only_keys(arguments,{"action","uid"}) || id->size()!=32 ||
+                id->find_first_not_of("0123456789abcdef") != std::string_view::npos) {
+                error = "Expected a Team UID";
+                return false;
+            }
+            std::copy(id->begin(),id->end(),command.secondary_text.begin());
+        } else if (note ? !only_keys(arguments,{"action","text"}) :
+                (arguments.size()!=1 || (editor ? *action!="board" && *action!="notes" :
+                                                     *action!="open" && *action!="close"))) {
+            error = "Unsupported Team action for this host";
+            return false;
+        }
+        if ((pick || note) && arguments.contains("text")) {
+            const auto text = get_string(arguments,"text");
+            if (!text || !copy_command_text(*text,command.secondary_text,error,"text")) return false;
+        }
+        command.type = McpCommandType::team_open;
+        return true;
+    }
+#endif
     if (name == "render.set_foliage_alpha") {
         const auto token_value = get_string(arguments, "mode");
         const auto mode = token_value ? parse_foliage_alpha_mode(*token_value) : std::nullopt;
@@ -5802,10 +5856,11 @@ McpServer::~McpServer() {
     stop();
 }
 
-void McpServer::start() {
+void McpServer::start(bool team_enabled) {
     if (thread_.joinable()) {
         return;
     }
+    team_enabled_ = team_enabled;
     running_.store(true, std::memory_order_release);
     thread_ = std::jthread(
         [this](const std::stop_token stop_token) {
@@ -5958,8 +6013,11 @@ void McpServer::run(const std::stop_token stop_token) noexcept {
                 continue;
             }
             if (method == "tools/list") {
+                auto tools = make_tools(profile_);
+                if (!team_enabled_) tools.erase(std::remove_if(tools.begin(),tools.end(),
+                    [](const Json& tool) { return tool.at("name") == "team.open"; }), tools.end());
                 if (!write_message(rpc_response(
-                        id, Json{{"tools", make_tools(profile_)}}))) {
+                        id, Json{{"tools", std::move(tools)}}))) {
                     break;
                 }
                 continue;
@@ -6008,7 +6066,7 @@ void McpServer::run(const std::stop_token stop_token) noexcept {
             }
             const std::string& tool_name =
                 name_iterator->get_ref<const std::string&>();
-            if (!is_known_tool(profile_, tool_name)) {
+            if ((!team_enabled_ && tool_name == "team.open") || !is_known_tool(profile_, tool_name)) {
                 if (!write_message(rpc_error(
                         id, -32602, "unknown tool"))) {
                     break;

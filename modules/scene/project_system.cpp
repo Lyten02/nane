@@ -3146,7 +3146,7 @@ bool bundle_project_runtime(
         Json specs = Json::object();
         for (const auto& id : plugins::active(packages)) {
             auto p = packages.at(id);
-            if (!p.value("standard", false)) continue;
+            if (!p.value("standard", false) || p.value("development", false)) continue;
             const auto src = plugins::standard_binary(exe_dir, id);
             const auto dst = plugins::standard_binary(destination, id);
             if (plugins::digest(src) != p.at("binary").get_ref<const std::string&>())

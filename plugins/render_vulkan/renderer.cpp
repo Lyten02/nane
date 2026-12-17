@@ -920,6 +920,12 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     mesh_shader_mode_ = context.mesh_shaders_enabled() ? mesh_shaders : MeshShaderMode::off;
     cluster_lod_enabled_ = cluster_lod;
     editor_output_enabled_ = enable_editor_output;
+    if (overlay_picking) {
+        VkFormatProperties ids{};
+        vkGetPhysicalDeviceFormatProperties(context.physical_device(),VK_FORMAT_R32_UINT,&ids);
+        constexpr auto required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+        overlay_picking = (ids.optimalTilingFeatures & required) == required;
+    }
     editor_scene_visible_ = true;
     main_scene_rect_ = {};
     main_ui_revision_ = 0;
@@ -1123,6 +1129,7 @@ void VulkanRenderer::shutdown() noexcept {
     editor_sun_visible_ = false;
     authored_scene_enabled_ = false;
     editor_output_enabled_ = false;
+    overlay_picking = false;
     clear_skinned_model_poses();
     destroy_skinning_resources();
 #endif
@@ -1213,7 +1220,7 @@ void VulkanRenderer::create_frame_contexts() {
                 scene_instance_capacity * sizeof(RuntimeGpuInstance);
             const std::uint64_t scene_upload_bytes =
                 scene_buffer_bytes + scene_instance_capacity * 2U * sizeof(std::uint32_t);
-            if (editor_output_enabled_) {
+            if (editor_output_enabled_ || overlay_picking) {
                 frame.pick_ids.create_render_target(*context_, pick_tile_size, pick_tile_size, VK_FORMAT_R32_UINT,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, VK_FILTER_NEAREST, "editor pick IDs");
@@ -1224,7 +1231,10 @@ void VulkanRenderer::create_frame_contexts() {
                     VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                     VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
                     "editor picked instance");
-                frame.selection_tags.create(*context_, (scene_instance_capacity + 1U) * sizeof(std::uint32_t),
+                // Picking specializes the shader to emit source indices. Binding 7
+                // still needs a valid descriptor, but only highlights read the tags.
+                const auto tags = editor_output_enabled_ ? scene_instance_capacity + 1U : 1U;
+                frame.selection_tags.create(*context_, tags * sizeof(std::uint32_t),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO,
                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
                     "editor selection tags");
@@ -3626,7 +3636,7 @@ void VulkanRenderer::set_editor_selection(
 }
 
 bool VulkanRenderer::request_viewport_pick(const ViewportPick& pick) noexcept {
-    if (pending_pick_ || !editor_output_enabled_ || !authored_scene_enabled_ || !editor_scene_visible_ ||
+    if (pending_pick_ || !(editor_output_enabled_ || overlay_picking) || !authored_scene_enabled_ || !editor_scene_visible_ ||
         mode_ != RunMode::scene || !(pick.uv.x >= 0 && pick.uv.x <= 1 && pick.uv.y >= 0 && pick.uv.y <= 1))
         return false;
     pending_pick_ = pick;
@@ -5967,7 +5977,7 @@ void VulkanRenderer::destroy_subsurface_descriptors() noexcept {
 #if NANE_EDITOR_ENABLED
 void VulkanRenderer::bind_selection_resources() noexcept {
     // Only during initial setup or after all uses of the old viewport have retired.
-    if (!editor_output_enabled_ || !authored_scene_enabled_) return;
+    if (!(editor_output_enabled_ || overlay_picking) || !authored_scene_enabled_) return;
     const auto& mask = editor_viewport_.selection_mask;
     const VkDescriptorImageInfo image{mask.sampler(), mask.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     for (auto& frame : frames_) {
@@ -5979,7 +5989,7 @@ void VulkanRenderer::bind_selection_resources() noexcept {
             VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = frame.scene_descriptor_set, .dstBinding = 8, .descriptorCount = 1,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image}};
-        vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        vkUpdateDescriptorSets(context_->device(), editor_output_enabled_ ? 2U : 1U, writes.data(), 0, nullptr);
     }
 }
 #endif
@@ -8543,7 +8553,7 @@ void VulkanRenderer::create_pipeline() {
     const VkDescriptorSetLayoutCreateInfo descriptor_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
 #if NANE_EDITOR_ENABLED
-        .bindingCount = editor_output_enabled_ ? static_cast<std::uint32_t>(bindings.size()) : 7U,
+        .bindingCount = editor_output_enabled_ ? static_cast<std::uint32_t>(bindings.size()) : (overlay_picking ? 8U : 7U),
 #else
         .bindingCount = 7U,
 #endif
@@ -10521,7 +10531,7 @@ void VulkanRenderer::create_pipeline() {
         };
 
 #if NANE_EDITOR_ENABLED
-    if (editor_output_enabled_ && authored_scene_enabled_) {
+    if ((editor_output_enabled_ || overlay_picking) && authored_scene_enabled_) {
         constexpr VkFormat mask_format = VK_FORMAT_R32_UINT;
         auto target = rendering_info;
         target.pColorAttachmentFormats = &mask_format;
@@ -10564,18 +10574,20 @@ void VulkanRenderer::create_pipeline() {
             mask.models->card = make_mask("selection_card.vert.spv", "selection_card.frag.spv", editor_model_depth_vertex_input, 2);
             mask.spom_models = make_mask("selection_spom.vert.spv", "selection_spom.frag.spv", editor_model_vertex_input, 3);
         };
-        make_geometry(selection_geometry_, VK_SAMPLE_COUNT_1_BIT);
-        for (std::size_t i = 0; i < msaa_samples.size(); ++i)
-            if (msaa_supported_sample_counts_ & msaa_samples[i])
-                make_geometry(selection_msaa_geometry_[i], msaa_samples[i]);
+        if (editor_output_enabled_) {
+            make_geometry(selection_geometry_, VK_SAMPLE_COUNT_1_BIT);
+            for (std::size_t i = 0; i < msaa_samples.size(); ++i)
+                if (msaa_supported_sample_counts_ & msaa_samples[i])
+                    make_geometry(selection_msaa_geometry_[i], msaa_samples[i]);
+            selection_outline_ = create_fullscreen_pipeline("selection_outline.frag.spv", color_format,
+                pipeline_layout_, hud_blend_attachment, VK_FORMAT_UNDEFINED, "editor selection outline");
+            selection_outline_->compile();
+        }
         // Resolve the nearest fragment, including overlapping transparent surfaces,
         // without changing scene depth or requiring per-sample ID readbacks.
         depth.depthWriteEnable = VK_TRUE;
         depth.depthCompareOp = VK_COMPARE_OP_GREATER;
         make_geometry(pick_geometry_, VK_SAMPLE_COUNT_1_BIT);
-        selection_outline_ = create_fullscreen_pipeline("selection_outline.frag.spv", color_format,
-            pipeline_layout_, hud_blend_attachment, VK_FORMAT_UNDEFINED, "editor selection outline");
-        selection_outline_->compile();
     }
 #endif
 
@@ -14271,6 +14283,26 @@ void VulkanRenderer::record_frame_output(
         vkCmdSetViewport(command_buffer, 0U, 1U, &ui_viewport);
         vkCmdSetScissor(command_buffer, 0U, 1U, &ui_scissor);
         draw_ui(editor_draw_data, command_buffer, reuse_panels ? &redraw : nullptr);
+        vkCmdEndRendering(command_buffer);
+    } else if (editor_draw_data && draw_ui) {
+        // Overlay the final game image after HUD and AA. Both game output
+        // paths finish in COLOR_ATTACHMENT_OPTIMAL, before capture/present.
+        constexpr auto output = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        transition_image(command_buffer,swapchain_.images()[image_index],VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            output,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,output,
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        const VkRenderingAttachmentInfo color{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = swapchain_.image_view(image_index),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        const VkRenderingInfo rendering{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0,0},swapchain_.extent()}, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &color};
+        vkCmdBeginRendering(command_buffer,&rendering);
+        draw_ui(editor_draw_data,command_buffer,nullptr);
         vkCmdEndRendering(command_buffer);
     }
 #endif

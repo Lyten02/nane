@@ -23,6 +23,7 @@ void fields(EditorWorkspace& w, Visit visit) {
     visit("MaterialEditor", w.panels.material);
     visit("AudioInput", w.panels.audio_input);
     visit("WhiteBox", w.panels.white_box);
+    visit("Team", w.panels.team);
     visit("Skeleton", w.skeleton);
     visit("Splines", w.splines);
     visit("NavigationOverlay", w.navigation);

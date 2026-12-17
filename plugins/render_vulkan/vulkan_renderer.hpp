@@ -66,6 +66,7 @@ namespace nane {
 
 class VulkanRenderer final {
 public:
+    bool overlay_picking = false;
     void (*draw_ui)(ImDrawData*, VkCommandBuffer, const VkRect2D*) = nullptr;
     void set_editor_ui_region(VkRect2D rect, bool visible) noexcept {
         if (visible && !editor_scene_visible_) invalidate_temporal_history();

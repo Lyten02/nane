@@ -16,8 +16,8 @@ The Linux x86-64 ZIP also includes `bin/nane_headless`. It runs a project's simu
 
 Keep `libnane_engine.so` beside the executable. Projects with native game code need a Linux game module built against the matching SDK.
 
-The Windows x64 engine ships with nine [standard plugins](docs/PROJECT_PLUGINS.md#standard-plugins).
-New projects start with Jolt, Weather, Clouds, Rain, Snow, Storm, Vegetation, Scatter and Landscape enabled.
+The Windows x64 engine ships with ten [standard plugins](docs/PROJECT_PLUGINS.md#standard-plugins).
+New projects start with Jolt, Weather, Clouds, Rain, Snow, Storm, Vegetation, Scatter, Landscape and [Team](docs/TEAM.md) enabled.
 Use **File → Project plugins** to disable individual services or the full set. Reopen the project to apply changes.
 For a source build without them, set `NANE_STANDARD_PLUGINS=OFF`.
 
@@ -68,6 +68,7 @@ Only Ship stages the full runtime in a separate standalone output folder.
 | Manage project plugins on Windows | [Project plugins](docs/PROJECT_PLUGINS.md) · [MCP](docs/MCP.md#project-plugins) |
 | Write a game module or configure engine services | [Gameplay SDK](docs/ENGINE_GAMEPLAY_API.md) · [Modules](docs/ENGINE_MODULES.md) |
 | Author materials, emissive surfaces, streams and LOD transitions | [Materials](docs/MATERIALS.md) · [Emission](docs/MATERIAL_EMISSION.md) · [Geometry LOD](docs/GEOMETRY_LOD.md) |
+| Read a Team UID, annotate an object or track a task | [Team board, notes and Canvas](docs/TEAM.md) |
 | Inspect or control an editor or game from an agent | [MCP](docs/MCP.md) · [Agent contract](AGENTS.md) |
 | Find the application icons and proposed interface colors | [Brand assets](branding/README.md) |
 

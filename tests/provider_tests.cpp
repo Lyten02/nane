@@ -94,7 +94,7 @@ void test_standard(FramePluginServices& frame, const std::set<std::string>& expe
             } else if (id == "scatter") {
                 require(has("nane.vegetation.scatter"));
             } else {
-                const auto service = (id == "weather" || id == "vegetation" || id == "landscape"
+                const auto service = (id == "weather" || id == "vegetation" || id == "landscape" || id == "team"
                                       ? "nane." : "nane.weather.") + id;
                 require(has(service.c_str()));
             }
@@ -105,6 +105,18 @@ void test_standard(FramePluginServices& frame, const std::set<std::string>& expe
     const auto select = [&](const Json& prefs) {
         write_json(project.root / lock_name, Json{{"format", 1}, {"packages", Json::object()}, {"standard", prefs}});
     };
+    if (expected.contains("team")) {
+        require(packages.at("team").value("development", false));
+        const auto output = project.root / "ship";
+        fs::create_directory(output);
+        ship(project.root, output, bin);
+        require(!resolve(read_project(output), bin).at("team").at("enabled").get<bool>());
+        select({{"team", false}});
+        ProjectPluginHost disabled;
+        disabled.load(project.root, frame, true);
+        const auto services = disabled.services();
+        require(!services.find || !services.find(services.context, "nane.team", 1, 1));
+    }
     select({{"weather", false}, {"vegetation", false}});
     {
         ProjectPluginHost host;

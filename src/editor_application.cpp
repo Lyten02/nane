@@ -743,7 +743,11 @@ int EditorApplication::run(const int argc, char** argv) {
     ui_.load_workspace(!explicit_size, options_.mcp_stdio);
     if (share_editor) ui_.start_agent_host();
     if (options_.mcp_stdio) {
+#ifdef NANE_TEAM_UI
+        mcp_server_.start(ui_.team_ui.enabled());
+#else
         mcp_server_.start();
+#endif
     }
     main_loop(*plugins_);
     shutdown();
@@ -917,6 +921,9 @@ void EditorApplication::initialize(const CliOptions& options) {
     }
 #endif
     ui_.project_services = plugins_->services();
+#ifdef NANE_TEAM_UI
+    ui_.team_ui.bind(ui_.project_services,ui_.plugin_context.root);
+#endif
     renderer_.bind_project_services(ui_.project_services);
     reset_scene_weather();
     camera_ = scene_startup_camera(scene_, options.camera_z_explicit
@@ -4135,6 +4142,20 @@ void EditorApplication::execute_mcp_command(
         });
         return;
     }
+    case McpCommandType::team_open:
+#ifdef NANE_TEAM_UI
+        if (ui_.team_ui.enabled()) {
+            const std::string_view action(command.text.data());
+            ui_.team_ui.seed = command.secondary_text.data();
+            ui_.show_team(action == "record" ? team::Action::record : action == "board" ? team::Action::board :
+                          action == "notes" ? team::Action::notes : action == "canvas" ? team::Action::canvas :
+                          team::Action::annotate);
+            succeed("Team action queued",Json{{"action",action}});
+            return;
+        }
+#endif
+        fail("Team is not enabled in this project");
+        return;
 #ifdef _WIN32
     case McpCommandType::project_plugins:
         try {

@@ -23,7 +23,7 @@ For a simulation-only build, enable gameplay and set `NANE_RENDER_PROVIDER=OFF`.
 Windows x64 projects select [native DLLs](PROJECT_PLUGINS.md) independently of the build-time options.
 The core owns serialized scene data, editor controls, asset formats, GPU resources, draw submission,
 Vulkan passes and shaders including mesh shaders. Service implementations live in the
-[plugins directory](../plugins). The nine [standard providers](PROJECT_PLUGINS.md#standard-plugins)
+[plugins directory](../plugins). The [standard providers](PROJECT_PLUGINS.md#standard-plugins)
 are enabled by default. Set `NANE_STANDARD_PLUGINS=OFF` to omit them all at build time.
 A project with no active packages starts without loading any service DLLs.
 
@@ -33,6 +33,7 @@ A project with no active packages starts without loading any service DLLs.
 | Weather | Weather advances time and blends settings. Clouds, Rain and Snow are independent channels. Storm depends on Clouds. | Fixed lighting, ocean rendering, saved settings and surface geometry remain. The day cycle stops and absent atmospheric effects are inactive. The host handles GPU effects and audio output. |
 | Vegetation | Vegetation supplies wind and animation parameters. Scatter depends on Vegetation and computes transforms for seeded layers and patches. | Existing meshes, asset and preset formats, masks and draw paths remain. Procedural layers keep their data and produce no new instances without Scatter. |
 | Landscape | Landscape generates mountain heights, overview colors and detail texture. | Cooked landscapes, heightfield collision, PNG import, asset cooking and the Landscape panel remain. |
+| Development | [Team](TEAM.md) provides a project board, annotations and Canvas assets. | Existing records and images stay in the project. Editing and gameplay work independently of Team. |
 
 For command-line generation use `nane_open_level --plugins <project> --assets <project>/assets --name <level>`
 with Landscape enabled. Omit `--plugins` to use the engine defaults. Generated content

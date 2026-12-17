@@ -27,6 +27,7 @@ struct EditorPanels {
     bool material = false;
     bool audio_input = true;
     bool white_box = false;
+    bool team = false;
 
     bool operator==(const EditorPanels&) const = default;
 };

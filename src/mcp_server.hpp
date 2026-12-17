@@ -24,7 +24,7 @@ public:
     McpServer(const McpServer&) = delete;
     McpServer& operator=(const McpServer&) = delete;
 
-    void start();
+    void start(bool team_enabled = false);
     void stop() noexcept;
 
     [[nodiscard]] bool running() const noexcept {
@@ -36,6 +36,7 @@ private:
 
     std::reference_wrapper<McpControlPlane> control_;
     McpServerProfile profile_ = McpServerProfile::runtime;
+    bool team_enabled_{};
     std::jthread thread_{};
     std::atomic<bool> running_{false};
 };

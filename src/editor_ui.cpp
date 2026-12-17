@@ -1,4 +1,7 @@
 #include "editor_ui.hpp"
+#ifdef NANE_TEAM_UI
+#include "drop.hpp"
+#endif
 #include "editor_thumbnails.hpp"
 #include "material_spom_json.hpp"
 #include "editor_agents.hpp"
@@ -635,7 +638,7 @@ namespace {
         camera_far);
 }
 
-#ifdef NANE_EDITOR_WHITEBOX
+#if defined(NANE_EDITOR_WHITEBOX) || defined(NANE_TEAM_UI)
 struct EditorViewportRay {
     glm::vec3 origin{};
     glm::vec3 direction{};
@@ -1919,6 +1922,9 @@ void EditorUi::shutdown() noexcept {
     }
     static_cast<void>(renderer_->wait_idle());
     unregister_scene_texture();
+#ifdef NANE_TEAM_UI
+    team_ui.shutdown();
+#endif
     shutdown_render_gui();
     ui_kit_.shutdown();
     if (ImGui::GetCurrentContext() != nullptr) {
@@ -2613,6 +2619,32 @@ void EditorUi::begin_frame(
     } else {
         build_workspace(scene, renderer, camera, performance, now);
     }
+#ifdef NANE_TEAM_UI
+    if (team_ui.enabled()) {
+        if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F2,false))
+            show_team(io.KeyShift ? team::Action::board : team::Action::annotate);
+        if (workspace_.panels.team || team_ui.dialog || team_ui.action != team::Action::none) {
+            team::Frame frame;
+            frame.open = workspace_.panels.team || team_ui.action == team::Action::record;
+            frame.current_folder = asset_browser_.current_directory_display().data();
+            frame.editable = play_state_ == EditorPlayState::edit && !sequencer_preview_active();
+            frame.scene = has_visible_scene() ? scene_texture_ : 0;
+            const auto placement = placement_pick_.node == selected_node_ ? placement_pick_.placement : 0;
+            const bool placing = team_ui.action == team::Action::center_asset ||
+                                 team_ui.action == team::Action::place_asset ||
+                                 team_ui.action == team::Action::place_canvas;
+            team_ui.draw(frame, gui_, renderer, scene, camera, scene_path_,
+                         placing ? ScenePick{} : ScenePick{selected_node_, placement});
+            workspace_.panels.team = frame.open;
+            if (frame.assets_changed && asset_browser_.refresh(asset_error_)) {
+                thumbnails_dirty_ = true;
+                selected_asset_.reset();
+            }
+            if (const auto hit = std::exchange(team_ui.picked,{}); hit.node)
+                static_cast<void>(select_node(scene,hit.node,hit.placement));
+        }
+    }
+#endif
     process_file_commands(scene, renderer, camera);
     apply_deferred_scene_commands(scene);
 }
@@ -2771,6 +2803,9 @@ void EditorUi::initialize_render_gui(Renderer& renderer) {
 void EditorUi::shutdown_render_gui() noexcept {
     set_game_mouse_capture(nullptr);
     thumbnail_atlas_.destroy(true);
+#ifdef NANE_TEAM_UI
+    team_ui.image.reset();
+#endif
     thumbnails_dirty_ = true;
     thumbnail_mask_ = 0;
     gui_.shutdown();
@@ -3178,6 +3213,17 @@ void EditorUi::build_main_menu(
         }
         ImGui::EndMenu();
     }
+#ifdef NANE_TEAM_UI
+    if (team_ui.enabled() && ImGui::BeginMenu("Team")) {
+        if (ImGui::MenuItem("Task board","Shift+F2")) show_team(team::Action::board);
+        if (ImGui::MenuItem("Notes")) show_team(team::Action::notes);
+        if (ImGui::MenuItem("Annotate selection","F2")) show_team(team::Action::annotate);
+        if (ImGui::MenuItem("Canvas assets")) show_team(team::Action::canvas_list);
+        if (ImGui::MenuItem("New Canvas from view")) show_team(team::Action::canvas);
+        ImGui::MenuItem("Show Canvas markers", nullptr, &team_ui.show_markers);
+        ImGui::EndMenu();
+    }
+#endif
     if (ImGui::BeginMenu("Window")) {
         ImGui::MenuItem("Participants", nullptr, &workspace_.panels.participants);
         if (renderer.weather().available())
@@ -3471,6 +3517,10 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
                         play_state_ == EditorPlayState::edit)) {
                     pending_duplicate_ = row.id;
                 }
+#ifdef NANE_TEAM_UI
+                if (team_ui.enabled() && ImGui::MenuItem("Add note","F2") && select_node(scene,row.id))
+                    show_team(team::Action::annotate);
+#endif
                 if (ImGui::MenuItem("Focus", "F")) {
                     static_cast<void>(select_node(scene, row.id));
                     focus_selection_requested_ = true;
@@ -3490,6 +3540,12 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
             ImGui::PopID();
         }
     }
+#ifdef NANE_TEAM_UI
+    if (team_ui.enabled() && play_state_ == EditorPlayState::edit) {
+        team_ui.set_scene(scene_path_);
+        team_ui.hierarchy(hierarchy_filter_.data());
+    }
+#endif
     if (delete_popup_requested_) {
         ImGui::OpenPopup("Delete subtree?");
         delete_popup_requested_ = false;
@@ -3654,6 +3710,15 @@ void EditorUi::build_inspector(
         node_icon(node.kind),
         node.name.c_str(),
         to_string(node.kind).data());
+#ifdef NANE_TEAM_UI
+    if (team_ui.enabled()) {
+        if (ImGui::SmallButton("+ Note  F2")) show_team(team::Action::annotate);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Notes")) show_team(team::Action::selection_notes);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+ Canvas")) show_team(team::Action::canvas);
+    }
+#endif
 
     if (preview_locked) {
         ui_kit_.badge("SEQUENCER PREVIEW ACTIVE", EditorTone::warning);
@@ -7605,7 +7670,16 @@ void EditorUi::draw_viewport_content(
         }
     }
 #endif
-    if (viewport_clicked && editable && !placing_piece && !gizmo_over && !gizmo_using &&
+    bool canvas_hit = false;
+#ifdef NANE_TEAM_UI
+    if (editable && team_ui.enabled() && team_ui.show_markers && !placing_piece && !sequencer_preview_active()) {
+        team_ui.set_scene(scene_path_);
+        canvas_hit = team_ui.draw_pins(projection * view, image_minimum, image_maximum,
+                                       viewport_hovered_now && !gizmo_using && !ImGui::GetDragDropPayload());
+        if (canvas_hit) viewport_hovered_ = false;
+    }
+#endif
+    if (viewport_clicked && !canvas_hit && editable && !placing_piece && !gizmo_over && !gizmo_using &&
         image_width > 1.F && image_height > 1.F) {
         const auto current = scene.node(selected_node_);
         const bool within = io.KeyAlt && current && (current->get().planting || current->get().vegetation);
@@ -7615,6 +7689,28 @@ void EditorUi::draw_viewport_content(
                                                 within ? selected_node_ : SceneNodeId{}));
     }
     if (ImGui::BeginDragDropTarget()) {
+#ifdef NANE_TEAM_UI
+        if (team_ui.enabled() && editable && !sequencer_preview_active()) {
+            const auto drop = team::accept_canvas_drop(team_ui.canvas_path, team_ui.seed);
+            if (drop != team::Action::none) {
+                if (const auto ray = viewport_ray(io.MousePos, image_minimum, image_maximum, camera, viewport_fov)) {
+                    // Resolve the surface only on delivery. Empty scenes use the ground plane.
+                    CollisionWorld world;
+                    world.rebuild_from_scene(scene, {}, {&renderer, [](const void* context, SceneNodeId id) noexcept {
+                        return static_cast<const Renderer*>(context)->editor_node_bounds(id);
+                    }}, {&renderer, [](const void* context, std::string_view path) noexcept {
+                        return static_cast<const Renderer*>(context)->editor_model_collision(path);
+                    }});
+                    const auto hit = world.raycast(ray->origin, ray->direction, camera_far);
+                    const float t = std::abs(ray->direction.y) > .0001F ? -ray->origin.y / ray->direction.y : -1.F;
+                    const auto point = hit ? hit->point :
+                        ray->origin + (t > 0 && t < camera_far ? t : 10.F) * ray->direction;
+                    team_ui.drop_point = {point.x, point.y, point.z};
+                    team_ui.show(drop);
+                }
+            }
+        }
+#endif
         if (const ImGuiPayload* payload =
                 ImGui::AcceptDragDropPayload(
                     "NANE_ASSET_PATH");
@@ -7799,6 +7895,12 @@ void EditorUi::build_assets(
         ImGui::End();
         return;
     }
+#ifdef NANE_TEAM_UI
+    if (team_ui.enabled()) {
+        if (ImGui::Button("Canvas assets")) show_team(team::Action::canvas_list);
+        ImGui::SameLine();
+    }
+#endif
     if (ui_kit_.icon_button(
             "AssetsUp",
             EditorIcon::folder,
@@ -7816,6 +7918,9 @@ void EditorUi::build_assets(
         if (asset_browser_.refresh(asset_error_)) {
             thumbnails_dirty_ = true;
             selected_asset_.reset();
+#ifdef NANE_TEAM_UI
+            if (team_ui.enabled()) team_ui.show(team::Action::refresh_assets);
+#endif
         }
     }
     ImGui::SameLine();
@@ -7849,10 +7954,17 @@ void EditorUi::build_assets(
                     : "Asset import is available only in Edit mode.")));
     }
     ImGui::SameLine();
+    bool selected_canvas = false;
+#ifdef NANE_TEAM_UI
+    selected_canvas = team_ui.enabled() && selected_asset_ &&
+                      selected_asset_->kind != AssetEntryKind::directory &&
+                      selected_asset_->relative_display.ends_with(".nanecanvas");
+#endif
     const bool can_add_selected_model =
         play_state_ == EditorPlayState::edit &&
         selected_asset_.has_value() &&
-        (selected_asset_->kind == AssetEntryKind::model ||
+        ((selected_canvas && !sequencer_preview_active()) ||
+         selected_asset_->kind == AssetEntryKind::model ||
          selected_asset_->kind == AssetEntryKind::prefab ||
          selected_asset_->kind == AssetEntryKind::audio ||
          selected_asset_->kind == AssetEntryKind::sound_cue);
@@ -7862,11 +7974,16 @@ void EditorUi::build_assets(
             "Add to Scene",
             EditorButtonStyle::primary,
             can_add_selected_model)) {
-        static_cast<void>(add_model_asset_to_scene(
-            scene,
-            renderer,
-            selected_asset_->relative_display,
-            selected_asset_->display_name));
+#ifdef NANE_TEAM_UI
+        if (selected_canvas) {
+            team_ui.canvas_path = selected_asset_->relative_display;
+            team_ui.show(team::Action::center_asset);
+        } else
+#endif
+        {
+            static_cast<void>(add_model_asset_to_scene(
+                scene, renderer, selected_asset_->relative_display, selected_asset_->display_name));
+        }
     }
     if (!can_add_selected_model &&
         ImGui::IsItemHovered(
@@ -8018,8 +8135,19 @@ void EditorUi::build_assets(
             const ImVec2 uv(static_cast<float>(slot % thumbnails::columns) * step,
                             static_cast<float>(slot / thumbnails::columns) * step);
             const char* label = entry.display_name.c_str();
+#ifdef NANE_TEAM_UI
+            const bool canvas = team_ui.enabled() && entry.kind != AssetEntryKind::directory &&
+                                entry.relative_display.ends_with(".nanecanvas");
+#else
+            constexpr bool canvas = false;
+#endif
             char caption[256];
-            if (workspace_.asset_grid && entry.kind != AssetEntryKind::directory) {
+            if (canvas && workspace_.asset_grid && entry.display_name.size() < sizeof(caption)) {
+                const auto length = entry.display_name.size() - std::string_view(".nanecanvas").size();
+                entry.display_name.copy(caption, length);
+                caption[length] = '\0';
+                label = caption;
+            } else if (workspace_.asset_grid && entry.kind != AssetEntryKind::directory) {
                 for (const std::string_view suffix : {".naneasset.json", ".nanematerial.json", ".naneprefab.json"}) {
                     if (!entry.display_name.ends_with(suffix)) continue;
                     const auto length = entry.display_name.size() - suffix.size();
@@ -8034,9 +8162,9 @@ void EditorUi::build_assets(
             const EditorAssetRowResult row_result =
                 ui_kit_.asset_row(
                     "Asset",
-                    asset_icon(entry.kind),
+                    canvas ? EditorIcon::camera : asset_icon(entry.kind),
                     label,
-                    asset_kind_name(entry.kind),
+                    canvas ? "Canvas" : asset_kind_name(entry.kind),
                     selected_asset_ &&
                         selected_asset_->relative_path ==
                             entry.relative_path,
@@ -8044,6 +8172,12 @@ void EditorUi::build_assets(
                     preview ? thumbnail_atlas_.imgui_id() : ImTextureID{}, uv, ImVec2(uv.x + step, uv.y + step));
             if (row_result.activated) {
                 selected_asset_ = entry;
+#ifdef NANE_TEAM_UI
+                if (canvas && row_result.double_clicked) {
+                    team_ui.canvas_path = entry.relative_display;
+                    show_team(team::Action::open_asset);
+                }
+#endif
                 if (row_result.double_clicked &&
                     entry.kind == AssetEntryKind::directory) {
                     pending_asset_directory_ =
@@ -8085,8 +8219,12 @@ void EditorUi::build_assets(
                 }
             }
             if (ImGui::BeginDragDropSource()) {
+                const char* payload = "NANE_ASSET_PATH";
+#ifdef NANE_TEAM_UI
+                if (canvas) payload = team::asset_payload;
+#endif
                 ImGui::SetDragDropPayload(
-                    "NANE_ASSET_PATH",
+                    payload,
                     entry.relative_display.c_str(),
                     entry.relative_display.size() + 1U);
                 ImGui::TextUnformatted(
@@ -8094,6 +8232,32 @@ void EditorUi::build_assets(
                 ImGui::EndDragDropSource();
             }
             if (ImGui::BeginPopupContextItem()) {
+#ifdef NANE_TEAM_UI
+                if (team_ui.enabled() && entry.kind == AssetEntryKind::directory && ImGui::MenuItem("Create Canvas...")) {
+                    team_ui.canvas_path = entry.relative_display;
+                    team_ui.show(team::Action::new_asset);
+                }
+                if (canvas) {
+                    if (ImGui::MenuItem("Open Canvas")) {
+                        team_ui.canvas_path = entry.relative_display;
+                        show_team(team::Action::open_asset);
+                    }
+                    if (ImGui::MenuItem("Add to Scene", nullptr, false,
+                            play_state_ == EditorPlayState::edit && !sequencer_preview_active())) {
+                        team_ui.canvas_path = entry.relative_display;
+                        team_ui.show(team::Action::center_asset);
+                    }
+                    if (ImGui::MenuItem("Delete Canvas...")) {
+                        team_ui.canvas_path = entry.relative_display;
+                        team_ui.show(team::Action::delete_asset);
+                    }
+                    ImGui::Separator();
+                }
+                if (team_ui.enabled() && entry.kind != AssetEntryKind::directory && ImGui::MenuItem("Add asset note")) {
+                    team_ui.asset = entry.relative_display;
+                    show_team(team::Action::asset);
+                }
+#endif
                 if (entry.kind == AssetEntryKind::material &&
                     ImGui::MenuItem("Open in Material Editor")) {
                     open_material_editor(entry.relative_path);
@@ -8138,6 +8302,16 @@ void EditorUi::build_assets(
             ImGui::PopID();
         }
     }
+#ifdef NANE_TEAM_UI
+    if (team_ui.enabled() && ImGui::BeginPopupContextWindow("AssetFolder",
+            ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
+        if (ImGui::MenuItem("Create Canvas...")) {
+            team_ui.canvas_path = path_to_utf8(asset_browser_.current_directory());
+            team_ui.show(team::Action::new_asset);
+        }
+        ImGui::EndPopup();
+    }
+#endif
     if (external_drop_ != nullptr && external_drop_->hover) {
         ImGui::GetWindowDrawList()->AddRect(
             external_drop_->minimum,
@@ -8187,7 +8361,7 @@ void EditorUi::build_assets(
     ImGui::SameLine();
     if (selected_asset_) {
         ui_kit_.badge(
-            asset_kind_name(selected_asset_->kind),
+            selected_canvas ? "Canvas" : asset_kind_name(selected_asset_->kind),
             EditorTone::info);
         ImGui::SameLine();
         ImGui::Text(

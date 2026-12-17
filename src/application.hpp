@@ -4,6 +4,9 @@
 #include "audio_engine.hpp"
 #include "cli_options.hpp"
 #include "fly_camera.hpp"
+#ifdef NANE_TEAM_UI
+#include "dev.hpp"
+#endif
 #include "game_module_loader.hpp"
 #include "gameplay_session.hpp"
 #include "input_actions.hpp"
@@ -74,6 +77,10 @@ private:
     std::unique_ptr<SDL_Window, SdlWindowDeleter> window_{};
     std::unique_ptr<FramePlugins> plugins_;
     Renderer renderer_{};
+#ifdef NANE_TEAM_UI
+    team::Dev team_;
+    void toggle_team();
+#endif
     SublevelStreaming sublevels_{};
     SceneDocument scene_{};
     std::vector<SceneGpuInstance> scene_instances_{};

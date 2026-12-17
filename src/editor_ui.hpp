@@ -11,6 +11,9 @@
 #include "performance_metrics.hpp"
 #ifdef _WIN32
 #include "plugin_panel.hpp"
+#ifdef NANE_TEAM_UI
+#include "host.hpp"
+#endif
 #endif
 #include "prefab_io.hpp"
 #include "scene_document.hpp"
@@ -116,6 +119,13 @@ class EditorUi final {
 public:
     EditorUi();
     NaneServices project_services{};
+#ifdef NANE_TEAM_UI
+    team::Host team_ui;
+    void show_team(team::Action action) noexcept {
+        workspace_.panels.team = true;
+        team_ui.show(action);
+    }
+#endif
 #ifdef _WIN32
     plugins::Panel plugin_panel;
     plugins::Context plugin_context;

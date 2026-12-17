@@ -58,6 +58,10 @@ bool RenderGui::supports_platform_viewports(const Renderer& renderer) noexcept {
     return queues.graphics == queues.present;
 }
 
+void RenderGui::request_pixel_picking(Renderer& renderer) noexcept {
+    renderer.state_->renderer.overlay_picking = true;
+}
+
 void RenderGui::initialize(Renderer& renderer, bool platform_viewports) {
     auto& device = renderer.state_->device;
     state_->renderer = renderer.state_.get();

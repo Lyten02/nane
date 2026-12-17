@@ -7,9 +7,14 @@
 namespace nane {
 namespace {
 
+[[nodiscard]] std::string display_path(const std::filesystem::path& path) {
+    const auto text = path.generic_u8string();
+    return {reinterpret_cast<const char*>(text.data()), text.size()};
+}
+
 [[nodiscard]] std::string lowercase_extension(
     const std::filesystem::path& path) {
-    std::string extension = path.extension().string();
+    std::string extension = display_path(path.extension());
     std::transform(
         extension.begin(),
         extension.end(),
@@ -22,7 +27,7 @@ namespace {
 
 [[nodiscard]] std::string lowercase_filename(
     const std::filesystem::path& path) {
-    std::string filename = path.filename().string();
+    std::string filename = display_path(path.filename());
     std::transform(
         filename.begin(),
         filename.end(),
@@ -111,7 +116,7 @@ bool AssetBrowser::navigate_to(
     current_directory_display_ =
         current_directory_.empty()
         ? "/"
-        : current_directory_.generic_string();
+        : display_path(current_directory_);
     entries_ = std::move(refreshed);
     truncated_ = next_truncated;
     high_water_mark_ = std::max(high_water_mark_, entries_.size());
@@ -192,9 +197,9 @@ bool AssetBrowser::enumerate_directory(
                     output.push_back(AssetEntry{
                         .relative_path = relative,
                         .relative_display =
-                            relative.generic_string(),
+                            display_path(relative),
                         .display_name =
-                            entry.path().filename().string(),
+                            display_path(entry.path().filename()),
                         .kind = kind,
                         .size = size,
                     });

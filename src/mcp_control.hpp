@@ -117,6 +117,7 @@ enum class McpCommandType : std::uint8_t {
     engine_request_quit,
     engine_commit_quit,
     editor_place_white_box,
+    team_open,
 };
 
 enum class McpInputKey : std::uint8_t {
