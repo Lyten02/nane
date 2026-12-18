@@ -1684,6 +1684,16 @@ CookedModelLoadResult load_cooked_model_asset(
     const std::filesystem::path& asset_root,
     const std::filesystem::path& model_metadata_relative_path,
     const CookedModelLoadOptions& options) {
+    std::vector<std::uint8_t> morphs;
+    return load_model_with_morphs(asset_root, model_metadata_relative_path, options, morphs);
+}
+
+CookedModelLoadResult load_model_with_morphs(
+    const std::filesystem::path& asset_root,
+    const std::filesystem::path& model_metadata_relative_path,
+    const CookedModelLoadOptions& options,
+    std::vector<std::uint8_t>& morphs) {
+    morphs.clear();
     std::filesystem::path canonical_root;
     if (auto error = validate_asset_root(
             asset_root, canonical_root)) {
@@ -2169,6 +2179,57 @@ CookedModelLoadResult load_cooked_model_asset(
                 skel_file.absolute);
         }
         asset.skeleton_relative_path = skel_file.relative;
+    }
+
+    if (const auto it = metadata.find("morphs"); it != metadata.end()) {
+        // Targets are indexed in authoring order. An independently remeshed LOD
+        // would need its own correspondence table.
+        if (!it->is_string() || !asset.is_skinned() || asset.generate_lods ||
+            !asset.lods.empty() || !asset.impostors.empty()) {
+            return fail(CookedModelLoadErrorCode::invalid_mesh,
+                "Morph targets require a skinned model with fixed topology.", model_diag_path);
+        }
+        const auto& ref = it->get_ref<const std::string&>();
+        if (ref.empty() || ref.size() > options.maximum_reference_bytes ||
+            path_escapes_root(std::filesystem::path(ref))) {
+            return fail(CookedModelLoadErrorCode::invalid_path, "Invalid morph reference.", model_diag_path);
+        }
+        std::filesystem::path relative, diagnostic;
+        if (auto error = read_asset_bytes_pak_or_disk(canonical_root, asset_directory / ref,
+                std::min<std::uintmax_t>(options.maximum_mesh_file_bytes, 96ULL << 20U),
+                ".nanemorph", true, "morph targets", morphs, relative, diagnostic)) {
+            return CookedModelLoadResult(std::move(*error));
+        }
+        // NMR1, affected vertex prefix, target count, first scalar palette slot.
+        // Each scalar is the X translation of an independent identity-bind root.
+        BinaryCursor cursor(std::as_bytes(std::span{morphs}));
+        std::uint32_t magic{}, vertices{}, count{}, first{};
+        const auto slots = asset.skeleton.bones.size();
+        if (!cursor.read_u32(magic) || magic != 0x31524d4eU ||
+            !cursor.read_u32(vertices) || !vertices || vertices > asset.vertices.size() ||
+            !cursor.read_u32(count) || !count || !cursor.read_u32(first) ||
+            first >= slots || count > slots - first ||
+            morphs.size() != 16ULL + 12ULL * vertices * count) {
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid morph dimensions.", diagnostic);
+        }
+        for (std::size_t i = first; i < first + count; ++i) {
+            const auto& bone = asset.skeleton.bones[i];
+            if (bone.parent_index != -1 || !bone.name.starts_with("morph:") ||
+                bone.local_bind_translation != glm::vec3(0) ||
+                bone.inverse_bind_matrix != glm::mat4(1)) {
+                return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid morph control.", diagnostic);
+            }
+        }
+        for (const auto& skin : asset.skin_vertices) {
+            for (std::size_t i = 0; i < skin.weights.size(); ++i) {
+                if (skin.weights[i] > 0 && skin.joints[i] >= first && skin.joints[i] < first + count)
+                    return fail(CookedModelLoadErrorCode::invalid_mesh, "Morph controls cannot skin vertices.", diagnostic);
+            }
+        }
+        for (std::size_t i = 17; i < morphs.size(); i += 2) {
+            if ((morphs[i] & 0x7cU) == 0x7cU)
+                return fail(CookedModelLoadErrorCode::invalid_mesh, "Non-finite morph delta.", diagnostic);
+        }
     }
 
     if (const auto anims_it = metadata.find("animations"); anims_it != metadata.end()) {

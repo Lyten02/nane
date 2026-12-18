@@ -619,7 +619,7 @@ template <typename Fn>
                 return false;
             }
             copy_runtime_file(entry.path(), target / rel);
-        } else if (ext == ".naneskin" || ext == ".naneanim") {
+        } else if (ext == ".naneskin" || ext == ".naneanim" || ext == ".nanemorph") {
             copy_runtime_file(entry.path(), target / rel);
         } else if (ext == ".nanemesh") {
             disk_meshes.push_back(DiskMeshEntry{

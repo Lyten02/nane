@@ -43,6 +43,7 @@ struct PreparedModel {
     ClusterLodForest clusters;
     PreparedMeshlets meshlets;
     std::size_t upload_bytes = 0;
+    std::vector<std::uint8_t> morphs{};
 };
 // Resident paths are an owned snapshot at the queue boundary.
 [[nodiscard]] PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,

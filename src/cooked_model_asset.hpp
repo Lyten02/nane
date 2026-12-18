@@ -281,6 +281,12 @@ struct CookedModelLoadOptions {
     const std::filesystem::path& model_metadata_relative_path,
     const CookedModelLoadOptions& options = {});
 
+[[nodiscard]] CookedModelLoadResult load_model_with_morphs(
+    const std::filesystem::path& asset_root,
+    const std::filesystem::path& model_metadata_relative_path,
+    const CookedModelLoadOptions& options,
+    std::vector<std::uint8_t>& morphs);
+
 // Emit the compact v2 record for up to four levels, or v3 for an extended chain.
 [[nodiscard]] bool serialize_prebaked_nanemesh(
     const CookedModelAsset& model,

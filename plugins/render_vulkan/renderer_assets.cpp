@@ -250,6 +250,7 @@ void VulkanRenderer::preload_editor_models_batch(
                     staging_ok = false;
                 } else {
                     add_aligned_stage(model.skin_vertices.size() * sizeof(CookedSkinVertex));
+                    add_aligned_stage(entry.morphs.size());
                 }
             }
 

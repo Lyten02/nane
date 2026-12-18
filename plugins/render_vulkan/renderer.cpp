@@ -1859,8 +1859,9 @@ struct SkinPushConstants {
     std::uint32_t bone_offset = 0U;
     std::uint32_t bone_count = 0U;
     std::uint32_t flags = 0U;
+    std::uint32_t morph_offset_words = 0U;
 };
-static_assert(sizeof(SkinPushConstants) == 24U);
+static_assert(sizeof(SkinPushConstants) == 28U);
 
 [[nodiscard]] VkPipelineVertexInputStateCreateInfo build_aa_editor_model_vertex_input(
     const VkPipelineVertexInputStateCreateInfo& base,
@@ -2895,6 +2896,9 @@ void VulkanRenderer::record_model_skinning(
             .bone_offset = slot.bone_offset,
             .bone_count = slot.bone_count,
             .flags = skinning_pool_parity_ | (write_both ? 2U : 0U),
+            .morph_offset_words = asset.skin_vertex_buffer.size() >
+                    static_cast<VkDeviceSize>(asset.vertex_count) * sizeof(CookedSkinVertex)
+                ? asset.vertex_count * 6U : 0U,
         };
         vkCmdPushConstants(
             command_buffer,
@@ -2987,8 +2991,19 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             "' exceeds the GPU buffer size range.";
         return std::nullopt;
     }
-    const VkDeviceSize gpu_bytes =
-        static_cast<VkDeviceSize>(vertex_bytes + index_bytes);
+    const VkDeviceSize skin_base_bytes = model.is_skinned()
+        ? static_cast<VkDeviceSize>(model.skin_vertices.size()) * sizeof(CookedSkinVertex) : 0;
+    const VkDeviceSize storage_limit = context_->properties().limits.maxStorageBufferRange;
+    if (skin_base_bytes > storage_limit || prepared.morphs.size() > storage_limit - skin_base_bytes) {
+        error = "Skin and morph data exceed maxStorageBufferRange.";
+        return std::nullopt;
+    }
+    const VkDeviceSize skin_bytes = skin_base_bytes + prepared.morphs.size();
+    if (vertex_bytes + index_bytes > std::numeric_limits<VkDeviceSize>::max() - skin_bytes) {
+        error = "Combined model buffer size overflow.";
+        return std::nullopt;
+    }
+    const VkDeviceSize gpu_bytes = vertex_bytes + index_bytes + skin_bytes;
     if (gpu_bytes > maximum_single_editor_model_gpu_bytes ||
         editor_model_gpu_bytes_ >
             maximum_editor_model_gpu_bytes - gpu_bytes) {
@@ -3530,8 +3545,6 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         gpu_asset.bounds.extent = glm::max(
             gpu_asset.bounds.extent * 1.5F,
             gpu_asset.bounds.extent + glm::vec3(0.65F));
-        const VkDeviceSize skin_bytes =
-            static_cast<VkDeviceSize>(model.skin_vertices.size()) * sizeof(CookedSkinVertex);
         gpu_asset.skin_vertex_buffer.create(
             *context_,
             skin_bytes,
@@ -3540,13 +3553,18 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
             0,
             "editor imported model skin vertex buffer");
-        upload_to_device_buffer(
-            gpu_asset.skin_vertex_buffer,
-            std::as_bytes(std::span{model.skin_vertices}));
+        const auto base = std::as_bytes(std::span{model.skin_vertices});
+        if (prepared.morphs.empty()) {
+            upload_to_device_buffer(gpu_asset.skin_vertex_buffer, base);
+        } else {
+            std::vector<std::byte> combined(static_cast<std::size_t>(skin_bytes));
+            std::memcpy(combined.data(), base.data(), base.size());
+            std::memcpy(combined.data() + base.size(), prepared.morphs.data(), prepared.morphs.size());
+            upload_to_device_buffer(gpu_asset.skin_vertex_buffer, combined);
+        }
         gpu_asset.skeleton = model.skeleton;
         gpu_asset.animation_refs = model.animation_refs;
         gpu_asset.animations = model.animations;
-        gpu_asset.gpu_bytes += skin_bytes;
     }
     upload_to_device_buffer(
         gpu_asset.index_buffer,

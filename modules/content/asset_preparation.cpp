@@ -144,7 +144,7 @@ void append_card(CookedModelAsset& model, ClusterLodForest& clusters, const Impo
     options.maximum_mesh_file_bytes = maximum_prepared_asset_bytes;
     options.maximum_submeshes = 4096;
     options.maximum_materials = 4096;
-    auto loaded = load_cooked_model_asset(result.root, result.path, options);
+    auto loaded = load_model_with_morphs(result.root, result.path, options, result.morphs);
     if (!loaded) {
         result.error = loaded.error().message;
         return false;
@@ -191,7 +191,7 @@ void append_card(CookedModelAsset& model, ClusterLodForest& clusters, const Impo
             }
             prepare_authored_model_lods(model, levels, geometry_budget, result.root);
         }
-        optimize_model_geometry(model);
+        if (result.morphs.empty()) optimize_model_geometry(model);
     }
     if (model.is_skinned()) model.impostors.clear();
     for (const auto& card : model.impostors) append_card(model,result.clusters,card);
@@ -220,6 +220,11 @@ void append_card(CookedModelAsset& model, ClusterLodForest& clusters, const Impo
         return false;
     }
     upload_bytes += model.skin_vertices.size() * sizeof(CookedSkinVertex);
+    if (result.morphs.size() > max_bytes - upload_bytes) {
+        result.error = "Morph data exceeds the prepared model upload budget";
+        return false;
+    }
+    upload_bytes += result.morphs.size();
     const std::size_t overhead = (model.skin_vertices.empty() ? 0U : 256U) + 512U;
     if (overhead > max_bytes - upload_bytes) {
         result.error = "Prepared mesh exceeds the 512 MiB upload budget";

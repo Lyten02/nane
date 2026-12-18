@@ -29,6 +29,7 @@ layout(push_constant) uniform SkinPushConstants {
     uint bone_offset;
     uint bone_count;
     uint flags;
+    uint morph_offset_words;
 } pc;
 
 vec3 safe_normalize3(vec3 v, vec3 fallback) {
@@ -120,6 +121,27 @@ void main() {
         uintBitsToFloat(src_words[v_src + 0u]),
         uintBitsToFloat(src_words[v_src + 1u]),
         uintBitsToFloat(src_words[v_src + 2u]));
+    // Blend in bind space so skeletal motion carries the deformed face.
+    // Targets are planar, allowing adjacent invocations to read adjacent vertices.
+    vec3 normal_delta = vec3(0);
+    uint m = pc.morph_offset_words;
+    if (m != 0u && m + 4u <= uint(skin_words.length())) {
+        uint size = skin_words[m + 1u];
+        uint count = skin_words[m + 2u];
+        uint first = skin_words[m + 3u];
+        if (vid < size && first < pc.bone_count && count <= pc.bone_count - first &&
+            count <= (uint(skin_words.length()) - m - 4u) / 3u / max(size, 1u)) {
+            uint a = m + 4u + vid * 3u;
+            for (uint i = 0u; i < count; ++i, a += size * 3u) {
+                float weight = bones[pc.bone_offset + first + i][3].x;
+                vec2 xy = unpackHalf2x16(skin_words[a]);
+                vec2 zx = unpackHalf2x16(skin_words[a + 1u]);
+                vec2 yz = unpackHalf2x16(skin_words[a + 2u]);
+                in_pos += vec3(xy, zx.x) * weight;
+                normal_delta += vec3(zx.y, yz) * weight;
+            }
+        }
+    }
     vec3 out_pos = (skin_m * vec4(in_pos, 1.0)).xyz;
     write_word(v_dst + 0u, floatBitsToUint(out_pos.x));
     write_word(v_dst + 1u, floatBitsToUint(out_pos.y));
@@ -127,7 +149,7 @@ void main() {
 
     if (pc.words_per_vertex == 7u) {
         uint w_nrm = src_words[v_src + 3u];
-        vec3 in_nrm = unpack_snorm10_xyz(w_nrm);
+        vec3 in_nrm = unpack_snorm10_xyz(w_nrm) + normal_delta;
         vec3 out_nrm = safe_normalize3(nrm_m * in_nrm, vec3(0.0, 1.0, 0.0));
         write_word(v_dst + 3u, pack_snorm10_xyz(out_nrm, w_nrm & 0xC0000000u));
 
@@ -142,7 +164,7 @@ void main() {
         vec3 in_nrm = vec3(
             uintBitsToFloat(src_words[v_src + 3u]),
             uintBitsToFloat(src_words[v_src + 4u]),
-            uintBitsToFloat(src_words[v_src + 5u]));
+            uintBitsToFloat(src_words[v_src + 5u])) + normal_delta;
         vec3 out_nrm = safe_normalize3(nrm_m * in_nrm, vec3(0.0, 1.0, 0.0));
         write_word(v_dst + 3u, floatBitsToUint(out_nrm.x));
         write_word(v_dst + 4u, floatBitsToUint(out_nrm.y));

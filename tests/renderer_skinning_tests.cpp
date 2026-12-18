@@ -321,6 +321,40 @@ void write_skinned_hero_asset(
     studio["skinned_lods"] = true;
     studio["detail_aa"] = "coverage";
     require(write_json(dir / "studio.naneasset.json", studio), "write studio skinned fixture");
+
+    skeleton.bones.push_back(nane::SkeletonBone{
+        .name = "morph:raise", .parent_index = -1, .inverse_bind_matrix = glm::mat4(1.0F)});
+    require(nane::write_cooked_skin_file(dir / "face.naneskin", skeleton, skin_vertices, skin_err),
+            "write morph palette");
+    Json face = metadata;
+    face["skeleton"] = "face.naneskin";
+    face["generate_lods"] = false;
+    face["morphs"] = "face.nanemorph";
+    require(write_json(dir / "face.naneasset.json", face), "write morph metadata");
+    std::vector<std::byte> deltas;
+    append_u32(deltas, 0x31524d4eU);
+    append_u32(deltas, out_vertex_count);
+    append_u32(deltas, 1U);
+    append_u32(deltas, 2U);
+    for (std::uint32_t v = 0U; v < out_vertex_count; ++v) {
+        append_u32(deltas, 0x3e000000U); // Two half floats, X=0 and Y=1.5.
+        append_u32(deltas, 0U);
+        append_u32(deltas, 0U);
+    }
+    std::vector<std::uint8_t> payload;
+    const auto load = [&] {
+        require(write_bytes(dir / "face.nanemorph", deltas), "write morph deltas");
+        return nane::load_model_with_morphs(asset_root, "hero/face.naneasset.json", {}, payload);
+    };
+    deltas[12] = std::byte{1};
+    require(!load(), "a limb cannot serve as a morph control");
+    deltas[12] = std::byte{2};
+    deltas.back() = std::byte{0x7c};
+    require(!load(), "infinite normal rejected");
+    deltas.pop_back();
+    require(!load(), "truncated targets rejected");
+    deltas.push_back(std::byte{0});
+    require(load() && payload.size() == deltas.size(), "valid targets loaded after malformed ones");
 }
 
 [[nodiscard]] nane::TransformRows make_rows(
@@ -813,6 +847,35 @@ void run() {
                 diag.indirect_index_counts.back() > 0U &&
                 diag.indirect_vertex_offsets.back() == diag.draw_vertex_offset,
                 "studio character has a skinned LOD5 indirect draw with the current pose offset");
+        renderer.clear_skinned_model_poses();
+    }
+
+    // Opposite scalar weights must move independent instances in opposite directions.
+    {
+        constexpr std::string_view path = "hero/face.naneasset.json";
+        doc.node(char_0)->get().asset_path = path;
+        doc.node(char_1)->get().asset_path = path;
+        doc.mark_content_changed();
+        const auto view = doc.build_render_view(cube_instances, model_instances, light_instances);
+        std::string error;
+        require(renderer.update_editor_scene(view, temp_assets.path(), error), "load morph fixture: " + error);
+        const auto morph = [](const float weight) {
+            return std::array{glm::mat4(1.F), glm::mat4(1.F),
+                glm::translate(glm::mat4(1.F), glm::vec3(weight, 0.F, 0.F))};
+        };
+        renderer.set_skinned_model_pose(char_0, path, morph(1.F));
+        renderer.set_skinned_model_pose(char_1, path, morph(-1.F));
+        render_frames(3U);
+        const auto shot = capture_frame();
+        const auto half = shot.height / 2U;
+        const auto above = [&](unsigned x) {
+            return sum_red_dominance(shot, shot.width*x/100U, 0U, shot.width*(x+21)/100U, half);
+        };
+        const auto below = [&](unsigned x) {
+            return sum_red_dominance(shot, shot.width*x/100U, half, shot.width*(x+21)/100U, shot.height);
+        };
+        require(above(25) > 5000U && above(25) > below(25)*4U, "positive morph moves left patch up");
+        require(below(54) > 5000U && below(54) > above(54)*4U, "negative morph moves right patch down");
         renderer.clear_skinned_model_poses();
     }
 
