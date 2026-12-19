@@ -10,7 +10,7 @@ if(WIN32)
     nane_install_standard_plugins(bin Engine)
     install(FILES "$<TARGET_FILE:nane_game_host>" DESTINATION bin COMPONENT Engine)
     install(FILES "${CMAKE_BINARY_DIR}/bin/nane-plugin-host.json" "${CMAKE_BINARY_DIR}/bin/nane_plugin.h"
-        src/nane_services.h src/nane_physics.h src/nane_weather.hpp src/ocean_settings.hpp src/nane_vegetation.h src/nane_landscape.h
+        src/nane_services.h src/nane_physics.h src/nane_weather.hpp src/nane_snow_cover.hpp src/ocean_settings.hpp src/nane_vegetation.h src/nane_landscape.h
         DESTINATION bin COMPONENT Engine)
     if(MSVC)
         set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
@@ -44,6 +44,9 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/nane-release.json" DESTINATION bin CO
 install(FILES "${NaneUiKit_DIR}/include/nane/ui_kit.hpp" DESTINATION include/nane COMPONENT Engine)
 install(DIRECTORY "${NANE_ENGINE_SOURCE}/src/" DESTINATION include COMPONENT Engine FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h" PATTERN "*.inl")
 install(DIRECTORY "${glm_SOURCE_DIR}/glm" "${nlohmann_json_SOURCE_DIR}/include/nlohmann" DESTINATION include COMPONENT Engine)
+install(DIRECTORY "${NANE_ENGINE_SOURCE}/shaders/" DESTINATION shaders COMPONENT Engine
+    FILES_MATCHING PATTERN "*.glsl" PATTERN "editor_model*.frag" PATTERN "scene*.frag" PATTERN "terrain*.vert"
+    PATTERN "spv" EXCLUDE PATTERN "third_party" EXCLUDE)
 install(FILES "${NANE_ENGINE_SOURCE}/cmake/NaneEngineSdk.cmake" DESTINATION cmake COMPONENT Engine)
 install(FILES "${NANE_ENGINE_SOURCE}/README.md" DESTINATION . COMPONENT Engine)
 set(CPACK_GENERATOR ZIP)

@@ -4,6 +4,7 @@
 #include "weather.hpp"
 #include "nane_vegetation.h"
 #include "snow_settings.hpp"
+#include "nane_snow_cover.hpp"
 #include "exposure.hpp"
 #include "lighting_settings.hpp"
 #include "lod_transition.hpp"
@@ -335,6 +336,7 @@ public:
     std::optional<SubsurfaceMode> subsurface{};
     std::optional<FogSettings> fog{};
     WeatherSettings weather{};
+    SnowCoverSettings snow_cover{};
     SnowSurfaceSettings snow_surface{};
     std::shared_ptr<const OceanBathymetry> ocean_bathymetry{};
     [[nodiscard]] std::optional<SceneCameraPose> startup_camera_pose() const noexcept;

@@ -1,5 +1,6 @@
 #pragma once
 #include "scene_draw_capacity.hpp"
+#include "project_surface.hpp"
 #include "mesh_shader_mode.hpp"
 
 #include "asset_preparation.hpp"
@@ -96,7 +97,8 @@ public:
                     RenderFixture fixture = RenderFixture::none, ModelVertexFormat vertices = ModelVertexFormat::automatic,
                     const std::filesystem::path& ocean_shader_directory = {}, bool cluster_lod = false,
                     std::uint32_t scene_draw_capacity = default_scene_draw_capacity,
-                    MeshShaderMode mesh_shaders = MeshShaderMode::off);
+                    MeshShaderMode mesh_shaders = MeshShaderMode::off,
+                    const std::filesystem::path& surface_shader_directory = {});
     void shutdown() noexcept;
     [[nodiscard]] bool wait_idle() const noexcept;
     [[nodiscard]] RenderDeviceInfo device_info() const noexcept;
@@ -135,6 +137,8 @@ public:
     [[nodiscard]] const LightingSettings &lighting_settings() const noexcept;
     [[nodiscard]] const LightingStatistics &lighting_statistics() const noexcept;
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
+    [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;
+    [[nodiscard]] bool set_snow_tile(SnowTile tile) noexcept;
     [[nodiscard]] std::uint32_t local_light_count() const noexcept;
     [[nodiscard]] bool set_local_light_backend(LocalLightBackend backend) noexcept;
     [[nodiscard]] LocalLightBackend local_light_backend() const noexcept;

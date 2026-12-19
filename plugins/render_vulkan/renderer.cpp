@@ -4,6 +4,7 @@
 #include "vulkan_renderer.hpp"
 #include "gpu_grass.hpp"
 #include "ocean_shader.hpp"
+#include "surface_shader.hpp"
 #include "ocean_bathymetry.hpp"
 #include "camera_projection.hpp"
 #include "image_barrier.hpp"
@@ -889,7 +890,8 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
                           const bool enable_screenshot_capture, const bool enable_editor_output,
                           const bool enable_authored_scene, const LightingSettings lighting,
                           const RenderFixture fixture, const ModelVertexFormat model_vertices,
-                          const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders) {
+                          const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders,
+                          const std::filesystem::path& surface_shader_directory) {
     first_present_pending_ = true;
     const auto enabled = [](const char* name) {
         const auto value = SDL_getenv(name);
@@ -901,6 +903,9 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     enable_spom_visibility_ = enabled("NANE_SPOM_VISIBILITY");
     const char* hair_profile = SDL_getenv("NANE_PROFILE_HAIR");
     profile_hair_ = hair_profile && std::string_view(hair_profile) == "1";
+    surface_shader_directory_ = surface_shader_directory;
+    if (!surface_shader_directory_.empty())
+        std::clog << "Project surface shaders: " << surface_shader_directory_ << '\n';
     ocean_shader_directory_ = ocean_shader_directory;
     if (!ocean_shader_directory_.empty())
         std::clog << "Project ocean shader: " << ocean_shader_directory_ << '\n';
@@ -1714,7 +1719,7 @@ VulkanRenderer::create_editor_material_descriptor(
     const GpuTexture& emissive,
     const glm::vec4& emissive_factor,
     const GrassWindUniform& grass_wind,
-    std::string& error, std::array<glm::vec4, 2> impostor) {
+    std::string& error, std::array<glm::vec4, 2> impostor, std::uint8_t layer) {
     if (editor_material_descriptor_pool_ == VK_NULL_HANDLE ||
         editor_material_descriptor_set_layout_ == VK_NULL_HANDLE) {
         error = "Editor material descriptors are not initialized.";
@@ -1738,7 +1743,7 @@ VulkanRenderer::create_editor_material_descriptor(
     const glm::vec4 material_factors{glm::vec3(emissive_factor),
         emissive_factor.w > 0.F ? emissive_factor.w : normal_xy_encoding};
     const std::array record{material_factors, grass_wind.wave, grass_wind.response, impostor[0], impostor[1],
-                            glm::vec4(emissive_factor.w < 0.F ? 1.F : 0.F, 0.F, 0.F, 0.F)};
+                            glm::vec4(emissive_factor.w < 0.F ? 1.F : 0.F, static_cast<float>(layer), 0.F, 0.F)};
     editor_material_emissive_factors_.write(std::as_bytes(std::span{record}), factor_offset);
     const VkDescriptorBufferInfo emission_info{
         .buffer = editor_material_emissive_factors_.handle(),
@@ -3075,6 +3080,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         meshlet_bytes <= maximum_single_editor_model_gpu_bytes - gpu_bytes &&
         meshlet_bytes <= maximum_meshlet_gpu_bytes - meshlet_gpu_bytes_;
     gpu_asset.gpu_bytes = gpu_bytes + (use_meshlets ? meshlet_bytes : 0U);
+
     gpu_asset.submeshes.reserve(model.submeshes.size());
 
     const std::size_t descriptor_count =
@@ -3264,7 +3270,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 base_color, normal, metallic_roughness, displacement,
                 auxiliary_texture ? editor_texture_assets_[*auxiliary_texture].texture
                     : editor_default_base_color_texture_,
-                auxiliary_factors, wind, error, impostor_uniform);
+                auxiliary_factors, wind, error, impostor_uniform, material ? material->surface_layer : 0);
         if (!descriptor) {
             if (material_index > 0U) {
                 const std::uint32_t allocated_count =
@@ -3819,6 +3825,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     local_lights_.clear();
     runtime_light_count_ = 0;
     runtime_emission_ = 0.F;
+    (void)set_surface_data({});
     point_shadow_valid_.fill(false);
     local_light_bindings_.clear();
     for (const ScenePunctualLight& light : view.local_lights) {
@@ -3844,6 +3851,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     }
 
     bool complete = true;
+    const bool project_surface = !surface_shader_directory_.empty();
     editor_model_sort_scratch_.clear();
     editor_model_sort_scratch_.reserve(view.models.size());
     for (std::uint32_t index = 0U;
@@ -4102,10 +4110,14 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         static_cast<std::uint32_t>(ground_count);
     editor_cube_count_ =
         static_cast<std::uint32_t>(view.cubes.size());
-    snow_surface_.configure(view.snow_surface);
-    if (snow_surface_.enabled()) {
+    snow_surface_.configure(view.snow_surface, project_surface);
+    if (snow_surface_.enabled() || project_surface) {
         if (!snow_indices_) {
-            const auto indices = heightfield_strip_indices<SnowSurface::columns, SnowSurface::rows>();
+            auto indices = heightfield_strip_indices<SnowSurface::columns, SnowSurface::rows>();
+            const auto tile = heightfield_strip_indices<SnowTile::width, SnowTile::width>();
+            indices.insert(indices.end(),tile.begin(),tile.end());
+            const auto wide = heightfield_strip_indices<WideSnowGrid::width, WideSnowGrid::width>();
+            indices.insert(indices.end(),wide.begin(),wide.end());
             GpuBuffer buffer;
             buffer.create(*context_, indices.size()*sizeof(std::uint32_t),
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -4166,7 +4178,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
             plane_triangle_count +
         static_cast<std::uint64_t>(view.cubes.size()) *
             cube_triangle_count +
-        (view.terrain_visible ? terrain_triangle_count : 0U) + (snow_surface_.enabled() ? SnowSurface::triangles : 0U) +
+        (view.terrain_visible ? terrain_triangle_count : 0U) + (snow_surface_.enabled() ? snow_surface_.triangle_count() : 0U) +
         (view.sky_visible ? sky_triangle_count : 0U) +
         (view.ocean_visible ? 1U : 0U) + inland_water_count_ * (inland_grid_vertices / 3);
     for (const EditorModelDraw& draw : editor_model_draws_) {
@@ -6962,7 +6974,7 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                 const VkBuffer vertices = frame.snow_vertices.handle();
                 vkCmdBindVertexBuffers(command_buffer, 0, 1, &vertices, &vertex_offset);
                 vkCmdBindIndexBuffer(command_buffer, snow_indices_.handle(), 0, VK_INDEX_TYPE_UINT32);
-                vkCmdDrawIndexed(command_buffer, SnowSurface::indices, 1, 0, 0, 0);
+                vkCmdDrawIndexed(command_buffer, snow_surface_.draw_count(), 1, snow_surface_.first_index(), 0, 0);
             }
             if ((rigid_only || !restored) && render_shadow_terrain) {
                 terrain_shadow_pipeline_->bind(command_buffer);
@@ -8458,7 +8470,10 @@ void VulkanRenderer::update_frame_uniform(
 }
 
 ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) const {
-    const auto full_path = path.is_absolute() ? path : resolve_engine_shader_path(sdl_base_directory(), path);
+    const bool project_surface = !surface_shader_directory_.empty() && !path.has_parent_path() &&
+        std::ranges::find(surface_shader_files, path.string()) != surface_shader_files.end();
+    const auto full_path = project_surface ? surface_shader_directory_ / path :
+        path.is_absolute() ? path : resolve_engine_shader_path(sdl_base_directory(), path);
     const bool project_ocean = !ocean_shader_directory_.empty() && path.parent_path() == ocean_shader_directory_;
 
     std::ifstream input(full_path, std::ios::binary | std::ios::ate);
@@ -8468,7 +8483,7 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
     }
     const auto byte_count = input.tellg();
     if (byte_count <= 0 || (byte_count % 4) != 0 ||
-        (project_ocean && byte_count > 16 * 1024 * 1024)) {
+        ((project_surface || project_ocean) && byte_count > 16 * 1024 * 1024)) {
         fatal("Invalid SPIR-V byte count.");
     }
     std::vector<std::uint32_t> words(
@@ -8477,6 +8492,10 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
     input.read(
         reinterpret_cast<char*>(words.data()),
         static_cast<std::streamsize>(byte_count));
+    if (project_surface && !has_shader_main(words, path.stem().extension() == ".vert")) {
+        std::cerr << "Invalid project surface shader: " << full_path << '\n';
+        fatal("Project surface shader has no matching main entry point.");
+    }
     if (project_ocean && !has_fragment_main(words)) {
         std::cerr << "Invalid project ocean shader: " << full_path << '\n';
         fatal("Ocean shader needs a SPIR-V fragment entry point named main.");
@@ -12276,7 +12295,7 @@ void VulkanRenderer::record_commands(
                     const VkBuffer vertices = frame.snow_vertices.handle();
                     vkCmdBindVertexBuffers(command_buffer, 0, 1, &vertices, &vertex_offset);
                     vkCmdBindIndexBuffer(command_buffer, snow_indices_.handle(), 0, VK_INDEX_TYPE_UINT32);
-                    vkCmdDrawIndexed(command_buffer, SnowSurface::indices, 1, 0, 0, 0);
+                    vkCmdDrawIndexed(command_buffer, snow_surface_.draw_count(), 1, snow_surface_.first_index(), 0, 0);
                     if (!editor_terrain_visible_) return;
                 }
                 pipeline->bind(command_buffer);
@@ -14583,7 +14602,7 @@ std::uint64_t VulkanRenderer::triangle_count() const noexcept {
             editor_terrain_visible_
                 ? static_cast<std::uint64_t>(terrain_triangle_count) / (1ULL << (2U * terrain_lod_))
                 : 0U;
-        return visibility_statistics_.triangles + terrain_triangles + (snow_surface_.enabled() ? SnowSurface::triangles : 0U) +
+        return visibility_statistics_.triangles + terrain_triangles + (snow_surface_.enabled() ? snow_surface_.triangle_count() : 0U) +
                (editor_sky_visible_ ? 1U : 0U) +
                (editor_ocean_visible_ ? 1U : 0U) + inland_water_count_ * (inland_grid_vertices / 3);
     }

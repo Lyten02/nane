@@ -631,6 +631,22 @@ int main(int argc, char** argv) {
                "snow is independently authorable");
         WeatherSettings copy;
         expect(read_weather(weather_json(settings), copy) && copy == settings, "snow settings round trip");
+        SnowCoverSettings cover{.enabled=true, .automatic=false, .depth=.22F, .amount=.35F, .limit=.8F,
+                                .accumulation=2.F, .thaw=0.F, .pressure=.7F};
+        SnowCoverSettings read_back;
+        expect(read_weather({{"snow_cover",snow_cover_json(cover)}},copy,&read_back) && read_back==cover,
+               "settled snow round trip");
+        expect(!read_weather({{"snow",{{"enabled",false}}},{"snow_cover",{{"depth_m",.1},{"max_cover",1.01}}}},
+                             copy,&read_back) && copy==settings && read_back==cover,
+               "invalid cover rejects the entire weather edit");
+        expect(!read_weather({{"snow_cover",{{"automatic",1}}}},copy,&read_back) && read_back==cover,
+               "reject invalid snow mode");
+        constexpr std::array controls{SnowControl{"scale","Scale",1,0,2}};
+        expect(valid_snow_controls(controls) && cover.set("scale",.35F) && cover.value(controls[0])==.35F,
+               "project snow control");
+        expect(!cover.set("depth_m",.1F) && !cover.set("bad key",.1F), "reserved or invalid names");
+        expect(read_weather({{"snow_cover",snow_cover_json(cover)}},copy,&read_back) && read_back==cover,
+               "preserve project controls across scene edits");
         expect(!read_weather({{"snow", {{"enabled",false}, {"blizzard",2}}}}, copy) && copy == settings,
                "invalid snow patch is atomic");
         if (project.services.find) {
@@ -865,6 +881,56 @@ int main(int argc, char** argv) {
         expect(*snow.height({0,0}) == rest, "refill restores height");
         snow.configure({});
         expect(!snow.height({0,0}), "disabling the field releases contacts");
+        snow.configure({},true);
+        std::array<std::byte, 8> data{};
+        expect(SurfaceData{data}.valid() && !SurfaceData{{},data}.valid(), "surface data needs a header");
+        expect(!SurfaceData{std::span(data).first(3)}.valid(), "unaligned surface header");
+        std::vector<SnowTile::Sample> tile(SnowTile::count, {.17F,64,160});
+        SnowTile bed{{-12,12},.09375F,0,tile};
+        expect(snow.set_tile(bed) && snow.height({0,0})==.17F,"project snow height");
+        const auto before = snow.revision();
+        auto row = std::span{tile}.subspan(128*257,257);
+        row[128].height = .09F;
+        bed.first_row=128;
+        bed.samples=row;
+        expect(snow.set_tile(bed) && snow.height({0,0})==.09F,"pressed project tile");
+        const auto patch=snow.changed_vertices(before,first);
+        expect(first==127*257 && patch.size()==3*257 && (patch[128].normal_x&63)==41,
+               "road normal halo keeps material bits");
+        bed.corner.x+=1.F;
+        expect(!snow.set_tile(bed),"reject partial tile at new origin");
+        bed.first_row=257;
+        expect(!bed.valid(),"reject project row overflow");
+        expect(snow.set_tile({}) && !snow.enabled(),"remove project tile");
+        constexpr int wide = WideSnowGrid::width;
+        std::vector<SnowTile::Sample> extended(WideSnowGrid::count);
+        for (int x=0;x<wide;++x) {
+            const int dx=WideSnowGrid::offset(x);
+            expect(WideSnowGrid::coordinate(float(dx))==x,"wide snow grid round trip");
+            for (int z=0;z<wide;++z) extended[z*wide+x].height=float(dx)/1024.F;
+        }
+        SnowTile large{{-36,36},.09375F,0,extended,true};
+        expect(snow.set_tile(large) && snow.first_index()==SnowSurface::indices+SnowSurface::tile_indices &&
+               snow.draw_count()==SnowSurface::wide_indices,"wide road strip range");
+        for (float x : {-35.5F,-18.F,-9.01F,0.F,9.F,18.1F,35.F}) {
+            const auto y=snow.height({x,0});
+            expect(y && std::abs(*y-(x+36.F)/96.F)<.00001F,"wide bed interpolation in metres");
+        }
+        const auto saved=snow.revision();
+        large.first_row=wide/2;
+        large.samples=std::span{extended}.subspan(large.first_row*wide,wide);
+        expect(snow.set_tile(large),"wide project row update");
+        const auto halo=snow.changed_vertices(saved,first);
+        expect(first==(wide/2-1)*wide && halo.size()==3*wide,"wide tile dirty halo");
+        for (int x=1;x<wide-1;++x)
+            expect(halo[x].normal_x==halo[1].normal_x,"wide grid normals follow world slope");
+        bed.first_row=0;
+        expect(!snow.set_tile(bed),"reject partial upload changing grid layout");
+        expect(snow.set_tile({}) && !snow.enabled(),"remove wide project tile");
+        snow.configure({.enabled=true});
+        expect(snow.height({0,0})==rest,"authored snow survives tile mode change");
+        snow.configure({.size={-1.F,1.F}},true);
+        expect(snow.height({0,0})==rest,"invalid bed preserves authored surface");
     }
     std::puts("Lighting invariants passed");
 }

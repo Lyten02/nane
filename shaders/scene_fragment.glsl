@@ -78,7 +78,11 @@ void main()
         }
 #ifdef NANE_SNOW_SURFACE
         float crystals;
+#ifdef NANE_PROJECT_SURFACE
+        vec3 snowNormal = snowShadingNormal(normal, clampedBaseColor, surfaceMaterialParameters.y, crystals);
+#else
         vec3 snowNormal = snowShadingNormal(normal, clampedBaseColor, crystals);
+#endif
 #endif
         lightingComponents = evaluateLitSurfaceComponents(
             clampedBaseColor,

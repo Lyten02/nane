@@ -54,7 +54,7 @@ namespace {
 
 using Json = nlohmann::json;
 
-[[nodiscard]] bool valid_ocean_shader_name(std::string_view name) noexcept {
+[[nodiscard]] bool valid_shader_family_name(std::string_view name) noexcept {
     return !name.empty() && name.size() <= 64U &&
         name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == std::string_view::npos;
 }
@@ -1169,8 +1169,12 @@ bool save_project_manifest(
         error = "Project template identifier is invalid.";
         return false;
     }
-    if (!manifest.ocean_shader.empty() && !valid_ocean_shader_name(manifest.ocean_shader)) {
+    if (!manifest.ocean_shader.empty() && !valid_shader_family_name(manifest.ocean_shader)) {
         error = "Invalid ocean_shader family name.";
+        return false;
+    }
+    if (!manifest.surface_shader.empty() && !valid_shader_family_name(manifest.surface_shader)) {
+        error = "Invalid surface_shader family name.";
         return false;
     }
     if (!valid_project_scene_relative_path(manifest.startup_scene)) {
@@ -1220,7 +1224,15 @@ bool save_project_manifest(
         }
         encoded["editor_light_preview"] = true;
     }
+    if (manifest.editor_snow_preview) {
+        if (manifest.game_module.empty()) {
+            error = "Editor snow preview requires a game module.";
+            return false;
+        }
+        encoded["editor_snow_preview"] = true;
+    }
     if (manifest.project_keyboard_shortcuts) encoded["project_keyboard_shortcuts"] = true;
+    if (!manifest.surface_shader.empty()) encoded["surface_shader"] = manifest.surface_shader;
     if (!manifest.ocean_shader.empty()) encoded["ocean_shader"] = manifest.ocean_shader;
     if (!std::isfinite(manifest.cluster_error_pixels) || manifest.cluster_error_pixels < .1F || manifest.cluster_error_pixels > 8.F) {
         error = "cluster_error_pixels must be between 0.1 and 8.";
@@ -1279,8 +1291,19 @@ bool load_project_manifest(
             return false;
         }
         parsed.ocean_shader = root["ocean_shader"].get<std::string>();
-        if (!valid_ocean_shader_name(parsed.ocean_shader)) {
+        if (!valid_shader_family_name(parsed.ocean_shader)) {
             error = "Invalid ocean_shader family name.";
+            return false;
+        }
+    }
+    if (root.contains("surface_shader")) {
+        if (!root["surface_shader"].is_string()) {
+            error = "surface_shader must name a project shader family.";
+            return false;
+        }
+        parsed.surface_shader = root["surface_shader"].get<std::string>();
+        if (!valid_shader_family_name(parsed.surface_shader)) {
+            error = "Invalid surface_shader family name.";
             return false;
         }
     }
@@ -1408,6 +1431,13 @@ bool load_project_manifest(
             return false;
         }
         parsed.editor_light_preview = flag->get<bool>();
+    }
+    if (const auto flag = root.find("editor_snow_preview"); flag != root.end()) {
+        if (!flag->is_boolean() || (flag->get<bool>() && parsed.game_module.empty())) {
+            error = "editor_snow_preview must be a boolean and requires a game module when enabled.";
+            return false;
+        }
+        parsed.editor_snow_preview = flag->get<bool>();
     }
     if (root.contains("created_utc") && root["created_utc"].is_string()) {
         parsed.created_utc = root["created_utc"].get<std::string>();

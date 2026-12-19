@@ -1,6 +1,7 @@
 #pragma once
 
 #include "weather.hpp"
+#include "nane_snow_cover.hpp"
 #include <array>
 #include <nlohmann/json.hpp>
 
@@ -102,6 +103,16 @@ inline nlohmann::json weather_json(const WeatherSettings& settings) {
             {"milky_way_percent", settings.stars.milky_way}};
 }
 
+inline nlohmann::json snow_cover_json(const SnowCoverSettings& cover) {
+    nlohmann::json result{{"enabled", cover.enabled}, {"automatic", cover.automatic}};
+    for (const auto& f : snow_cover_fields) result[f.key] = cover.*f.member;
+    for (const auto& p : cover.parameters) {
+        if (!p.key[0]) break;
+        result[p.key.data()] = p.value;
+    }
+    return result;
+}
+
 template<class Settings, class Fields>
 bool read_weather_fields(const nlohmann::json& object, Settings& settings, const Fields& fields) {
     for (const auto& [key, value] : object.items()) {
@@ -109,6 +120,13 @@ bool read_weather_fields(const nlohmann::json& object, Settings& settings, const
             if (!value.is_boolean()) return false;
             settings.enabled = value.template get<bool>();
             continue;
+        }
+        if constexpr (requires { settings.automatic; }) {
+            if (key == "automatic") {
+                if (!value.is_boolean()) return false;
+                settings.automatic = value.template get<bool>();
+                continue;
+            }
         }
         if constexpr (requires { settings.color; }) {
             if (key == "color") {
@@ -123,7 +141,13 @@ bool read_weather_fields(const nlohmann::json& object, Settings& settings, const
             }
         }
         const auto field = std::find_if(fields.begin(), fields.end(), [&](const auto& f) { return key == f.key; });
-        if (field == fields.end() || !value.is_number()) return false;
+        if (!value.is_number()) return false;
+        if (field == fields.end()) {
+            if constexpr (requires { settings.parameters; }) {
+                if (settings.set(key, value.template get<float>())) continue;
+            }
+            return false;
+        }
         const double x = value.template get<double>();
         if (!(x >= field->minimum && x <= field->maximum)) return false;
         settings.*(field->member) = static_cast<float>(x);
@@ -132,7 +156,8 @@ bool read_weather_fields(const nlohmann::json& object, Settings& settings, const
 }
 
 // Omitted properties retain their previous values. Invalid patches are atomic.
-inline bool read_weather(const nlohmann::json& source, WeatherSettings& target) {
+inline bool read_weather(const nlohmann::json& source, WeatherSettings& target, SnowCoverSettings* cover = nullptr) {
+    SnowCoverSettings next_cover = cover ? *cover : SnowCoverSettings{};
     if (!source.is_object()) return false;
     WeatherSettings next = target;
     for (const auto& [key, value] : source.items()) {
@@ -157,6 +182,8 @@ inline bool read_weather(const nlohmann::json& source, WeatherSettings& target) 
             if (!read_weather_fields(value, next.moon, moon_fields)) return false;
         } else if (key == "storm" && value.is_object()) {
             if (!read_weather_fields(value, next.storm, storm_fields)) return false;
+        } else if (key == "snow_cover" && cover && value.is_object()) {
+            if (!read_weather_fields(value, next_cover, snow_cover_fields)) return false;
         } else if (key == "snow" && value.is_object()) {
             if (!read_weather_fields(value, next.snow, snow_fields)) return false;
         } else if (key == "rain" && value.is_object()) {
@@ -164,6 +191,7 @@ inline bool read_weather(const nlohmann::json& source, WeatherSettings& target) 
         } else return false;
     }
     if (!valid_weather(next)) return false;
+    if (cover) *cover = next_cover;
     target = next;
     return true;
 }

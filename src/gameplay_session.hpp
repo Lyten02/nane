@@ -17,6 +17,7 @@
 #include "npc_ai.hpp"
 #include "physics_world.hpp"
 #include "runtime_transform_registry.hpp"
+#include "project_surface.hpp"
 #include "scene_document.hpp"
 #include "punctual_light.hpp"
 
@@ -84,6 +85,9 @@ struct GameplayRendererBridge {
     GameVideoControls video{};
     double (*lighting_hour)(const void*) noexcept = nullptr;
     bool (*set_runtime_lights)(void*, std::span<const RuntimePointLight>, float) noexcept = nullptr;
+    Precipitation (*precipitation)(const void*) noexcept = nullptr;
+    bool (*set_surface_data)(void*, SurfaceData) noexcept = nullptr;
+    bool (*set_snow_tile)(void*, SnowTile) noexcept = nullptr;
 };
 
 struct GameplayFrameInput {
@@ -121,6 +125,9 @@ struct GameplayUpdateContext {
     bool suppress_default_camera_look = false;
 
     [[nodiscard]] double lighting_hour() const noexcept;
+    [[nodiscard]] Precipitation precipitation() const noexcept;
+    [[nodiscard]] bool set_surface_data(SurfaceData map) const noexcept;
+    [[nodiscard]] bool set_snow_tile(SnowTile tile) const noexcept;
     // Replaces the game's emitters and the scale of opt-in emissive materials.
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) const noexcept;
     [[nodiscard]] const GameVideoControls* video_controls() const noexcept;

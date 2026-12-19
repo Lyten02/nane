@@ -1,5 +1,6 @@
 #pragma once
 #include "nane_services.h"
+#include "nane_snow_cover.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -26,7 +27,7 @@ inline constexpr const char* nane_game_module_entry_symbol =
 
 [[nodiscard]] constexpr std::uint32_t nane_current_module_abi_stamp() noexcept {
     // Public scene, animation clip and gameplay runtime layouts are part of the C++ module ABI.
-    std::uint32_t stamp = 19U << 24U;
+    std::uint32_t stamp = 23U << 24U;
 #if defined(_DEBUG)
     stamp |= 1U << 0U;
 #endif
@@ -54,6 +55,33 @@ inline constexpr const char* game_lighting_preview_symbol = "nane_get_lighting_p
 using GetGameLightingPreviewFn = const GameLightingPreview* (*)() noexcept;
 
 using GameModuleInstanceId = std::uint64_t;
+
+// Opt-in edit preview. The provider keeps its own simulation and geometry,
+// never instantiates a session and releases its instance before DLL unload.
+// Geometry spans are borrowed for sync. Outputs are copied before the next call.
+struct SurfaceData;
+struct SnowTile;
+struct SnowPreviewFrame {
+    double hour, day_seconds;
+    float dt, x, z;
+    float snow, blizzard, rain;
+    bool animate;
+};
+struct SnowPreviewResult {
+    bool map_changed{}, tile_changed{};
+    float ground{};
+};
+struct GameSnowPreview {
+    GameModuleInstanceId (*create)() noexcept;
+    void (*destroy)(GameModuleInstanceId) noexcept;
+    bool (*sync)(GameModuleInstanceId, const std::filesystem::path&, std::span<const SceneModelInstance>,
+                 std::uint64_t scene_id) noexcept;
+    SnowPreviewResult (*frame)(GameModuleInstanceId, const SnowCoverSettings&, const SnowPreviewFrame&,
+                               SurfaceData&, SnowTile&) noexcept;
+    std::span<const SnowControl> controls{};
+};
+inline constexpr const char* game_snow_preview_symbol = "nane_get_snow_preview_v1";
+using GetGameSnowPreviewFn = const GameSnowPreview* (*)() noexcept;
 
 struct GameModuleHostContext {
     const std::filesystem::path* project_root = nullptr;

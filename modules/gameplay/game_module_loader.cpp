@@ -156,6 +156,8 @@ LoadedGameModule::~LoadedGameModule() noexcept {
 
 LoadedGameModule::LoadedGameModule(LoadedGameModule&& other) noexcept
     : preview_(std::exchange(other.preview_, nullptr)),
+      snow_(std::exchange(other.snow_, nullptr)),
+      snow_id_(std::exchange(other.snow_id_, 0U)),
       library_handle_(std::exchange(other.library_handle_, nullptr)),
       api_(std::exchange(other.api_, nullptr)),
       instance_id_(std::exchange(other.instance_id_, 0U)),
@@ -169,6 +171,8 @@ LoadedGameModule& LoadedGameModule::operator=(
     if (this != &other) {
         unload(nullptr);
         preview_ = std::exchange(other.preview_, nullptr);
+        snow_ = std::exchange(other.snow_, nullptr);
+        snow_id_ = std::exchange(other.snow_id_, 0U);
         library_handle_ = std::exchange(other.library_handle_, nullptr);
         api_ = std::exchange(other.api_, nullptr);
         instance_id_ = std::exchange(other.instance_id_, 0U);
@@ -212,20 +216,52 @@ bool LoadedGameModule::load(
     return true;
 }
 
-bool LoadedGameModule::load_lighting_preview(const std::filesystem::path& dll_path, std::string& error) {
+std::span<const SnowControl> LoadedGameModule::snow_controls() const noexcept {
+    if (snow_) return snow_->controls;
+    if (!is_loaded()) return {};
+    // Gameplay can expose the same authoring schema without creating a preview.
+#if defined(_WIN32)
+    const auto proc = GetProcAddress(static_cast<HMODULE>(library_handle_), game_snow_preview_symbol);
+#else
+    const auto proc = ::dlsym(library_handle_, game_snow_preview_symbol);
+#endif
+    const auto* provider = proc ? reinterpret_cast<GetGameSnowPreviewFn>(proc)() : nullptr;
+    if (!provider || !valid_snow_controls(provider->controls)) return {};
+    return provider->controls;
+}
+
+bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path, bool lights, bool snow, std::string& error) {
     unload();
     error.clear();
     if (!open(dll_path, true, error)) return false;
+    const auto find = [&](const char* name) noexcept {
 #if defined(_WIN32)
-    const auto proc = GetProcAddress(static_cast<HMODULE>(library_handle_), game_lighting_preview_symbol);
+        return GetProcAddress(static_cast<HMODULE>(library_handle_), name);
 #else
-    const auto proc = ::dlsym(library_handle_, game_lighting_preview_symbol);
+        return ::dlsym(library_handle_, name);
 #endif
-    preview_ = proc ? reinterpret_cast<GetGameLightingPreviewFn>(proc)() : nullptr;
-    if (!preview_ || !preview_->collect || !preview_->scale) {
-        unload();
-        error = "Project game module has no compatible lighting preview export.";
-        return false;
+    };
+    if (lights) {
+        const auto proc = find(game_lighting_preview_symbol);
+        preview_ = proc ? reinterpret_cast<GetGameLightingPreviewFn>(proc)() : nullptr;
+        if (!preview_ || !preview_->collect || !preview_->scale) {
+            unload();
+            error = "Project game module has no compatible lighting preview export.";
+            return false;
+        }
+    }
+    if (snow) {
+        const auto proc = find(game_snow_preview_symbol);
+        snow_ = proc ? reinterpret_cast<GetGameSnowPreviewFn>(proc)() : nullptr;
+        const bool compatible = snow_ && snow_->create && snow_->destroy && snow_->sync && snow_->frame &&
+                                valid_snow_controls(snow_->controls);
+        snow_id_ = compatible ? snow_->create() : 0U;
+        if (!snow_id_) {
+            snow_ = nullptr;
+            error = "Project game module has no compatible snow preview export.";
+            if (!preview_) unload();
+            return false;
+        }
     }
     return true;
 }
@@ -407,6 +443,9 @@ void LoadedGameModule::unload(GameplaySession* const session) noexcept {
     instance_id_ = 0U;
     api_ = nullptr;
     preview_ = nullptr;
+    if (snow_ && snow_id_) snow_->destroy(snow_id_);
+    snow_ = nullptr;
+    snow_id_ = 0;
     if (library_handle_ != nullptr) {
         close_native_library(library_handle_);
         library_handle_ = nullptr;

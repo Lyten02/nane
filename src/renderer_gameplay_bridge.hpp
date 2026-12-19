@@ -155,6 +155,16 @@ namespace nane {
         .set_runtime_lights = +[](void* ctx, std::span<const RuntimePointLight> lights, float scale) noexcept {
             return static_cast<Renderer*>(ctx)->set_runtime_lights(lights, scale);
         },
+        .precipitation = +[](const void* ctx) noexcept {
+            const auto& weather = static_cast<const Renderer*>(ctx)->weather();
+            return Precipitation{weather.snowfall(), weather.snow().blizzard, weather.rainfall()};
+        },
+        .set_surface_data = +[](void* ctx, SurfaceData map) noexcept {
+            return static_cast<Renderer*>(ctx)->set_surface_data(map);
+        },
+        .set_snow_tile = +[](void* ctx, SnowTile tile) noexcept {
+            return static_cast<Renderer*>(ctx)->set_snow_tile(tile);
+        },
     };
 #else
     (void)renderer;

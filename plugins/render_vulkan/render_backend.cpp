@@ -11,12 +11,13 @@ void Renderer::initialize(SDL_Window* window, bool validation, PresentPreference
                           std::uint32_t instances, std::uint32_t workload, AntiAliasingSettings aa,
                           bool capture, bool editor, bool authored, LightingSettings lighting,
                           RenderFixture fixture, ModelVertexFormat vertices,
-                          const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders) {
+                          const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders,
+                          const std::filesystem::path& surface_shader_directory) {
     state_->device.initialize(window, validation, mesh_shaders != MeshShaderMode::off);
     const auto preference = present == PresentPreference::mailbox ? VK_PRESENT_MODE_MAILBOX_KHR :
         present == PresentPreference::fifo ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     state_->renderer.initialize(state_->device, window, preference, mode, instances, workload, aa,
-                                capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory, cluster_lod, scene_draw_capacity, mesh_shaders);
+                                capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory, cluster_lod, scene_draw_capacity, mesh_shaders, surface_shader_directory);
 }
 
 bool Renderer::wait_idle() const noexcept {
@@ -90,6 +91,14 @@ const LightingSettings &Renderer::lighting_settings() const noexcept {
 
 const LightingStatistics &Renderer::lighting_statistics() const noexcept {
     return state_->renderer.lighting_statistics();
+}
+
+bool Renderer::set_surface_data(SurfaceData map) noexcept {
+    return state_->renderer.set_surface_data(map);
+}
+
+bool Renderer::set_snow_tile(SnowTile tile) noexcept {
+    return state_->renderer.set_snow_tile(tile);
 }
 
 bool Renderer::set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept {

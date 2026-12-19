@@ -91,6 +91,8 @@ void test_standard(FramePluginServices& frame, const std::set<std::string>& expe
             if (id == "jolt") {
                 require(has("nane.physics") && has("nane.hair"));
                 test_simulation(s);
+            } else if (id == "snow") {
+                require(has("nane.weather.snow") && nane_service<WeatherChannelV1>(s,"nane.weather.snow"));
             } else if (id == "scatter") {
                 require(has("nane.vegetation.scatter"));
             } else {
@@ -117,11 +119,19 @@ void test_standard(FramePluginServices& frame, const std::set<std::string>& expe
         const auto services = disabled.services();
         require(!services.find || !services.find(services.context, "nane.team", 1, 1));
     }
+    if (expected.contains("snow")) {
+        select({{"snow", false}});
+        ProjectPluginHost host;
+        host.load(project.root, frame, false);
+        const auto s = host.services();
+        require(!nane_service<WeatherChannelV1>(s,"nane.weather.snow") && s.find && s.find(s.context, "nane.weather", 1, 1));
+    }
     select({{"weather", false}, {"vegetation", false}});
     {
         ProjectPluginHost host;
         host.load(project.root, frame, false);
         const auto s = host.services();
+        require(!nane_service<WeatherChannelV1>(s,"nane.weather.snow"));
         require(!s.find || (!s.find(s.context, "nane.weather", 1, 1) &&
                             !s.find(s.context, "nane.weather.storm", 1, 1) &&
                             !s.find(s.context, "nane.vegetation.scatter", 1, 1)));

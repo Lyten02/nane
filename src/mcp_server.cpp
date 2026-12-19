@@ -430,6 +430,9 @@ void append_weather_tools(Json& tools) {
     for (const auto& f : storm_fields)
         storm[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     Json fields{{"enabled", {{"type","boolean"}}}};
+    Json cover{{"enabled", {{"type","boolean"}}}, {"automatic", {{"type","boolean"}}}};
+    for (const auto& f : snow_cover_fields)
+        cover[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     Json snow{{"enabled", {{"type","boolean"}}}};
     for (const auto& f : snow_fields)
         snow[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
@@ -451,9 +454,11 @@ void append_weather_tools(Json& tools) {
     for (const auto& f : ocean_fields)
         ocean[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     tools.push_back(tool_definition("weather.set", "Change weather",
-        "Change moon, clouds, rain, snowfall, blizzard strength, ocean, sea state (0 calm, 1 storm) or the daylight clock. Transition duration is in seconds, altitude in metres, "
+        "Change moon, clouds, rain, snowfall, settled snow (depth in metres, accumulation per game hour), blizzard strength, ocean, sea state (0 calm, 1 storm) or the daylight clock. Transition duration is in seconds, altitude in metres, "
         "wind speed in m/s and heading in degrees from +X toward +Z. Omitted fields keep their values.",
         object_schema(Json{{"clouds", object_schema(std::move(fields))}, {"storm", object_schema(std::move(storm))},
+            {"snow_cover", {{"type","object"}, {"properties",std::move(cover)},
+                            {"additionalProperties",{{"type","number"}}}}},
             {"rain", object_schema(std::move(rain))}, {"snow", object_schema(std::move(snow))},
             {"ocean", object_schema(std::move(ocean))}, {"moon", object_schema(std::move(moon))},
             {"starlight", {{"type","boolean"},{"description","Light surfaces and fog with stars while keeping the star field visible."}}},

@@ -25,6 +25,8 @@ struct FrameContext {
     std::uint64_t snow_revision = 0;
     GpuBuffer lighting_uniform_buffer{}, voxel_job_buffer{}, voxel_dirty_buffer{};
     GpuBuffer local_light_buffer{};
+    GpuBuffer surface_buffer{};
+    std::uint64_t surface_revision = 0, surface_tail_revision = 0;
     GpuBuffer local_light_cluster_buffer{};
     GpuBuffer local_light_statistics_readback{};
     GpuBuffer exposure_readback{};

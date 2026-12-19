@@ -1044,6 +1044,15 @@ parse_material(
                 .message = "shoe_contact_sound must be a relative audio asset path.", .path = material_diag_path};
         }
     }
+    std::uint8_t surface_layer{};
+    if (const auto layer = metadata.find("surface_layer"); layer != metadata.end()) {
+        if (!layer->is_number_integer() || *layer < 0 || *layer > 255 ||
+            factors.model != MaterialModel::standard || landscape_detail)
+            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+                .message = "surface_layer requires a standard material and an integer in [0,255].",
+                .path = material_diag_path};
+        surface_layer = layer->get<std::uint8_t>();
+    }
     output = CookedModelMaterial{
         .relative_path = std::move(material_normalized),
         .name = std::move(name),
@@ -1060,6 +1069,7 @@ parse_material(
         .grass_wind = wind,
         .tessellation = tessellation,
         .coverage = coverage,
+        .surface_layer = surface_layer,
     };
     return std::nullopt;
 }

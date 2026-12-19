@@ -11566,6 +11566,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
     if (ImGui::Begin("Weather", &workspace_.panels.weather)) {
         auto lighting = renderer.lighting_settings();
         auto field = scene.snow_surface;
+        auto cover = scene.snow_cover;
         bool field_changed = false;
         auto weather = scene.weather;
         auto& c = weather.clouds;
@@ -11796,8 +11797,52 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
         }
         ImGui::EndDisabled();
         ImGui::Separator();
-        if (channels.snow && workspace_section("Deformable snow surface", workspace_.snow)) {
-            field_changed |= ImGui::Checkbox("Snow on ground", &field.enabled);
+        if (channels.snow && project_snow_enabled &&
+            ImGui::CollapsingHeader("Snow cover", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::PushID("cover");
+            if (ImGui::Checkbox("Snow on scene surfaces", &cover.enabled) && cover.enabled && field.enabled) {
+                field.enabled = false;
+                field_changed = true;
+            }
+            if (cover.enabled && play_state_ == EditorPlayState::edit && !has_snow_preview)
+                ImGui::TextWrapped("This project has no snow preview provider.");
+            if (preview_snow_amount)
+                ImGui::Text("Open ground   %.0f%%   %.1f cm", *preview_snow_amount * 100.F,
+                            cover.depth * *preview_snow_amount * 100.F);
+            ImGui::Checkbox("Estimate from previous day", &cover.automatic);
+            ImGui::SetItemTooltip("Use the initial cover estimated by the project. Turn off to set the initial cover.");
+            for (const auto& f : snow_cover_fields) {
+                const bool initial = f.member == &SnowCoverSettings::amount;
+                ImGui::BeginDisabled(initial && cover.automatic);
+                if (initial || f.member == &SnowCoverSettings::limit) {
+                    float percent = cover.*f.member * 100.F;
+                    if (ImGui::SliderFloat(f.label, &percent, 0, 100, "%.0f%%", clamp))
+                        cover.*f.member = percent / 100.F;
+                    ImGui::SetItemTooltip(initial ? "Starting cover, capped by Maximum cover." :
+                        "Limit on accumulation, as a percentage of the base depth.");
+                } else {
+                    ImGui::SliderFloat(f.label, &(cover.*f.member), f.minimum, f.maximum, "%.3f", clamp);
+                }
+                if (f.member == &SnowCoverSettings::accumulation)
+                    ImGui::SetItemTooltip("Fraction of base depth added per game hour at full snowfall. Clear skies add nothing.");
+                ImGui::EndDisabled();
+            }
+            if (!snow_controls.empty()) ImGui::SeparatorText("Project settings");
+            for (const auto& control : snow_controls) {
+                float value = cover.value(control);
+                if (ImGui::SliderFloat(control.label, &value, control.minimum, control.maximum, "%.3f", clamp)
+                    && !cover.set(control.key, value)) report_asset_error("Too many project snow settings.");
+            }
+            if (ImGui::Button("Reset snow settings")) {
+                const bool enabled = cover.enabled;
+                cover = SnowCoverSettings{};
+                cover.enabled = enabled;
+            }
+            ImGui::PopID();
+        }
+        if (channels.snow && workspace_section("Separate snow test field", workspace_.snow)) {
+            field_changed |= ImGui::Checkbox("Enable test field", &field.enabled);
+            if (field.enabled) cover.enabled = false;
             field_changed |= ImGui::DragFloat3("Bed center", field.center.data(), 0.05F, -100000, 100000, "%.2f m", clamp);
             field_changed |= ImGui::DragFloat2("Field size (XZ)", field.size.data(), 0.1F, 2, 32, "%.2f m", clamp);
             field_changed |= ImGui::DragFloat("Powder depth", &field.depth, 0.005F, 0.02F, 1, "%.3f m", clamp);
@@ -11809,6 +11854,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             lighting.dynamic = true;
             clock_changed = true;
         }
+        changed |= cover != scene.snow_cover;
         if ((changed || field_changed || ocean_changed || clock_changed) && (!clock_changed || renderer.set_lighting_settings(lighting))) {
             if (play_state_ == EditorPlayState::edit && !weather_editing_) checkpoint_scene(scene);
             if (ocean_changed) {
@@ -11818,7 +11864,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
                 node.transform.translation.y = ocean_level;
             }
             if (clock_changed) scene.lighting = lighting;
-            if (changed) scene.weather = weather;
+            if (changed) { scene.weather = weather; scene.snow_cover = cover; }
             if (field_changed) scene.snow_surface = field;
             if (ocean_changed || field_changed || play_state_ == EditorPlayState::edit) scene.mark_content_changed();
             weather_editing_ = true;

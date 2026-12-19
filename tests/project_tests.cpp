@@ -9,6 +9,7 @@
 #include "gameplay_session.hpp"
 #include "icon_system.hpp"
 #include "ocean_shader.hpp"
+#include "surface_shader.hpp"
 #include "png_encoder.hpp"
 #include "prefab_io.hpp"
 #include "project_system.hpp"
@@ -611,7 +612,20 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     for (const auto variant : nane::ocean_shader_files) {
         write_bytes_file(project / shader_dir / variant, read_binary_file(*bin / "shaders" / variant));
     }
+    manifest.surface_shader = "custom";
+    REQUIRE_MSG(nane::save_project_manifest(manifest, manifest_path, error), error);
+    const auto surfaces = std::filesystem::path("assets/shaders/custom");
+    for (const auto variant : nane::surface_shader_files)
+        write_bytes_file(project / surfaces / variant, read_binary_file(*bin / "shaders" / variant));
+    const auto vertex = project / surfaces / "snow_terrain.vert.spv";
+    write_bytes_file(vertex, read_binary_file(*bin / "shaders/editor_model.frag.spv"));
+    REQUIRE(!nane::ship_project(project, destination, shipped, error));
+    REQUIRE(!std::filesystem::exists(destination));
+    write_bytes_file(vertex, read_binary_file(*bin / "shaders/snow_terrain.vert.spv"));
     REQUIRE_MSG(nane::ship_project(project, destination, shipped, error), error);
+    for (const auto variant : nane::surface_shader_files)
+        REQUIRE(read_binary_file(destination / surfaces / variant) ==
+                read_binary_file(project / surfaces / variant));
     for (const auto variant : nane::ocean_shader_files) {
         REQUIRE(read_binary_file(destination / shader_dir / variant) ==
                 read_binary_file(project / shader_dir / variant));
@@ -619,6 +633,7 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     nane::ProjectManifest installed;
     REQUIRE_MSG(nane::load_project_manifest(destination / nane::project_manifest_filename, installed, error), error);
     REQUIRE(installed.temporal_anti_aliasing && installed.ocean_shader == manifest.ocean_shader);
+    REQUIRE(installed.surface_shader == manifest.surface_shader);
     REQUIRE(shipped.output_directory == std::filesystem::canonical(destination));
 #if defined(_WIN32)
     const std::filesystem::path shipped_executable_name = "shipping_test.exe";
@@ -1140,12 +1155,20 @@ void test_cpp_module_project_and_manifest_round_trip(const std::filesystem::path
         error);
     REQUIRE(loaded.game_module == "bin/my_cpp_game_game.dll");
     REQUIRE(!loaded.editor_light_preview);
+    REQUIRE(!loaded.editor_snow_preview);
     const auto preview_manifest = temp / "preview.json";
     loaded.editor_light_preview = true;
+    loaded.editor_snow_preview = true;
+    loaded.surface_shader = "test_surface";
     REQUIRE_MSG(nane::save_project_manifest(loaded, preview_manifest, error), error);
     nane::ProjectManifest preview{};
     REQUIRE_MSG(nane::load_project_manifest(preview_manifest, preview, error), error);
     REQUIRE(preview.editor_light_preview);
+    REQUIRE(preview.editor_snow_preview);
+    REQUIRE(preview.surface_shader == "test_surface");
+    preview.surface_shader = "../unsafe";
+    REQUIRE(!nane::save_project_manifest(preview, preview_manifest, error));
+    preview.surface_shader.clear();
     preview.game_module.clear();
     REQUIRE(!nane::save_project_manifest(preview, preview_manifest, error));
 
@@ -1311,7 +1334,7 @@ void test_game_module_loader_hardening(const std::filesystem::path& temp) {
     };
 
     std::string error;
-    REQUIRE(!mod.load_lighting_preview(temp / "does_not_exist_game.dll", error));
+    REQUIRE(!mod.load_editor_preview(temp / "does_not_exist_game.dll", true, false, error));
     REQUIRE(!mod.lighting_preview());
     REQUIRE(!mod.is_loaded());
     REQUIRE(!mod.load(temp / "does_not_exist_game.dll", host, false, error));

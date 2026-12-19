@@ -10,9 +10,11 @@ namespace nane {
 // normal undo checkpoint immediately before committing an authored change.
 template<class BeforeEdit>
 bool apply_weather_command(const nlohmann::json& request, SceneDocument& scene,
-                           Renderer& renderer, BeforeEdit before_edit, std::string& error) {
+                           Renderer& renderer, BeforeEdit before_edit, std::string& error,
+                           std::span<const SnowControl> controls = {}) {
     auto patch = request;
     auto next = scene.weather;
+    auto cover = scene.snow_cover;
     auto clock = renderer.lighting_settings();
     bool change_clock = false;
     const auto node = scene.node(scene.visible_ocean());
@@ -57,14 +59,25 @@ bool apply_weather_command(const nlohmann::json& request, SceneDocument& scene,
     if (!patch.contains("sea_state") && patch.contains("storm") && patch["storm"].is_object() &&
         patch["storm"].contains("enabled") && patch["storm"]["enabled"] == true)
         next.sea_state = 1.0F;
-    if (!read_weather(patch, next)) { error = "Invalid weather parameters"; return false; }
+    if (!read_weather(patch, next, &cover)) { error = "Invalid weather parameters"; return false; }
+    if (patch.contains("snow_cover")) {
+        for (const auto& [key, value] : patch.at("snow_cover").items()) {
+            if (key == "enabled" || key == "automatic" ||
+                std::ranges::any_of(snow_cover_fields, [&](const auto& f){ return key == f.key; })) continue;
+            const auto it = std::ranges::find_if(controls, [&](const auto& f){ return key == f.key; });
+            if (it == controls.end() || value < it->minimum || value > it->maximum) {
+                error = "Invalid project snow parameter: " + key;
+                return false;
+            }
+        }
+    }
     if ((next.clouds.enabled || next.rain.enabled || next.snow.enabled) && !renderer.fog_supported()) {
         error = "Clouds and precipitation require sampled depth and HDR blending";
         return false;
     }
     if (change_clock) clock.dynamic = true;
     const bool follow_scene = patch.contains("storm") && patch["storm"].contains("enabled");
-    if (!change_clock && !change_ocean && next == scene.weather) {
+    if (!change_clock && !change_ocean && next == scene.weather && cover == scene.snow_cover) {
         if (follow_scene) renderer.thunderstorm().set_override(std::nullopt);
         return true;
     }
@@ -79,13 +92,22 @@ bool apply_weather_command(const nlohmann::json& request, SceneDocument& scene,
     }
     if (change_clock) scene.lighting = clock;
     scene.weather = next;
+    scene.snow_cover = cover;
+    if (cover.enabled && scene.snow_surface.enabled) {
+        scene.snow_surface.enabled = false;
+        scene.mark_content_changed();
+    }
     renderer.set_weather(next);
     if (follow_scene) renderer.thunderstorm().set_override(std::nullopt);
     return true;
 }
 
-inline nlohmann::json weather_state(const SceneDocument& scene, const Renderer& renderer) {
+inline nlohmann::json weather_state(const SceneDocument& scene, const Renderer& renderer,
+                                    std::span<const SnowControl> controls = {}) {
     auto result = weather_json(scene.weather);
+    result["snow_cover"] = snow_cover_json(scene.snow_cover);
+    for (const auto& control : controls)
+        result["snow_cover"][control.key] = scene.snow_cover.value(control);
     const auto& channels = renderer.weather().channels();
     result["providers"] = {{"weather", renderer.weather().available()}, {"storm", renderer.thunderstorm().available()}, {"clouds", channels.clouds != nullptr},
                            {"snow", channels.snow != nullptr}, {"rain", channels.rain != nullptr}};

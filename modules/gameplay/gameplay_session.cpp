@@ -233,6 +233,24 @@ double GameplayUpdateContext::lighting_hour() const noexcept {
         : (scene.lighting ? scene.lighting->hour : LightingSettings{}.hour);
 }
 
+Precipitation GameplayUpdateContext::precipitation() const noexcept {
+    if (renderer_bridge && renderer_bridge->precipitation)
+        return renderer_bridge->precipitation(renderer_bridge->context);
+    const auto& w = scene.weather;
+    return {w.snow.enabled ? w.snow.intensity : 0.F, w.snow.blizzard,
+            w.rain.enabled ? w.rain.intensity : 0.F};
+}
+
+bool GameplayUpdateContext::set_surface_data(SurfaceData map) const noexcept {
+    return renderer_bridge && renderer_bridge->set_surface_data &&
+        renderer_bridge->set_surface_data(renderer_bridge->context, map);
+}
+
+bool GameplayUpdateContext::set_snow_tile(SnowTile tile) const noexcept {
+    return renderer_bridge && renderer_bridge->set_snow_tile &&
+        renderer_bridge->set_snow_tile(renderer_bridge->context, tile);
+}
+
 bool GameplayUpdateContext::set_runtime_lights(
     std::span<const RuntimePointLight> lights, float scale) const noexcept {
     return renderer_bridge && renderer_bridge->set_runtime_lights &&
@@ -1944,6 +1962,8 @@ void GameplaySession::stop(
         }
         if (renderer_bridge->set_runtime_lights)
             renderer_bridge->set_runtime_lights(renderer_bridge->context, {}, 0.F);
+        if (renderer_bridge->set_surface_data)
+            renderer_bridge->set_surface_data(renderer_bridge->context, {});
         if (renderer_bridge->clear_particle_bursts != nullptr) {
             renderer_bridge->clear_particle_bursts(renderer_bridge->context);
         }

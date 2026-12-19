@@ -22,11 +22,15 @@ struct RuntimeAssetRoot {
     bool project_owned = false;
     bool project_keyboard_shortcuts = false;
     std::string ocean_shader{};
+    std::string surface_shader{};
     bool temporal_anti_aliasing = false;
     bool cluster_lod = false;
     MeshShaderMode mesh_shaders = MeshShaderMode::off;
     float cluster_error_pixels = 1.F;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
+    [[nodiscard]] std::filesystem::path surface_shader_directory() const {
+        return surface_shader.empty() ? std::filesystem::path{} : path / "shaders" / surface_shader;
+    }
     [[nodiscard]] std::filesystem::path ocean_shader_directory() const {
         return ocean_shader.empty() ? std::filesystem::path{} : path / "shaders" / ocean_shader;
     }

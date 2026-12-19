@@ -145,7 +145,7 @@ void Application::initialize(const CliOptions& options) {
     set_crash_stage("project_and_assets_load");
     std::filesystem::path resolved_project_root{};
     std::filesystem::path scene_asset_root{};
-    std::filesystem::path ocean_shader_directory;
+    std::filesystem::path ocean_shader_directory, surface_shader_directory;
     bool project_cluster_lod = false;
     MeshShaderMode project_mesh_shaders = MeshShaderMode::off;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
@@ -166,6 +166,7 @@ void Application::initialize(const CliOptions& options) {
         if (!asset_root) fatal("Unable to locate the runtime assets directory.");
         scene_asset_root = asset_root->path;
         ocean_shader_directory = asset_root->ocean_shader_directory();
+        surface_shader_directory = asset_root->surface_shader_directory();
         project_cluster_lod = asset_root->cluster_lod;
         project_mesh_shaders = asset_root->mesh_shaders;
         scene_draw_capacity = asset_root->scene_draw_capacity;
@@ -213,7 +214,7 @@ void Application::initialize(const CliOptions& options) {
                              options.render_fixture != RenderFixture::subsurface_profiles,
                          lighting, options.render_fixture, options.model_vertex_format, ocean_shader_directory,
                          options.cluster_lod.value_or(project_cluster_lod) && options.visibility_backend != "cpu", scene_draw_capacity,
-                         options.mesh_shaders.value_or(project_mesh_shaders));
+                         options.mesh_shaders.value_or(project_mesh_shaders), surface_shader_directory);
     std::string font_error;
     if (!configure_project_overlay_font(scene_asset_root, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -2152,19 +2153,19 @@ void Application::execute_mcp_command(const McpCommand& command) {
         }
         renderer_.thunderstorm().set_override(command.enabled);
         if (!command.enabled) audio_engine_.stop_thunder();
-        succeed("Weather simulation updated", weather_state(scene_, renderer_));
+        succeed("Weather simulation updated", weather_state(scene_, renderer_, loaded_game_module_.snow_controls()));
         return;
     case McpCommandType::weather_get:
-        succeed("Weather", weather_state(scene_, renderer_));
+        succeed("Weather", weather_state(scene_, renderer_, loaded_game_module_.snow_controls()));
         return;
     case McpCommandType::weather_set: {
         std::string error;
         const auto patch = Json::parse(command.text.data());
-        if (!apply_weather_command(patch, scene_, renderer_, [] {}, error)) {
+        if (!apply_weather_command(patch, scene_, renderer_, [] {}, error, loaded_game_module_.snow_controls())) {
             fail(std::move(error));
             return;
         }
-        succeed("Weather updated", weather_state(scene_, renderer_));
+        succeed("Weather updated", weather_state(scene_, renderer_, loaded_game_module_.snow_controls()));
         return;
     }
     case McpCommandType::render_set_motion_blur: {

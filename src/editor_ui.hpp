@@ -189,6 +189,9 @@ public:
     }
     [[nodiscard]] bool weather_panel_visible() const noexcept;
     void set_weather_preview(bool enabled, Renderer& renderer);
+    bool has_snow_preview = false, project_snow_enabled = false;
+    std::vector<SnowControl> snow_controls;
+    std::optional<float> preview_snow_amount{};
     void stop_play(SceneDocument& scene);
     [[nodiscard]] SceneNodeId selected_node() const noexcept {
         return selected_node_;

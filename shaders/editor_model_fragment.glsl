@@ -10,6 +10,9 @@
 #define NANE_COVERAGE_CLASS
 #endif
 #include "surface_lighting_common.glsl"
+#ifdef NANE_PROJECT_SURFACE
+#include "project_surface.glsl"
+#endif
 #include "tidal_surface.glsl"
 #if defined(NANE_TRANSPARENT_PASS)
 #include "lod_fade.glsl"
@@ -92,6 +95,9 @@ layout(set = 1, binding = 5, std140) uniform MaterialEmission
     vec3 emissiveFactor;
     float normalXYEncoding; // RGB = 0, unsigned XY = 1, signed XY = -1.
     layout(offset = 80) float runtimeEmission;
+#ifdef NANE_PROJECT_SURFACE
+    float surfaceLayer;
+#endif
 } materialEmission;
 
 vec3 safeNormalize(vec3 value, vec3 fallback)
@@ -418,6 +424,9 @@ void main()
     vec3 clampedBaseColor = clamp(baseColor.rgb, vec3(0.0), vec3(1.0));
     vec3 shadedColor = clampedBaseColor;
     vec3 surfaceMaterialParameters = inMaterialParameters.xyz;
+#ifdef NANE_PROJECT_SURFACE
+    float surfaceExposure = 1.0;
+#endif
     PbrLightingComponents lightingComponents;
     lightingComponents.diffuse = vec3(0.0);
     lightingComponents.specular = vec3(0.0);
@@ -430,6 +439,13 @@ void main()
             inMaterialParameters.y * sampledMetallicRoughness.g,
             inMaterialParameters.z * ((pushConstants.padding & 4u) != 0u
                 ? sampledMetallicRoughness.r : 1.0));
+#ifdef NANE_PROJECT_SURFACE
+        if (materialEmission.surfaceLayer > 0.0) {
+            surfaceExposure = shadeProjectSurface(materialEmission.surfaceLayer, inWorldPosition.xz, inUv,
+                dWorldDx.xz, dWorldDy.xz, rawUvDx, rawUvDy, geomNormal,
+                clampedBaseColor, surfaceNormal, surfaceMaterialParameters.y, normVar);
+        }
+#endif
         if (opaqueSkinClass == 0u && (pushConstants.padding & 256u) != 0u) {
             float wet = wetSand(inWorldPosition, frame.oceanParameters.x);
             clampedBaseColor *= mix(vec3(1),vec3(.32,.39,.43),wet);
@@ -486,6 +502,9 @@ void main()
     if (any(greaterThan(materialEmission.emissiveFactor.rgb, vec3(0.0)))) {
         emittedRadiance = textureGrad(materialEmissiveTexture, materialSampleUv, uvDx, uvDy).rgb
             * materialEmission.emissiveFactor.rgb;
+#ifdef NANE_PROJECT_SURFACE
+        emittedRadiance *= surfaceExposure;
+#endif
         if (materialEmission.runtimeEmission > 0.5)
             emittedRadiance *= uintBitsToFloat(lighting.localLightCounts.w);
     }
@@ -531,6 +550,11 @@ void main()
                 * lodPresence,
             vec3(65504.0));
     }
+#ifdef NANE_PROJECT_SURFACE
+    float surfaceOpacity = projectSurfaceOpacity(materialEmission.surfaceLayer, surfaceExposure);
+    premulRgb *= surfaceOpacity;
+    effectiveAlpha *= surfaceOpacity;
+#endif
 #ifdef NANE_SSS_OUTPUT
     outColor = vec4(0.0, 0.0, 0.0, effectiveAlpha);
     outSubsurfaceBase = vec4(premulRgb, effectiveAlpha);

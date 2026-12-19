@@ -63,6 +63,7 @@ private:
     void update_gameplay(float delta_seconds);
     void update_scene_snapshot();
     void update_light_preview();
+    void update_snow_preview(float delta_seconds);
     void update_window_title();
     void shutdown() noexcept;
     [[nodiscard]] std::filesystem::path resolve_save_file_path(
@@ -95,6 +96,7 @@ private:
     std::size_t preview_light_count_ = 0;
     std::optional<float> preview_light_scale_{};
     bool preview_load_pending_ = true;
+    bool snow_ready_ = false, snow_active_ = false;
     std::optional<GameUiFontAtlas> project_overlay_font_{};
     GameplaySession gameplay_{};
     AnimatorRuntimeSystem edit_animator_preview_{};

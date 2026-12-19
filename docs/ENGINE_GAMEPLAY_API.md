@@ -74,9 +74,25 @@ Game modules can edit `SceneDocument::weather.moon` (`MoonSettings`) during play
 
 `SceneDocument::weather.starlight` controls the contribution of stars and the Milky Way to surface and fog lighting. It defaults to `true`. Setting it to `false` keeps the visible night sky and moonlight. `weather.stars.fill` scales this illumination when enabled. `weather.stars.brightness` and `weather.stars.milky_way` control the visible star field and the galactic band independently of the lighting switch. Each level is a whole percentage from 0 to 100 and defaults to 100.
 
+### Project surface shaders
+
+The optional `surface_shader` manifest field names a family in `assets/shaders/<family>`. Use 1 to 64 ASCII letters, digits, underscores or hyphens. Without this field the renderer loads stock stages. Both hosts and the ship tool use the same [variant list](../src/surface_shader.hpp). Supply the full set and validate it with `spirv-val --target-env vulkan1.3`. Shipping checks the expected stage and `main` entry point for each binary.
+
+Compile the SDK templates with `NANE_PROJECT_SURFACE=1` and your project include directory. Implement `shadeProjectSurface` and `projectSurfaceOpacity` in `project_surface.glsl` following the calls in [editor_model_fragment.glsl](../shaders/editor_model_fragment.glsl). Standard model materials can supply a `surface_layer` integer from 1 to 255. Zero skips shading. The custom snow stages include `project_snow_vertex.glsl` and `project_snow_fragment.glsl`. These expose `snowMaterial` and `snowShadingNormal`, including a writable roughness argument.
+
+Pass [SurfaceData](../src/project_surface.hpp) to `ctx.set_surface_data`. The lighting set reserves storage binding 20 for up to 1 MiB of project-defined data. The renderer copies the aligned header and optional static tail before returning. For subsequent updates with the same header size, omit the tail to reuse it. An empty submission zeroes the buffer and clears any tile. Shaders should handle all-zero data before the first submission and after Play stops.
+
+### Snow cover in Weather
+
+Query `nane_service<WeatherChannelV1>(host.services, "nane.weather.snow")` for the optional standard Snow channel. Read blended precipitation from `ctx.precipitation()` and the scene settings from `scene.snow_cover`. The project owns the simulation, history, contacts and materials.
+
+Projects opt into **Weather → Snow cover** with `"editor_snow_preview": true` and export `nane_get_snow_preview_v1`. The editor syncs visible model transforms on scene revisions and copies changed data and tile rows before the next call. It destroys the preview before loading gameplay. The [GameSnowPreview](../src/game_module_api.hpp) table can supply up to 16 additional named numeric controls. Use lowercase ASCII letters, digits and underscores in unique keys. The editor copies this schema so controls remain available while the preview module is unloaded. Read overrides with `settings.value(control)`. Scene files, undo and redo, `weather.get` and `weather.set` use the same flat `weather.snow_cover` keys. Rebuild C++ modules for ABI stamp 23.
+
+With a surface family and no authored test bed, `ctx.set_snow_tile` supplies absolute heights, compaction and soil in a [SnowTile](../src/project_surface.hpp). The first update and any move or layout change require a full tile. The uniform grid is 257 × 257 samples. The wide grid is 385 × 385 with `WideSnowGrid::offset` measured in multiples of the central spacing. X increases along a row and Z decreases between rows. Submit complete changed rows with the original layout, corner, spacing and `first_row`. The renderer rebuilds adjacent normals and uploads changed rows after the frame fence. Send an empty tile to remove it.
+
 ### Snow contact
 
-Enable **Snow on ground** in the Weather panel to author a horizontal snow bed. The scene stores its world-space center, XZ size in metres and powder depth in `snow_surface`. For a walking character, place the bed at the height of the supporting collider. The field holds 513 × 385 height samples. Camera depth and directional shadows use the displaced mesh.
+Enable **Separate snow test field → Enable test field** in the Weather panel to author a horizontal snow bed. The scene stores its world-space center, XZ size in metres and powder depth in `snow_surface`. For a walking character, place the bed at the height of the supporting collider. The field holds 513 × 385 height samples. Camera depth and directional shadows use the displaced mesh.
 
 Game modules receive two callbacks through `GameplayUpdateContext::renderer_bridge`. On a planted foot, query `snow_height(context, world_xz)`, then pass the sole center, its forward direction in world XZ and pressure in (0, 1] to `press_snow`. A second height query gives the compressed surface for foot placement. Outside the field the height query returns an empty optional. A new Play session starts with fresh powder.
 

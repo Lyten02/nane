@@ -97,11 +97,12 @@ bool VulkanRenderer::set_lighting_settings(LightingSettings settings) noexcept {
     return true;
 }
 void VulkanRenderer::create_lighting_resources() {
+    const VkDeviceSize surface_buffer_size = surface_shader_directory_.empty() ? 0U : SurfaceData::capacity;
     const auto &limits = context_->properties().limits;
-    if (limits.maxStorageBufferRange < std::max(
-            local_light_buffer_size, local_light_cluster_buffer_size) ||
+    if (limits.maxStorageBufferRange < std::max({
+            local_light_buffer_size, local_light_cluster_buffer_size, surface_buffer_size}) ||
         limits.maxPerStageDescriptorStorageBuffers < 6U ||
-        limits.maxDescriptorSetStorageBuffers < 9U ||
+        limits.maxDescriptorSetStorageBuffers < (surface_buffer_size ? 10U : 9U) ||
         limits.maxComputeWorkGroupInvocations < 64U ||
         limits.maxComputeWorkGroupSize[0] < 64U ||
         limits.maxComputeWorkGroupCount[0] < maximum_local_lights) {
@@ -183,7 +184,12 @@ void VulkanRenderer::create_lighting_resources() {
     context_->set_debug_name(VK_OBJECT_TYPE_IMAGE_VIEW, handle_value(voxel_storage_view_.get()),
                              "GI mip zero storage view");
     create_lighting_descriptor_layout();
+    surface_data_.resize(static_cast<std::size_t>(surface_buffer_size));
     for (auto &frame : frames_) {
+        frame.surface_revision = frame.surface_tail_revision = 0;
+        if (surface_buffer_size)
+            frame.surface_buffer.create(*context_, surface_buffer_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VMA_MEMORY_USAGE_AUTO, host, "project surface data");
         frame.baked_probe_pose_revision = 0;
         frame.baked_probe_samples_revision = 0;
         frame.baked_probe_buffer.create(*context_, sizeof(BakedProbeHeader) + sizeof(baked_probe_samples_),
@@ -256,10 +262,12 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
         VkDescriptorSetLayoutBinding{17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         VkDescriptorSetLayoutBinding{18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        // Keep the optional binding and its corresponding write last.
+        VkDescriptorSetLayoutBinding{20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     const VkDescriptorSetLayoutCreateInfo layout{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
-        static_cast<std::uint32_t>(bindings.size()), bindings.data()};
+        static_cast<std::uint32_t>(bindings.size()) - (surface_shader_directory_.empty() ? 1U : 0U), bindings.data()};
     VK_CHECK(vkCreateDescriptorSetLayout(
         context_->device(), &layout, nullptr,
         lighting_layout_.put(context_->device(), vkDestroyDescriptorSetLayout)));
@@ -270,7 +278,7 @@ void VulkanRenderer::create_lighting_pipelines() {
     const std::array sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12U},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, surface_data_.empty() ? 12U : 14U},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
     };
     const VkDescriptorPoolCreateInfo pool{
@@ -310,7 +318,11 @@ void VulkanRenderer::create_lighting_pipelines() {
             VkDescriptorImageInfo{VK_NULL_HANDLE, voxel_storage_view_.get(),
                                   VK_IMAGE_LAYOUT_GENERAL},
         };
-        std::array<VkWriteDescriptorSet, 17> writes{};
+        std::array<VkWriteDescriptorSet, 18> writes{};
+        const VkDescriptorBufferInfo surface_info{frame.surface_buffer.handle(), 0, frame.surface_buffer.size()};
+        writes[17] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = frame.lighting_descriptor_set, .dstBinding = 20, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &surface_info};
         const VkDescriptorImageInfo point_depth{point_shadow_map_.sampler(), point_shadow_map_.view(),
             VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
         writes[16] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -358,7 +370,7 @@ void VulkanRenderer::create_lighting_pipelines() {
             }
         }
         vkUpdateDescriptorSets(
-            context_->device(), static_cast<std::uint32_t>(writes.size()),
+            context_->device(), static_cast<std::uint32_t>(writes.size()) - (surface_data_.empty() ? 1U : 0U),
             writes.data(), 0, nullptr);
     }
     const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VoxelPush)};
@@ -709,6 +721,15 @@ void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 
 }
 
 void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent) {
+    // The frame fence has retired all reads of this copy. A new snapshot
+    // reaches each in-flight slot independently, even when the clock stops.
+    if (!surface_data_.empty() && frame.surface_revision != surface_revision_) {
+        const auto bytes = std::span<const std::byte>{surface_data_};
+        frame.surface_buffer.write(frame.surface_tail_revision != surface_tail_revision_ ?
+                                   bytes : bytes.first(surface_header_size_));
+        frame.surface_tail_revision = surface_tail_revision_;
+        frame.surface_revision = surface_revision_;
+    }
     if (frame.baked_probe_pose_revision != baked_probe_pose_revision_) {
         frame.baked_probe_buffer.write(std::as_bytes(std::span{&baked_probe_header_, 1U}));
         frame.baked_probe_pose_revision = baked_probe_pose_revision_;
@@ -1416,6 +1437,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
         frame.voxel_job_buffer.destroy();
         frame.voxel_dirty_buffer.destroy();
         frame.local_light_buffer.destroy();
+        frame.surface_buffer.destroy();
         frame.local_light_cluster_buffer.destroy();
         frame.local_light_statistics_readback.destroy();
         frame.local_light_revision = 0U;
@@ -1439,6 +1461,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
     local_lights_.clear();
     runtime_light_count_ = 0;
     runtime_emission_ = 0.F;
+    (void)set_surface_data({});
     local_lights_upload_.clear();
     local_light_revision_ = 1U;
     local_light_statistics_ = {};

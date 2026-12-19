@@ -353,7 +353,7 @@ if(NANE_HAS_gameplay)
         include(cmake/NaneStandardPlugins.cmake)
         file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/bin/nane-plugin-host.json"
             CONTENT "{\"abi\":1,\"services\":2,\"standard\":true,\"version\":\"${PROJECT_VERSION}\"}\n")
-        foreach(header IN ITEMS nane_services.h nane_physics.h nane_weather.hpp ocean_settings.hpp nane_vegetation.h nane_landscape.h)
+        foreach(header IN ITEMS nane_services.h nane_physics.h nane_weather.hpp nane_snow_cover.hpp ocean_settings.hpp nane_vegetation.h nane_landscape.h)
             configure_file(src/${header} "${CMAKE_BINARY_DIR}/bin/${header}" COPYONLY)
         endforeach()
         configure_file(src/nane_plugin.h "${CMAKE_BINARY_DIR}/bin/nane_plugin.h" COPYONLY)

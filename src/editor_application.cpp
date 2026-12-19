@@ -793,7 +793,8 @@ void EditorApplication::initialize(const CliOptions& options) {
                          options.mcp_stdio, true, true, lighting, RenderFixture::none,
                          options.model_vertex_format, asset_root->ocean_shader_directory(),
                          options.cluster_lod.value_or(asset_root->cluster_lod) && options.visibility_backend != "cpu",
-                         asset_root->scene_draw_capacity, options.mesh_shaders.value_or(asset_root->mesh_shaders));
+                         asset_root->scene_draw_capacity, options.mesh_shaders.value_or(asset_root->mesh_shaders),
+                         asset_root->surface_shader_directory());
     std::string font_error;
     if (!configure_project_overlay_font(asset_root->path, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -1171,6 +1172,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             renderer_.editor_viewport_generation();
         ui_.update_selection_highlight(scene_, renderer_);
         renderer_.set_weather(scene_.weather);
+        if (ui_.play_state() == EditorPlayState::edit) update_snow_preview(delta_seconds);
         renderer_.update_baked_probe_volume(scene_);
         if (ui_.weather_playback_enabled()) {
             renderer_.update_rain_shelters(scene_, camera_.position());
@@ -1428,6 +1430,9 @@ void EditorApplication::synchronize_gameplay_state() {
             preview_light_count_ = 0;
         }
         loaded_game_module_.unload(&gameplay_);
+        if (snow_active_) (void)renderer_.set_surface_data({});
+        snow_ready_ = snow_active_ = false;
+        ui_.preview_snow_amount.reset();
         preview_load_pending_ = true;
         loaded_module_project_root_.clear();
         loaded_module_asset_root_.clear();
@@ -4173,7 +4178,7 @@ void EditorApplication::execute_mcp_command(
             return;
         }
         ui_.set_weather_preview(command.enabled, renderer_);
-        succeed("Weather preview updated", weather_state(scene_, renderer_));
+        succeed("Weather preview updated", weather_state(scene_, renderer_, ui_.snow_controls));
         return;
     case McpCommandType::weather_simulate:
         if (!renderer_.weather().available() || !renderer_.weather().channels().clouds ||
@@ -4185,11 +4190,13 @@ void EditorApplication::execute_mcp_command(
             ui_.set_weather_preview(true, renderer_);
         renderer_.thunderstorm().set_override(command.enabled);
         if (!command.enabled) audio_engine_.stop_thunder();
-        succeed("Weather simulation updated", weather_state(scene_, renderer_));
+        succeed("Weather simulation updated", weather_state(scene_, renderer_, ui_.snow_controls));
         return;
     case McpCommandType::weather_get: {
-        auto state = weather_state(scene_, renderer_);
+        auto state = weather_state(scene_, renderer_, ui_.snow_controls);
         state["editor_panel_open"] = ui_.weather_panel_visible();
+        state["snow_cover_preview"] = snow_active_;
+        if (ui_.preview_snow_amount) state["ground_snow"] = *ui_.preview_snow_amount;
         succeed("Weather", std::move(state));
         return;
     }
@@ -4201,11 +4208,11 @@ void EditorApplication::execute_mcp_command(
                     ui_.checkpoint_scene(scene_);
                     scene_.mark_content_changed();
                 }
-            }, error)) {
+            }, error, ui_.snow_controls)) {
             fail(std::move(error));
             return;
         }
-        succeed("Weather updated", weather_state(scene_, renderer_));
+        succeed("Weather updated", weather_state(scene_, renderer_, ui_.snow_controls));
         return;
     }
     case McpCommandType::render_set_motion_blur: {
@@ -4401,11 +4408,27 @@ void EditorApplication::update_scene_snapshot() {
     if (preview_load_pending_) {
         preview_load_pending_ = false;
         const auto project = inspect_project_directory(ui_.asset_root().parent_path());
-        if (project.state == ProjectDiskState::ready && project.manifest.editor_light_preview) {
+        const auto& manifest = project.manifest;
+        const bool snow = manifest.editor_snow_preview &&
+            nane_service<WeatherChannelV1>(ui_.project_services, "nane.weather.snow");
+        ui_.project_snow_enabled = snow;
+        if (project.state == ProjectDiskState::ready && (manifest.editor_light_preview || snow)) {
             std::string error;
-            if (!loaded_game_module_.load_lighting_preview(resolve_project_game_module_path(project), error))
+            if (!loaded_game_module_.load_editor_preview(resolve_project_game_module_path(project),
+                                                        manifest.editor_light_preview, snow, error))
                 ui_.report_asset_error(std::move(error));
         }
+        ui_.has_snow_preview = loaded_game_module_.snow_preview() != nullptr;
+        ui_.snow_controls.clear();
+        if (const auto* provider = loaded_game_module_.snow_preview())
+            ui_.snow_controls.assign(provider->controls.begin(), provider->controls.end());
+    }
+    snow_ready_ = false;
+    if (const auto* preview = loaded_game_module_.snow_preview();
+        preview && scene_.snow_cover.enabled && !scene_.snow_surface.enabled) {
+        snow_ready_ = preview->sync(loaded_game_module_.snow_instance(), ui_.asset_root(),
+                                    view.models, scene_.instance_id());
+        if (!snow_ready_) ui_.report_asset_error("Cannot prepare snow preview for the visible scene geometry.");
     }
     if (const auto* preview = loaded_game_module_.lighting_preview()) {
         preview_light_scale_.reset();
@@ -4415,6 +4438,34 @@ void EditorApplication::update_scene_snapshot() {
             ui_.report_asset_error("Project lighting preview exceeds the runtime light budget.");
         }
     }
+}
+
+void EditorApplication::update_snow_preview(float delta_seconds) {
+    const auto* preview = loaded_game_module_.snow_preview();
+    if (snow_ready_ && preview && scene_.snow_cover.enabled && !scene_.snow_surface.enabled) {
+        const auto& clock = renderer_.lighting_settings();
+        const auto& weather = renderer_.weather();
+        const auto pos = camera_.position();
+        const bool animate = ui_.weather_playback_enabled();
+        SnowPreviewFrame input{clock.hour, clock.day_seconds, animate ? delta_seconds : 0.F,
+            static_cast<float>(pos.x), static_cast<float>(pos.z), weather.snowfall(),
+            weather.snow().enabled ? weather.snow().blizzard : 0.F,
+            weather.rain().enabled ? weather.rain().intensity : 0.F, animate};
+        SurfaceData map{};
+        SnowTile tile{};
+        const auto result = preview->frame(loaded_game_module_.snow_instance(), scene_.snow_cover, input, map, tile);
+        if ((!result.map_changed || renderer_.set_surface_data(map)) &&
+            (!result.tile_changed || renderer_.set_snow_tile(tile))) {
+            ui_.preview_snow_amount = result.ground;
+            snow_active_ = true;
+            return;
+        }
+        snow_ready_ = false;
+        ui_.report_asset_error("Cannot display the project snow surface.");
+    } else if (!snow_active_) return;
+    (void)renderer_.set_surface_data({});
+    snow_active_ = false;
+    ui_.preview_snow_amount.reset();
 }
 
 void EditorApplication::update_light_preview() {

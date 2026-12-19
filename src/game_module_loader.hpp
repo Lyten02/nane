@@ -26,7 +26,10 @@ public:
         bool shadow_copy_dll,
         std::string& error);
 
-    [[nodiscard]] bool load_lighting_preview(const std::filesystem::path& dll_path, std::string& error);
+    [[nodiscard]] bool load_editor_preview(const std::filesystem::path& dll_path, bool lights, bool snow, std::string& error);
+    [[nodiscard]] const GameSnowPreview* snow_preview() const noexcept { return snow_; }
+    [[nodiscard]] std::span<const SnowControl> snow_controls() const noexcept;
+    [[nodiscard]] GameModuleInstanceId snow_instance() const noexcept { return snow_id_; }
     [[nodiscard]] const GameLightingPreview* lighting_preview() const noexcept { return preview_; }
 
     void unload(GameplaySession* session = nullptr) noexcept;
@@ -46,6 +49,8 @@ public:
 private:
     [[nodiscard]] bool open(const std::filesystem::path& dll_path, bool shadow_copy_dll, std::string& error);
     const GameLightingPreview* preview_ = nullptr; // observer, valid until DLL unload
+    const GameSnowPreview* snow_ = nullptr; // borrowed from the same DLL
+    GameModuleInstanceId snow_id_ = 0;
     void* library_handle_ = nullptr;
     const NaneGameModuleApi* api_ = nullptr;
     GameModuleInstanceId instance_id_ = 0U;

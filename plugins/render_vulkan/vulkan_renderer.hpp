@@ -90,7 +90,8 @@ public:
                     ModelVertexFormat model_vertices = ModelVertexFormat::automatic,
                     const std::filesystem::path& ocean_shader_directory = {}, bool cluster_lod = false,
                     std::uint32_t scene_draw_capacity = default_scene_draw_capacity,
-                    MeshShaderMode mesh_shaders = MeshShaderMode::off);
+                    MeshShaderMode mesh_shaders = MeshShaderMode::off,
+                    const std::filesystem::path& surface_shader_directory = {});
     void set_mesh_shader_drawing(bool enabled) noexcept { mesh_drawing_enabled_ = enabled; }
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept {
         return {mesh_shader_mode_, mesh_draws_, mesh_terrain_draws_, mesh_shader_mode_ != MeshShaderMode::off && mesh_drawing_enabled_};
@@ -116,6 +117,8 @@ public:
         return lighting_statistics_;
     }
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
+    [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;
+    [[nodiscard]] bool set_snow_tile(SnowTile tile) noexcept;
     [[nodiscard]] std::uint32_t local_light_count() const noexcept {
         return static_cast<std::uint32_t>(local_lights_.size());
     }
@@ -938,7 +941,7 @@ private:
         const GpuTexture& emissive,
         const glm::vec4& emissive_factor,
         const GrassWindUniform& grass_wind,
-        std::string& error, std::array<glm::vec4, 2> impostor = {});
+        std::string& error, std::array<glm::vec4, 2> impostor = {}, std::uint8_t layer = 0);
     [[nodiscard]] std::optional<std::uint32_t>
         find_or_load_editor_model(
             const std::filesystem::path& asset_root,
@@ -1105,6 +1108,9 @@ private:
     std::vector<GpuPunctualLight> local_lights_upload_{};
     std::uint32_t runtime_light_count_ = 0;
     float runtime_emission_ = 0.F;
+    std::vector<std::byte> surface_data_;
+    std::size_t surface_header_size_ = 0;
+    std::uint64_t surface_revision_ = 1, surface_tail_revision_ = 1;
     std::uint64_t local_light_revision_ = 1U;
     LocalLightBackend local_light_backend_ = LocalLightBackend::automatic;
     LocalLightStatistics local_light_statistics_{};
@@ -1167,6 +1173,7 @@ private:
     GraphicsPipeline* aa_sky_pipeline_{};
     bool wireframe_ = false;
     std::filesystem::path ocean_shader_directory_{};
+    std::filesystem::path surface_shader_directory_{};
     struct WaterPipelines {
         GraphicsPipeline* ocean{};
         GraphicsPipeline* inland{};

@@ -108,6 +108,7 @@ struct CookedModelMaterial {
     // high 16 bits hold cutoff.
     // Matches the per-draw fragment push constant without changing instance ABI.
     std::uint32_t coverage = 0U;
+    std::uint8_t surface_layer{}; // Opaque project material tag. Zero bypasses the extension.
 };
 
 struct CookedModelLodReference {

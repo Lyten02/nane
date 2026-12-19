@@ -884,11 +884,13 @@ bool save_scene_file(
         const auto& s = scene.snow_surface;
         metadata["snow_surface"] = {{"enabled", s.enabled}, {"center", s.center}, {"size", s.size}, {"depth", s.depth}};
     }
-    if (!valid_weather(scene.weather)) {
+    if (!valid_weather(scene.weather) || !valid_snow_cover(scene.snow_cover) ||
+        (scene.snow_cover.enabled && scene.snow_surface.enabled)) {
         error = "Invalid scene weather settings.";
         return false;
     }
     if (scene.weather != WeatherSettings{}) metadata["weather"] = weather_json(scene.weather);
+    if (scene.snow_cover != SnowCoverSettings{}) metadata["weather"]["snow_cover"] = snow_cover_json(scene.snow_cover);
     if (const auto& floor = scene.ocean_bathymetry) {
         if (!floor->valid()) {
             error = "Invalid ocean bathymetry bounds.";
@@ -1930,7 +1932,8 @@ bool load_scene_file(
                 moon->erase("azimuth");
                 moon->erase("elevation");
             }
-            if (!read_weather(*weather, loaded.weather)) {
+            if (!read_weather(*weather, loaded.weather, &loaded.snow_cover) ||
+                (loaded.snow_cover.enabled && loaded.snow_surface.enabled)) {
                 error = "Invalid scene weather settings.";
                 return false;
             }

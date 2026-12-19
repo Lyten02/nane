@@ -12,6 +12,37 @@
 #include <glm/gtc/bitfield.hpp>
 
 namespace nane {
+bool VulkanRenderer::set_snow_tile(SnowTile tile) noexcept {
+    const auto previous = snow_surface_.revision();
+    if (!snow_surface_.set_tile(tile)) return false;
+    shadow_dirty_ |= previous != snow_surface_.revision();
+    return true;
+}
+
+bool VulkanRenderer::set_surface_data(SurfaceData data) noexcept {
+    if (!data.valid() || data.header.size() + data.tail.size() > surface_data_.size()) return false;
+    if (data.header.empty()) {
+        (void)set_snow_tile({});
+        if (!surface_header_size_) return true;
+        std::ranges::fill(surface_data_, std::byte{});
+        surface_header_size_ = 0;
+        ++surface_tail_revision_;
+    } else {
+        if (data.tail.empty() && surface_header_size_ && data.header.size() != surface_header_size_)
+            return false;
+        surface_header_size_ = data.header.size();
+        std::memcpy(surface_data_.data(), data.header.data(), data.header.size());
+        if (!data.tail.empty()) {
+            const auto tail = std::span{surface_data_}.subspan(surface_header_size_);
+            std::memcpy(tail.data(), data.tail.data(), data.tail.size());
+            std::ranges::fill(tail.subspan(data.tail.size()), std::byte{});
+            ++surface_tail_revision_;
+        }
+    }
+    ++surface_revision_;
+    return true;
+}
+
 bool VulkanRenderer::set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept {
     const auto base = local_lights_.size() - runtime_light_count_;
     if (!std::isfinite(scale) || scale < 0.F || scale > 1.F || lights.size() > max_runtime_point_lights ||

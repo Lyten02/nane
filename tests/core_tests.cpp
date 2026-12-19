@@ -2349,6 +2349,7 @@ int main(int argc, char** argv) {
         source_scene.tone_mapper = nane::ToneMapper::gt7;
         source_scene.exposure = nane::ExposureSettings{.compensation_ev = 4.830075F};
         source_scene.snow_surface = {true, {3,0,-7}, {12,8}, 0.25F};
+        source_scene.snow_cover = {.automatic=false, .depth=.17F, .amount=.32F, .limit=.63F, .accumulation=.9F};
         source_scene.weather = {.clouds = {.enabled = true, .coverage = 0.73F, .density = 1.25F,
             .base_height = 370, .thickness = 180, .wind_direction = 283, .wind_speed = 18,
             .shadow_strength = 0.8F, .variation_chance = 0.1F, .variation_amount = 0.65F,
@@ -2433,6 +2434,7 @@ int main(int argc, char** argv) {
                 loaded_scene.tone_mapper == nane::ToneMapper::gt7 &&
                 loaded_scene.exposure == source_scene.exposure &&
                 loaded_scene.weather == source_scene.weather && loaded_scene.snow_surface == source_scene.snow_surface &&
+                loaded_scene.snow_cover == source_scene.snow_cover &&
                 loaded_scene.lighting && loaded_scene.lighting->sun_tint == source_scene.lighting->sun_tint &&
                 loaded_scene.lighting->sky_tint == source_scene.lighting->sky_tint &&
                 loaded_scene.fog && loaded_scene.fog->enabled &&

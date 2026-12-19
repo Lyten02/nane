@@ -1,3 +1,6 @@
+#ifdef NANE_PROJECT_SURFACE
+#include "project_snow_fragment.glsl"
+#else
 // Filter the crust and crystal response by the projected grain size.
 vec3 snowShadingNormal(vec3 normal, inout vec3 baseColor, out float crystals) {
     vec2 grains = inWorldPosition.xz * 180.0;
@@ -18,3 +21,4 @@ vec3 snowShadingNormal(vec3 normal, inout vec3 baseColor, out float crystals) {
     crystals = resolved * smoothstep(0.27,0.47,facet.x) * pow(max(dot(shadingNormal,h),0.0),96.0);
     return shadingNormal;
 }
+#endif
