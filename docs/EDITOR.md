@@ -34,7 +34,8 @@ For a renderer comparison, set one of these environment variables to `0` before 
 | Select a group | Shift-click in Scene View or Hierarchy to add or remove an object. Ctrl-click also works. The last added object is active. |
 | Pick a scatter placement | With a layer or preset selected, Alt-click one of its instances in Scene View. |
 | Move, rotate or scale | W, E or R. Choose World or Local space. Hold Ctrl for temporary snapping. |
-| Duplicate or delete | Ctrl+D duplicates the selection. Delete removes it. Both include descendants. |
+| Duplicate | Ctrl+D in Scene View duplicates the selection and its descendants. |
+| Delete | Press Delete in Scene Hierarchy, Inspector or Scene View to remove the selection and its descendants. Ctrl+Z restores them. |
 | Test the scene | F5 enters Play. Pause freezes simulation. Stop restores the authoring snapshot and editor camera. |
 | Release or capture the pointer in Play | Esc releases the cursor. Click the viewport to resume camera input. |
 | Open a separate game window | Press F6 during Play. |

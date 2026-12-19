@@ -414,6 +414,7 @@ private:
         SceneDocument& scene,
         Renderer& renderer,
         FlyCamera& camera);
+    void handle_scene_delete_shortcut(const SceneDocument& scene);
     void build_hierarchy(SceneDocument& scene);
     void build_inspector(
         SceneDocument& scene,

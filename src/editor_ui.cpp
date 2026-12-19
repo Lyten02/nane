@@ -3398,6 +3398,21 @@ void EditorUi::build_toolbar(
 
 }
 
+void EditorUi::handle_scene_delete_shortcut(const SceneDocument& scene) {
+    if (!ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
+        play_state_ != EditorPlayState::edit || !scene.valid(selected_node_) ||
+        !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
+        ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive() ||
+        ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) ||
+        ImGui::IsMouseDown(ImGuiMouseButton_Right) || ImGuizmo::IsUsing()) {
+        return;
+    }
+#ifdef NANE_EDITOR_WHITEBOX
+    if (white_box_.placing()) return;
+#endif
+    pending_delete_ = selected_node_;
+}
+
 void EditorUi::build_hierarchy(SceneDocument& scene) {
     ImGui::SetNextWindowSize(
         ImVec2(310.0F, 570.0F), ImGuiCond_FirstUseEver);
@@ -3411,6 +3426,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
         "Find in scene",
         hierarchy_filter_.data(),
         hierarchy_filter_.size()));
+    handle_scene_delete_shortcut(scene);
     if (ImGui::SmallButton("Expand all")) {
         std::vector<SceneHierarchyRow> all_rows;
         all_rows.reserve(scene.size());
@@ -3528,7 +3544,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
                 ImGui::Separator();
                 if (ImGui::MenuItem(
                         "Delete",
-                        nullptr,
+                        "Delete",
                         false,
                         play_state_ == EditorPlayState::edit)) {
                     delete_confirmation_ = row.id;
@@ -3675,6 +3691,8 @@ void EditorUi::build_inspector(
         ImGui::End();
         return;
     }
+    // Picking in either the hierarchy or the viewport can move focus here.
+    handle_scene_delete_shortcut(scene);
     const bool preview_locked = sequencer_preview_active();
     const auto selected = scene.node(selected_node_);
     if (!selected) {
@@ -7388,6 +7406,7 @@ void EditorUi::draw_viewport_content(
         static_cast<void>(focus_selection(scene, renderer, camera));
         focus_selection_requested_ = false;
     }
+    handle_scene_delete_shortcut(scene);
     if (viewport_shortcuts && !placing_piece) {
         if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_W, false)) {
             workspace_.operation = EditorGizmoOperation::translate;
@@ -7408,10 +7427,6 @@ void EditorUi::draw_viewport_content(
                     scene, duplicated_nodes, duplicate_error)) {
                 asset_error_ = std::move(duplicate_error);
             }
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) &&
-            scene.valid(selected_node_)) {
-            pending_delete_ = selected_node_;
         }
     }
 
