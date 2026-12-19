@@ -27,6 +27,7 @@ bool check_workspace() {
         Session editor;
         ImGui::LoadIniSettingsFromMemory(legacy);
         auto& w = editor.workspace;
+        if (w.camera_speed_multiplier != 1.0F) return false;
         if (!w.panels.weather || w.panels.material || !w.panels.audio_input) return false;
 
         // Loading a previously docked Weather window with no provider hides it
@@ -39,6 +40,7 @@ bool check_workspace() {
         w.panels.participants = w.panels.material = w.panels.white_box = true;
         w.panels.sequencer = w.panels.navigation_ai = w.panels.audio_input = false;
         w.skeleton = w.splines = w.navigation = w.viewport_stats = false;
+        w.camera_speed_multiplier = 37.25F;
         w.wireframe = w.weather_preview = true;
         w.asset_grid = false;
         w.compact_ui = true;
@@ -77,6 +79,7 @@ bool check_workspace() {
         expected.panels.weather = false;
         if (editor.workspace != expected) return false;
         ImGui::LoadIniSettingsFromMemory("[Nane][Workspace]\nWeather=2\nOperation=-1\nSpace=9\n"
+            "CameraSpeedMultiplier=0\nCameraSpeedMultiplier=101\nCameraSpeedMultiplier=nan\n"
             "TranslationSnap=nan\nScaleSnap=0\nRotationSnap=1000\nTimelineZoom=2oops\n"
             "WindowWidth=99999999999999999\nUnknown=3\nSequencer=0\n");
         expected = {};

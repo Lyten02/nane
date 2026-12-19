@@ -1122,8 +1122,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             input_actions_.begin_frame(delta_seconds);
             if (ui_.play_state() == EditorPlayState::edit) {
                 if (!ui_.sequencer_locks_edit_camera()) {
-                    camera_.update(
-                        ui_.camera_input(), delta_seconds);
+                    ui_.update_edit_camera(camera_, delta_seconds);
                 }
                 const SkeletalAssetProvider skeletal_provider =
                     make_renderer_skeletal_provider(&renderer_);

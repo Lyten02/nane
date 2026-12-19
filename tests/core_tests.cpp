@@ -1455,6 +1455,20 @@ int main(int argc, char** argv) {
         expect(
             close_to(boosted.position().z, -1.2, 0.0001),
             "camera shift boost multiplies movement speed");
+
+        input = {};
+        input.up = true;
+        camera.update(input, 1.0F, 100.0F);
+        expect(close_to(camera.position().y, 30.0, 0.0001),
+               "camera speed scales vertical movement after the frame delta clamp");
+        input.boost = true;
+        camera.update(input, 0.05F, 100.0F);
+        expect(close_to(camera.position().y, 150.0, 0.0001),
+               "shift boost stacks with the camera speed multiplier");
+        input.boost = false;
+        camera.update(input, 0.05F, 0.1F);
+        expect(close_to(camera.position().y, 150.03, 0.0001),
+               "camera speed can be reduced for precision work");
     }
 
     {

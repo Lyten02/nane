@@ -35,12 +35,16 @@ struct EditorPanels {
 // Only workspace preferences belong here. Document data, active tools and
 // operations (Play, sharing, imports, pending edits) have separate lifetimes.
 struct EditorWorkspace {
+    static constexpr float min_camera_speed_multiplier = 0.1F;
+    static constexpr float max_camera_speed_multiplier = 100.0F;
+
     bool has_section = false;
     EditorPanels panels{};
     bool skeleton = true;
     bool splines = true;
     bool navigation = true;
     bool viewport_stats = true;
+    float camera_speed_multiplier = 1.0F;
     bool compact_ui = false;
     bool asset_grid = true;
     bool wireframe = false;

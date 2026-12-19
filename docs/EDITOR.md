@@ -27,6 +27,7 @@ For a renderer comparison, set one of these environment variables to `0` before 
 | Action | Control |
 | --- | --- |
 | Fly around Scene View | Hold the right mouse button and use WASD. E/Q move vertically. Shift accelerates. |
+| Adjust flight speed | Drag **Camera speed** in the Scene View toolbar, or open its options menu in a narrow view. The slider ranges from 0.1× to 100×. At 1× the camera moves at 6 m/s. Shift multiplies the selected speed by four. The editor remembers the setting per project. |
 | Fill the screen with the rendered scene | F11 toggles fullscreen Scene View. In Edit mode, click or Shift-click objects and use the gizmo with W, E or R. Press F11 again to restore the editor layout. |
 | Show or hide scene rendering statistics | F9 toggles FPS, CPU and GPU frame times, triangle and node counts, and render resolution in either view. |
 | Select and frame an object | Click the object or its Hierarchy entry, then press F to frame the active object. Click empty space to clear. |

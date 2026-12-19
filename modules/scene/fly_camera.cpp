@@ -41,6 +41,13 @@ void FlyCamera::set_roll_radians(const float roll_radians) noexcept {
 void FlyCamera::update(
     const FlyCameraInput& input,
     const float delta_seconds) noexcept {
+    update(input, delta_seconds, 1.0F);
+}
+
+void FlyCamera::update(
+    const FlyCameraInput& input,
+    const float delta_seconds,
+    const float speed_multiplier) noexcept {
     const bool valid_mouse =
         std::isfinite(input.mouse_delta_x) &&
         std::isfinite(input.mouse_delta_y);
@@ -81,8 +88,9 @@ void FlyCamera::update(
         return;
     }
     movement *= 1.0F / std::sqrt(length_squared);
-    const float speed = config_.movement_speed *
+    const float speed = config_.movement_speed * speed_multiplier *
         (input.boost ? config_.boost_multiplier : 1.0F);
+    if (!std::isfinite(speed) || speed <= 0.0F) return;
     position_ += movement * speed * clamped_delta;
 }
 

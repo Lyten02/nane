@@ -169,8 +169,8 @@ public:
     [[nodiscard]] std::optional<RenderExtent>
         consume_viewport_resize(
             std::chrono::steady_clock::time_point now) noexcept;
-    [[nodiscard]] FlyCameraInput camera_input() const noexcept {
-        return camera_input_;
+    void update_edit_camera(FlyCamera& camera, float delta_seconds) const noexcept {
+        camera.update(camera_input_, delta_seconds, workspace_.camera_speed_multiplier);
     }
     [[nodiscard]] GameplayFrameInput gameplay_input(
         float delta_seconds) noexcept;

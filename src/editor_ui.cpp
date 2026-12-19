@@ -7259,6 +7259,36 @@ SceneNodeId EditorUi::place_white_box(SceneDocument& scene, const WhiteBoxTool& 
 }
 #endif
 
+namespace {
+
+struct SceneToolsLayout {
+    ImVec2 size;
+    bool inline_speed;
+};
+
+SceneToolsLayout scene_tools_layout(float image_width, bool compact) {
+    const float side = std::max(ImGui::GetFrameHeight(), compact ? 26.0F : 30.0F);
+    const float buttons = side * 4 + 20;
+    const float slider = ImGui::GetFontSize() * 11.0F;
+    const bool fits = image_width >= buttons + slider + 20.0F;
+    return {{buttons + (fits ? slider : 0.0F), side + 10}, fits};
+}
+
+void camera_speed_slider(EditorWorkspace& workspace) {
+    ImGui::SetNextItemWidth(-1.0F);
+    ImGui::SliderFloat("##CameraSpeed", &workspace.camera_speed_multiplier,
+        EditorWorkspace::min_camera_speed_multiplier, EditorWorkspace::max_camera_speed_multiplier,
+        "Camera speed  %.2fx", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::IsItemHovered()) {
+        const FlyCameraConfig config{};
+        const float speed = config.movement_speed * workspace.camera_speed_multiplier;
+        ImGui::SetTooltip("Fly at %.2f m/s  |  Shift: %.2f m/s\nCtrl-click to type a multiplier.",
+                          speed, speed * config.boost_multiplier);
+    }
+}
+
+} // namespace
+
 void EditorUi::draw_scene_image(
     const SceneDocument& scene, Renderer& renderer, const PerformanceSnapshot& performance,
     const std::chrono::steady_clock::time_point now, const bool fullscreen) {
@@ -7325,7 +7355,9 @@ void EditorUi::draw_scene_image(
         const ImVec2 minimum = ImGui::GetItemRectMin();
         const ImVec2 maximum = ImGui::GetItemRectMax();
         const float x = std::max(minimum.x + 10.0F, maximum.x - ImGui::CalcTextSize(stats).x - 39.0F);
-        const float y = minimum.y + ((!fullscreen && x < minimum.x + 290.0F) ? 60.0F : 10.0F);
+        const auto tools = scene_tools_layout(maximum.x - minimum.x, ui_kit_.compact());
+        const bool below_tools = play_state_ == EditorPlayState::edit && x < minimum.x + tools.size.x + 20.0F;
+        const float y = minimum.y + (below_tools ? tools.size.y + 20.0F : 10.0F);
         ImDrawList* draw = ImGui::GetWindowDrawList();
         draw->PushClipRect(minimum, maximum, true);
         ui_kit_.viewport_badge(ImVec2(x, y), stats, EditorTone::neutral);
@@ -7748,8 +7780,8 @@ void EditorUi::draw_viewport_content(
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4, 4));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3, 3));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_WindowBg));
-        const float side = std::max(ImGui::GetFrameHeight(), ui_kit_.compact() ? 26.0F : 30.0F);
-        const bool tools = ImGui::BeginChild("##SceneTools", ImVec2(side * 4 + 20, side + 10),
+        const auto layout = scene_tools_layout(image_width, ui_kit_.compact());
+        const bool tools = ImGui::BeginChild("##SceneTools", layout.size,
             ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         ImGui::PopStyleColor();
         ImGui::PopStyleVar(2);
@@ -7763,10 +7795,20 @@ void EditorUi::draw_viewport_content(
             operation(EditorIcon::move, "Move (W)", EditorGizmoOperation::translate);
             operation(EditorIcon::rotate, "Rotate (E)", EditorGizmoOperation::rotate);
             operation(EditorIcon::scale, "Scale (R)", EditorGizmoOperation::scale);
-            if (ui_kit_.icon_button("SceneOptions", EditorIcon::options, "Orientation, snap and overlays"))
+            if (ui_kit_.icon_button("SceneOptions", EditorIcon::options,
+                    layout.inline_speed ? "Orientation, snap and overlays" : "Camera speed, orientation, snap and overlays"))
                 ImGui::OpenPopup("SceneOptionsMenu");
+            if (layout.inline_speed) {
+                ImGui::SameLine(0.0F, 6.0F);
+                ImGui::SetCursorPosY((layout.size.y - ImGui::GetFrameHeight()) * 0.5F);
+                camera_speed_slider(workspace_);
+            }
             ImGui::PopStyleVar();
             if (ImGui::BeginPopup("SceneOptionsMenu")) {
+                if (!layout.inline_speed) {
+                    camera_speed_slider(workspace_);
+                    ImGui::Separator();
+                }
                 ImGui::SetNextItemWidth(82.0F);
                 const char* const spaces[] = {"World", "Local"};
                 int space_index = workspace_.space == EditorGizmoSpace::world ? 0 : 1;

@@ -40,6 +40,7 @@ public:
         float roll_radians = 0.0F) noexcept;
 
     void update(const FlyCameraInput& input, float delta_seconds) noexcept;
+    void update(const FlyCameraInput& input, float delta_seconds, float speed_multiplier) noexcept;
     void focus(glm::vec3 target, float distance) noexcept;
     void set_roll_radians(float roll_radians) noexcept;
 

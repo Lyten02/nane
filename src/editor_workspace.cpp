@@ -28,6 +28,8 @@ void fields(EditorWorkspace& w, Visit visit) {
     visit("Splines", w.splines);
     visit("NavigationOverlay", w.navigation);
     visit("ViewportStats", w.viewport_stats);
+    visit("CameraSpeedMultiplier", w.camera_speed_multiplier,
+          EditorWorkspace::min_camera_speed_multiplier, EditorWorkspace::max_camera_speed_multiplier);
     visit("CompactUi", w.compact_ui);
     visit("AssetGrid", w.asset_grid);
     visit("Wireframe", w.wireframe);
