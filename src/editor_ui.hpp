@@ -180,6 +180,7 @@ public:
     [[nodiscard]] bool separate_window_supported() const noexcept {
         return platform_windows_enabled_;
     }
+    void set_scene_sky_visible(bool visible) noexcept { scene_sky_visible_ = visible; }
     [[nodiscard]] EditorPlayState play_state() const noexcept {
         return play_state_;
     }
@@ -506,6 +507,11 @@ private:
     InputActionSystem* input_actions_ = nullptr;
     GameplaySession* gameplay_session_ = nullptr;
     AnimatorRuntimeSystem* edit_animator_preview_ = nullptr;
+    bool scene_sky_visible_ = false;
+    [[nodiscard]] bool grid_visible() const noexcept {
+        return workspace_.backdrop == EditorBackdrop::grid ||
+            (workspace_.backdrop == EditorBackdrop::automatic && !scene_sky_visible_);
+    }
     EditorWorkspace workspace_{};
     EditorWorkspace previous_workspace_{};
     std::string workspace_filename_{};
@@ -561,6 +567,12 @@ private:
     ScenePick placement_pick_{};
     std::uint64_t selection_epoch_ = 0;
     bool focus_inspector_ = false;
+    bool focus_default_tabs_ = false;
+    // Preserve the tab selected in each saved dock during initial submission.
+    // A panel subsequently opened from Window should take focus as usual.
+    [[nodiscard]] ImGuiWindowFlags panel_flags() const noexcept {
+        return default_layout_initialized_ ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoFocusOnAppearing;
+    }
     SceneNodeId pending_delete_{};
     SceneNodeId pending_duplicate_{};
     SceneNodeId delete_confirmation_{};

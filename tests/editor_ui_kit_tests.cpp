@@ -36,6 +36,24 @@ bool widgets() {
         ImGui::Render();
         valid &= ImGui::GetDrawData()->TotalVtxCount > 0;
     }
+#ifdef NANE_UI_KIT_DESKTOP
+    kit.use_desktop_style();
+    valid &= kit.compact() && ImGui::GetStyle().FrameRounding == 0.F;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowSize({400, 320});
+    if (ImGui::Begin("Studio widgets")) {
+        int count = 3;
+        float length = 1.5F;
+        valid &= !kit.parameter("Count", count, 1, 8);
+        valid &= !kit.parameter("Length", length, .5F, 4.F);
+        valid &= !kit.parameter("Fixed", count, 3, 3);
+        valid &= count == 3 && length == 1.5F;
+        kit.orientation_marker({130.F, 160.F}, {{{1,0},{0,-1},{0,0}}});
+    }
+    ImGui::End();
+    ImGui::Render();
+    valid &= ImGui::GetDrawData()->TotalVtxCount > 0;
+#endif
     kit.shutdown();
     ImGui::DestroyContext();
     return valid;

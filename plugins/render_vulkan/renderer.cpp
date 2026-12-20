@@ -1069,6 +1069,23 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     has_grass_waves_ = false;
 }
 
+void VulkanRenderer::set_studio_grid(float major_metres, float contact_radius) noexcept {
+#if NANE_EDITOR_ENABLED
+    if (!editor_output_enabled_ || !std::isfinite(major_metres)) major_metres = 0.F;
+    const float step = major_metres > 0.F ? std::clamp(major_metres, .01F, 1000.F)
+                                        : major_metres < 0.F ? -1.F : 0.F;
+    const float radius = step != 0.F && std::isfinite(contact_radius)
+        ? std::clamp(contact_radius, 0.F, 1000.F) : 0.F;
+    if (step == studio_grid_metres_ && radius == studio_contact_radius_) return;
+    studio_grid_metres_ = step;
+    studio_contact_radius_ = radius;
+    invalidate_temporal_history();
+#else
+    static_cast<void>(major_metres);
+    static_cast<void>(contact_radius);
+#endif
+}
+
 void VulkanRenderer::shutdown() noexcept {
     if (context_ == nullptr) {
         return;
@@ -1134,6 +1151,7 @@ void VulkanRenderer::shutdown() noexcept {
     editor_sun_visible_ = false;
     authored_scene_enabled_ = false;
     editor_output_enabled_ = false;
+    studio_grid_metres_ = studio_contact_radius_ = 0.F;
     overlay_picking = false;
     clear_skinned_model_poses();
     destroy_skinning_resources();
@@ -11991,7 +12009,7 @@ void VulkanRenderer::record_commands(
             bool draw_terrain = !visibility_only && !instancing && fixture_ != RenderFixture::material_spheres &&
                                 fixture_ != RenderFixture::subsurface_profiles;
 #if NANE_EDITOR_ENABLED
-            draw_sky &= !authored_scene_enabled_ || editor_sky_visible_;
+            draw_sky &= !authored_scene_enabled_ || editor_sky_visible_ || studio_grid_metres_ != 0.F;
             draw_terrain &= !authored_scene_enabled_ || editor_terrain_visible_ || snow_surface_.enabled();
             const auto& model_draws = gpu_visibility_active_ ? editor_model_draws_ : visible_model_draws_;
             const bool include_models = !depth_only || active_depth_prepass == DepthPrepass::full;
@@ -12537,7 +12555,23 @@ void VulkanRenderer::record_commands(
             if (draw_sky) {
                 // Fill the background before compositing translucent water.
                 sky_pipeline->bind(command_buffer);
+#if NANE_EDITOR_ENABLED
+                // Mesh coverage can overwrite the last push word. Use the sky's
+                // two fragment words here and restore the frame index afterwards.
+                const bool backdrop = studio_grid_metres_ != 0.F;
+                if (backdrop || !model_draws.empty()) {
+                    const std::array sky_settings{studio_contact_radius_, studio_grid_metres_};
+                    vkCmdPushConstants(command_buffer, pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       8U, sizeof(sky_settings), sky_settings.data());
+                }
+#endif
                 vkCmdDraw(command_buffer, 3, 1, 0, 0);
+#if NANE_EDITOR_ENABLED
+                if (backdrop || !model_draws.empty()) {
+                    vkCmdPushConstants(command_buffer, pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(push_constants), &push_constants);
+                }
+#endif
             }
 #if NANE_EDITOR_ENABLED
             if (wireframe_ && !depth_only && mode_ != RunMode::instancing && authored_scene_enabled_) {

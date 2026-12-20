@@ -152,6 +152,9 @@ DepthPrepass Renderer::depth_prepass() const noexcept {
 bool Renderer::wireframe_supported() const noexcept { return state_->renderer.wireframe_supported(); }
 bool Renderer::wireframe() const noexcept { return state_->renderer.wireframe(); }
 bool Renderer::set_wireframe(bool enabled) noexcept { return state_->renderer.set_wireframe(enabled); }
+void Renderer::set_studio_grid(float major_metres, float contact_radius) noexcept {
+    state_->renderer.set_studio_grid(major_metres, contact_radius);
+}
 
 DepthPrepass Renderer::depth_prepass_actual() const noexcept {
     return state_->renderer.depth_prepass_actual();

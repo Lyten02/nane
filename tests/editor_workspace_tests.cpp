@@ -43,7 +43,9 @@ bool check_workspace() {
         w.camera_speed_multiplier = 37.25F;
         w.wireframe = w.weather_preview = true;
         w.asset_grid = false;
-        w.compact_ui = true;
+        w.compact_ui = false;
+        w.viewport_stats = true;
+        w.backdrop = nane::EditorBackdrop::grid;
         w.operation = nane::EditorGizmoOperation::scale;
         w.space = nane::EditorGizmoSpace::local;
         w.snap = true;
@@ -78,7 +80,7 @@ bool check_workspace() {
         ImGui::LoadIniSettingsFromMemory(settings.c_str());
         expected.panels.weather = false;
         if (editor.workspace != expected) return false;
-        ImGui::LoadIniSettingsFromMemory("[Nane][Workspace]\nWeather=2\nOperation=-1\nSpace=9\n"
+        ImGui::LoadIniSettingsFromMemory("[Nane][Workspace]\nWeather=2\nBackdrop=999\nOperation=-1\nSpace=9\n"
             "CameraSpeedMultiplier=0\nCameraSpeedMultiplier=101\nCameraSpeedMultiplier=nan\n"
             "TranslationSnap=nan\nScaleSnap=0\nRotationSnap=1000\nTimelineZoom=2oops\n"
             "WindowWidth=99999999999999999\nUnknown=3\nSequencer=0\n");

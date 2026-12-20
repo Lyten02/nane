@@ -3,6 +3,7 @@
 #define NANE_SKY 1
 #include "lighting_common.glsl"
 #include "sky_moon.glsl"
+#include "studio_grid.glsl"
 #include "subsurface_output.glsl"
 
 layout(location = 0) in vec2 inNdc;
@@ -35,7 +36,11 @@ void main()
         normalize(worldPosition - frame.cameraPosition.xyz);
 
     vec3 outputSky;
-    if(lighting.options.x>0.5 || lighting.cloudWindShadow.w>0.5) {
+    vec3 planePosition;
+    float planeWeight;
+    if (studio.majorMetres != 0.) {
+        outputSky = studioBackground(frame.cameraPosition.xyz, viewDirection, planePosition, planeWeight);
+    } else if(lighting.options.x>0.5 || lighting.cloudWindShadow.w>0.5) {
         outputSky=celestialSky(viewDirection);
     } else {
         // Equirectangular lookup: +Y is the zenith. The U coordinate repeats so

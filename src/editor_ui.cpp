@@ -1838,7 +1838,22 @@ void EditorUi::initialize(
     if (platform_windows_enabled_) {
         io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     }
-    ui_kit_.initialize();
+    ui_kit_.initialize(16.F);
+#ifdef NANE_UI_KIT_DESKTOP
+    ui_kit_.use_desktop_style();
+#endif
+    auto& gizmo = ImGuizmo::GetStyle();
+    gizmo.TranslationLineThickness = 2.F;
+    gizmo.TranslationLineArrowSize = 6.F;
+    gizmo.ScaleLineThickness = 2.F;
+    gizmo.RotationLineThickness = 2.F;
+    gizmo.RotationOuterLineThickness = 1.5F;
+    gizmo.CenterCircleSize = 4.F;
+    gizmo.Colors[ImGuizmo::DIRECTION_X] = {.88F, .07F, .045F, 1.F};
+    gizmo.Colors[ImGuizmo::DIRECTION_Y] = {.29F, .69F, .075F, 1.F};
+    gizmo.Colors[ImGuizmo::DIRECTION_Z] = {.07F, .31F, .96F, 1.F};
+    ImGuizmo::SetGizmoSizeClipSpace(.12F);
+    ImGuizmo::AllowAxisFlip(false);
 
     if (!RenderGui::initialize_platform(main_window)) {
         fatal("Unable to initialize Dear ImGui SDL3 backend.");
@@ -2645,6 +2660,8 @@ void EditorUi::begin_frame(
         }
     }
 #endif
+    renderer.set_studio_grid(play_state_ == EditorPlayState::edit && !sequencer_preview_active() &&
+                             grid_visible() ? 1.F : 0.F);
     process_file_commands(scene, renderer, camera);
     apply_deferred_scene_commands(scene);
 }
@@ -2652,12 +2669,15 @@ void EditorUi::begin_frame(
 void EditorUi::build_workspace(
     SceneDocument& scene, Renderer& renderer, FlyCamera& camera,
     const PerformanceSnapshot& performance, const std::chrono::steady_clock::time_point now) {
+    // Side bars must reserve the work area before the first dock split.
+    build_main_menu(scene, renderer, camera);
     const ImGuiDockNodeFlags dock_flags =
         ImGuiDockNodeFlags_PassthruCentralNode;
     const ImGuiViewport* const main_viewport =
         ImGui::GetMainViewport();
     const ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(
         0U, ImGui::GetMainViewport(), dock_flags);
+    bool new_layout = false;
     if (!default_layout_initialized_ ||
         reset_layout_requested_) {
         ImGuiDockNode* const node =
@@ -2671,39 +2691,41 @@ void EditorUi::build_workspace(
             ImGui::DockBuilderSetNodeSize(
                 dockspace_id, main_viewport->WorkSize);
 
-            ImGuiID center = dockspace_id;
-            ImGuiID left = 0U;
-            ImGuiID right = 0U;
-            ImGuiID bottom = 0U;
-            // Keep the inspector full height and let Assets span the tree and viewport.
-            ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.26F, &right, &center);
-            ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.26F, &bottom, &center);
-            ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.25F, &left, &center);
-            ImGui::DockBuilderDockWindow(
-                "Scene Hierarchy", left);
+            ImGui::DockBuilderSetNodePos(dockspace_id, main_viewport->WorkPos);
+            ImGuiID center = dockspace_id, outliner = 0, right = 0, bottom = 0;
+            const auto area = main_viewport->WorkSize;
+            const float width = std::clamp(area.x * .266F, 364.F, 610.F);
+            const float shelf = std::clamp(area.y * .225F, 165.F, 320.F);
+            ImGui::DockBuilderSplitNode(center, ImGuiDir_Down,
+                std::min(.34F, shelf / std::max(1.F, area.y)), &bottom, &center);
+            ImGui::DockBuilderSplitNode(center, ImGuiDir_Right,
+                std::min(.47F, width / std::max(1.F, area.x)), &right, &center);
+            ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, .42F, &outliner, &right);
+            ImGui::DockBuilderDockWindow("Scene Hierarchy", outliner);
+            ImGui::DockBuilderDockWindow("Weather", outliner);
+            ImGui::DockBuilderDockWindow("Participants", outliner);
             ImGui::DockBuilderDockWindow("Inspector", right);
             ImGui::DockBuilderDockWindow("Material Editor", right);
-            ImGui::DockBuilderDockWindow("Renderer", right);
-            ImGui::DockBuilderDockWindow("Landscape", right);
-            ImGui::DockBuilderDockWindow("Audio & Input", right);
-            ImGui::DockBuilderDockWindow("Animation & Gameplay", right);
-            ImGui::DockBuilderDockWindow("UI & Localization", right);
-            ImGui::DockBuilderDockWindow("Navigation & AI", right);
+            ImGui::DockBuilderDockWindow("Renderer", outliner);
+            ImGui::DockBuilderDockWindow("Landscape", outliner);
             ImGui::DockBuilderDockWindow("Assets", bottom);
             ImGui::DockBuilderDockWindow("Sequencer", bottom);
+            ImGui::DockBuilderDockWindow("Navigation & AI", bottom);
+            ImGui::DockBuilderDockWindow("UI & Localization", bottom);
+            ImGui::DockBuilderDockWindow("Animation & Gameplay", bottom);
+            ImGui::DockBuilderDockWindow("Audio & Input", bottom);
             ImGui::DockBuilderDockWindow("Scene View", center);
             ImGui::DockBuilderFinish(dockspace_id);
+            new_layout = true;
             focus_inspector_ = true;
         }
-        default_layout_initialized_ = true;
         reset_layout_requested_ = false;
     }
-    build_main_menu(scene, renderer, camera);
 #ifdef _WIN32
     plugin_panel.draw();
 #endif
     if (workspace_.panels.participants) {
-        if (ImGui::Begin("Participants", &workspace_.panels.participants)) {
+        if (ImGui::Begin("Participants", &workspace_.panels.participants, panel_flags())) {
             if (agents_) {
                 agents_->panel(scene);
                 if (ImGui::Button("Stop sharing")) agents_.reset();
@@ -2714,15 +2736,21 @@ void EditorUi::build_workspace(
         }
         ImGui::End();
     }
+    // All docked tabs exist on the next frame. Only select the default tabs
+    // for a new layout, preserving the user's active tab when restoring.
+    if (focus_default_tabs_) ImGui::SetNextWindowFocus();
     build_hierarchy(scene);
     build_inspector(scene, renderer, camera);
 #ifdef NANE_EDITOR_WHITEBOX
     white_box_.draw_panel(play_state_ == EditorPlayState::edit && !sequencer_preview_active());
 #endif
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.F, 0.F});
     ImGui::SetNextWindowSize(ImVec2(900.0F, 620.0F), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Scene View", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
         draw_viewport_content(scene, renderer, camera, performance, now, false);
     ImGui::End();
+    ImGui::PopStyleVar();
+    if (focus_default_tabs_) ImGui::SetNextWindowFocus();
     build_assets(scene, renderer);
     build_landscape(scene, renderer, camera);
     if (import_dialog_requested_) {
@@ -2740,6 +2768,8 @@ void EditorUi::build_workspace(
     build_navigation_ai_panel(scene, renderer, camera);
     build_performance(scene, renderer, performance);
     build_external_game_window(now);
+    default_layout_initialized_ = true;
+    focus_default_tabs_ = new_layout;
 }
 
 ImDrawData* EditorUi::end_frame() noexcept {
@@ -2824,18 +2854,8 @@ void EditorUi::build_main_menu(
     SceneDocument& scene,
     Renderer& renderer,
     FlyCamera& camera) {
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, ui_kit_.compact() ? 9.0F : 13.0F));
-    const bool menu_visible = ImGui::BeginMainMenuBar();
-    ImGui::PopStyleVar();
-    if (!menu_visible) {
-        return;
-    }
-    const float menu_y = ImGui::GetCursorPosY();
-    const float buttons_y = menu_y + (ImGui::GetWindowHeight() -
-        std::max(ImGui::GetFrameHeight(), ui_kit_.compact() ? 26.0F : 30.0F)) * 0.5F;
-    ImGui::SetCursorPosY(buttons_y);
-    ui_kit_.brand_lockup();
-    ImGui::SetCursorPosY(menu_y);
+    if (!ImGui::BeginMainMenuBar()) return;
+    ImGui::TextDisabled("nane");
     if (ImGui::BeginMenu("File")) {
         const bool editable =
             play_state_ == EditorPlayState::edit;
@@ -3224,6 +3244,23 @@ void EditorUi::build_main_menu(
         ImGui::EndMenu();
     }
 #endif
+    if (ImGui::BeginMenu("View")) {
+        ImGui::TextDisabled("Viewport background");
+        const auto backdrop = [&](const char* label, EditorBackdrop value) {
+            if (ImGui::MenuItem(label, nullptr, workspace_.backdrop == value)) workspace_.backdrop = value;
+        };
+        backdrop("Auto (grid without sky)", EditorBackdrop::automatic);
+        backdrop("Scene", EditorBackdrop::scene);
+        backdrop("Studio grid", EditorBackdrop::grid);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Wireframe", "F4", renderer.wireframe(), renderer.wireframe_supported()))
+            toggle_wireframe(renderer);
+        ImGui::MenuItem("Statistics", "F9", &workspace_.viewport_stats);
+        ImGui::MenuItem("Skeleton", nullptr, &workspace_.skeleton);
+        ImGui::MenuItem("Splines", nullptr, &workspace_.splines);
+        ImGui::MenuItem("Navigation", nullptr, &workspace_.navigation);
+        ImGui::EndMenu();
+    }
     if (ImGui::BeginMenu("Window")) {
         ImGui::MenuItem("Participants", nullptr, &workspace_.panels.participants);
         if (renderer.weather().available())
@@ -3254,9 +3291,24 @@ void EditorUi::build_main_menu(
         }
         ImGui::EndMenu();
     }
-    ImGui::SetCursorPosY(buttons_y);
-    build_toolbar(scene, renderer, camera);
+    if (ImGui::GetContentRegionAvail().x > 240.F) {
+        const float title_x = ImGui::GetWindowWidth() - 18 - ImGui::CalcTextSize(project_name_.c_str()).x;
+        if (title_x > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(title_x);
+            ImGui::TextDisabled("%s", project_name_.c_str());
+        }
+    }
     ImGui::EndMainMenuBar();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(7, 3));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_MenuBarBg));
+    const float bar_height = std::max(ImGui::GetFrameHeight(), ui_kit_.compact() ? 26.F : 30.F);
+    const bool tools = ImGui::BeginViewportSideBar("##EditorTools", ImGui::GetMainViewport(),
+        ImGuiDir_Up, bar_height + 6.F, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    if (tools) build_toolbar(scene, renderer, camera);
+    ImGui::End();
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 4));
     const bool status_visible = ImGui::BeginViewportSideBar("##EditorStatus", ImGui::GetMainViewport(),
@@ -3282,20 +3334,25 @@ void EditorUi::build_toolbar(
     SceneDocument& scene,
     Renderer& renderer,
     FlyCamera& camera) {
-    const float tool_y = ImGui::GetCursorPosY();
-    const float right = ImGui::GetWindowWidth() -
-        (play_state_ == EditorPlayState::edit ? 206.0F : 304.0F) * ImGui::GetFontSize() / 15.0F;
-    if (!project_name_.empty()) {
-        const float width = ImGui::CalcTextSize(project_name_.c_str()).x;
-        const float x = std::max(ImGui::GetCursorPosX() + 14, (ImGui::GetWindowWidth() - width) * 0.5F);
-        if (x + width + 20 < right) {
-            ImGui::SetCursorPosX(x);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(EditorUiKit::muted_text_color(), "%s", project_name_.c_str());
-        }
-    }
-    ImGui::SetCursorPos(ImVec2(std::max(ImGui::GetCursorPosX() + 8, right), tool_y));
     const bool editable = play_state_ == EditorPlayState::edit;
+    const bool has_selection = scene.valid(selected_node_);
+    const float side = std::max(ImGui::GetFrameHeight(), ui_kit_.compact() ? 26.F : 30.F);
+    const float width = ImGui::GetWindowWidth();
+    const auto command = [&](const char* id, EditorIcon icon, const char* hint, bool enabled, bool active = false) {
+        const bool clicked = ui_kit_.icon_button(id, icon, hint, EditorButtonStyle::quiet, enabled, active);
+        ImGui::SameLine(0, 2);
+        return clicked;
+    };
+    const auto divider = [&]() {
+        const auto p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine({p.x+4,p.y+2}, {p.x+4,p.y+side-2}, ImGui::GetColorU32(ImGuiCol_Border));
+        ImGui::Dummy({9,side});
+        ImGui::SameLine(0, 2);
+    };
+    if (command("OpenScene", EditorIcon::folder, "Open scene  Ctrl+O", editable)) {
+        pending_open_scene_path_.clear();
+        open_requested_ = true;
+    }
     if (ui_kit_.icon_button(
             "SaveScene",
             EditorIcon::save,
@@ -3325,6 +3382,52 @@ void EditorUi::build_toolbar(
     }
     ImGui::SameLine(0.0F, 12.0F);
 
+    const float play_width = editable ? 110.F : 198.F;
+    const auto fits = [&](float amount) { return ImGui::GetContentRegionAvail().x > play_width + amount; };
+    if (fits(240)) {
+        divider();
+        const auto action = [&](const char* label, bool enabled) {
+            ImGui::BeginDisabled(!enabled);
+            const bool pressed = ImGui::Button(label, {0,side});
+            ImGui::EndDisabled();
+            ImGui::SameLine(0, 3);
+            return pressed;
+        };
+        if (action("Undo", editable && can_undo())) static_cast<void>(undo_scene(scene));
+        if (action("Redo", editable && can_redo())) static_cast<void>(redo_scene(scene));
+    }
+    if (fits(side * 3.F + 20.F)) {
+        divider();
+        const auto op = [&](EditorIcon icon, const char* label, EditorGizmoOperation value) {
+            if (command(label, icon, label, editable, workspace_.operation == value)) workspace_.operation = value;
+        };
+        op(EditorIcon::move, "Move (W)", EditorGizmoOperation::translate);
+        op(EditorIcon::rotate, "Rotate (E)", EditorGizmoOperation::rotate);
+        op(EditorIcon::scale, "Scale (R)", EditorGizmoOperation::scale);
+    }
+    if (fits(146.F)) {
+        ImGui::SetNextItemWidth(86.F);
+        int space = workspace_.space == EditorGizmoSpace::world ? 0 : 1;
+        if (ImGui::Combo("##Space", &space, "World\0Local\0"))
+            workspace_.space = space ? EditorGizmoSpace::local : EditorGizmoSpace::world;
+        ImGui::SameLine();
+        ImGui::Checkbox("Snap", &workspace_.snap);
+        ImGui::SameLine();
+    }
+    if (fits(206.F)) {
+        divider();
+        if (command("Duplicate", EditorIcon::add, "Duplicate selection  Ctrl+D", editable && has_selection))
+            pending_duplicate_ = selected_node_;
+        if (command("Frame", EditorIcon::camera, "Focus selection  F", editable && has_selection))
+            focus_selection_requested_ = true;
+        if (command("Grid", EditorIcon::grid, "Studio grid behind scene geometry", editable, grid_visible()))
+            workspace_.backdrop = grid_visible() ? EditorBackdrop::scene : EditorBackdrop::grid;
+        if (command("Wire", EditorIcon::cube, "Wireframe  F4", renderer.wireframe_supported(), renderer.wireframe()))
+            toggle_wireframe(renderer);
+        if (command("Stats", EditorIcon::renderer, "Frame statistics  F9", true, workspace_.viewport_stats))
+            workspace_.viewport_stats = !workspace_.viewport_stats;
+    }
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), width - play_width));
     if (play_state_ == EditorPlayState::edit) {
         const bool can_play = !import_activity_pending();
         if (ui_kit_.action_button(
@@ -3416,18 +3519,20 @@ void EditorUi::handle_scene_delete_shortcut(const SceneDocument& scene) {
 void EditorUi::build_hierarchy(SceneDocument& scene) {
     ImGui::SetNextWindowSize(
         ImVec2(310.0F, 570.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Scene Hierarchy")) {
+    if (!ImGui::Begin("Scene Hierarchy", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
-    ImGui::SetNextItemWidth(-1.0F);
+    const bool wide = ImGui::GetContentRegionAvail().x >= 330.F;
+    ImGui::SetNextItemWidth(wide ? -174.F : -1.F);
     static_cast<void>(ImGui::InputTextWithHint(
         "##HierarchyFilter",
         "Find in scene",
         hierarchy_filter_.data(),
         hierarchy_filter_.size()));
     handle_scene_delete_shortcut(scene);
-    if (ImGui::SmallButton("Expand all")) {
+    if (wide) ImGui::SameLine();
+    if (ImGui::Button("Expand all")) {
         std::vector<SceneHierarchyRow> all_rows;
         all_rows.reserve(scene.size());
         scene.build_hierarchy_rows(
@@ -3439,7 +3544,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
         }
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Collapse all")) {
+    if (ImGui::Button("Collapse all")) {
         std::vector<SceneHierarchyRow> all_rows;
         all_rows.reserve(scene.size());
         scene.build_hierarchy_rows(
@@ -3460,6 +3565,10 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
         previous_hierarchy_filter_ = hierarchy_filter_;
     }
 
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+    ImGui::BeginChild("##Outliner", {0,0});
+    ImGui::PopStyleColor();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {4.F, 1.F});
     ImGuiListClipper clipper;
     clipper.Begin(static_cast<int>(hierarchy_rows_.size()));
     while (clipper.Step()) {
@@ -3562,6 +3671,8 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
         team_ui.hierarchy(hierarchy_filter_.data());
     }
 #endif
+    ImGui::PopStyleVar();
+    ImGui::EndChild();
     if (delete_popup_requested_) {
         ImGui::OpenPopup("Delete subtree?");
         delete_popup_requested_ = false;
@@ -3687,7 +3798,7 @@ void EditorUi::build_inspector(
     ImGui::SetNextWindowSize(
         ImVec2(340.0F, 570.0F), ImGuiCond_FirstUseEver);
     if (std::exchange(focus_inspector_, false)) ImGui::SetNextWindowFocus();
-    if (!ImGui::Begin("Inspector")) {
+    if (!ImGui::Begin("Inspector", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -3696,10 +3807,6 @@ void EditorUi::build_inspector(
     const bool preview_locked = sequencer_preview_active();
     const auto selected = scene.node(selected_node_);
     if (!selected) {
-        ui_kit_.panel_header(
-            EditorIcon::eye,
-            "INSPECTOR",
-            "Properties and components");
         if (preview_locked) {
             ui_kit_.badge("SEQUENCER PREVIEW ACTIVE", EditorTone::warning);
             if (ui_kit_.action_button(
@@ -3750,6 +3857,27 @@ void EditorUi::build_inspector(
         play_state_ == EditorPlayState::edit && !sequencer_preview_active();
     const char* reserved_by = agents_ ? agents_->owner(scene, selected_node_, true) : nullptr;
     if (reserved_by) ImGui::TextDisabled("Branch reserved by %s. See Window > Participants.", reserved_by);
+    // Keep the selected category when picking another object. Each category
+    // uses the same change snapshot and undo transaction as the full inspector.
+    enum class Page { object, physics, audio, animation, game, navigation };
+    Page page = Page::object;
+    if (ImGui::BeginTabBar("##Components", ImGuiTabBarFlags_FittingPolicyScroll)) {
+        const auto tab = [&](const char* name, Page value) {
+            if (ImGui::BeginTabItem(name)) {
+                page = value;
+                ImGui::EndTabItem();
+            }
+        };
+        tab("Object", Page::object);
+        tab("Physics", Page::physics);
+        tab("Audio", Page::audio);
+        if (node.kind == SceneNodeKind::model || scene.has_animator(selected_node_))
+            tab("Animation", Page::animation);
+        tab("Gameplay", Page::game);
+        tab("Nav & AI", Page::navigation);
+        ImGui::EndTabBar();
+    }
+    const bool object_page = page == Page::object;
     ImGui::BeginDisabled(!editable || reserved_by);
     if (name_buffer_node_ != selected_node_) {
         selected_name_buffer_.fill('\0');
@@ -3762,7 +3890,35 @@ void EditorUi::build_inspector(
         name_buffer_node_ = selected_node_;
     }
     bool changed = false;
-    if (ui_kit_.begin_property_grid("IdentityProperties")) {
+    if (object_page) {
+        ui_kit_.section_header(
+            EditorIcon::cube,
+            "Transform");
+        if (ui_kit_.begin_property_grid("TransformProperties")) {
+            changed |= ui_kit_.drag_vec3(
+                "Position",
+                "Position",
+                &node.transform.translation.x,
+                0.05F,
+                0.0F);
+            changed |= ui_kit_.drag_vec3(
+                "Rotation",
+                "Rotation",
+                &node.transform.rotation_degrees.x,
+                0.25F,
+                0.0F);
+            changed |= ui_kit_.drag_vec3(
+                "Scale",
+                "Scale",
+                &node.transform.scale.x,
+                0.02F,
+                1.0F,
+                0.0001F,
+                1000.0F);
+            ui_kit_.end_property_grid();
+        }
+    }
+    if (object_page && ui_kit_.begin_property_grid("IdentityProperties")) {
         ui_kit_.property_row("Name");
         if (ImGui::InputText(
                 "##Name",
@@ -3796,7 +3952,7 @@ void EditorUi::build_inspector(
             if (ImGui::SmallButton("Copy##NodeUuid")) {
                 ImGui::SetClipboardText(uuid_chars.data());
             }
-            ImGui::BeginDisabled(!editable);
+            ImGui::BeginDisabled(!editable || reserved_by);
         }
         ui_kit_.property_row("Visible");
         changed |= ImGui::Checkbox(
@@ -3835,7 +3991,7 @@ void EditorUi::build_inspector(
     }
 
     const bool scatter_group = node.kind == SceneNodeKind::vegetation_layer || node.kind == SceneNodeKind::vegetation_preset;
-    if (node.kind == SceneNodeKind::folder || node.kind == SceneNodeKind::model || scatter_group) {
+    if (object_page && (node.kind == SceneNodeKind::folder || node.kind == SceneNodeKind::model || scatter_group)) {
         ui_kit_.section_header(EditorIcon::cube, "Level of detail");
         ObjectLod parent_lod{};
         for (auto id = scene.parent(selected_node_); id; id = scene.parent(id)) {
@@ -3906,44 +4062,14 @@ void EditorUi::build_inspector(
         }
     }
 
-    if ((node.planting || node.vegetation) && nane_service<NaneScatterV1>(project_services, "nane.vegetation.scatter")) {
+    if (object_page && (node.planting || node.vegetation) && nane_service<NaneScatterV1>(project_services, "nane.vegetation.scatter")) {
         if (node.planting && node.kind == SceneNodeKind::vegetation_preset)
             changed |= draw_vegetation_preset(scene, node);
         if (node.vegetation && node.kind == SceneNodeKind::vegetation_layer)
             changed |= draw_vegetation_layer(node);
     }
 
-    const bool has_transform = true;
-    if (has_transform) {
-        ui_kit_.section_header(
-            EditorIcon::cube,
-            "Transform");
-        if (ui_kit_.begin_property_grid("TransformProperties")) {
-            changed |= ui_kit_.drag_vec3(
-                "Position",
-                "Position",
-                &node.transform.translation.x,
-                0.05F,
-                0.0F);
-            changed |= ui_kit_.drag_vec3(
-                "Rotation",
-                "Rotation",
-                &node.transform.rotation_degrees.x,
-                0.25F,
-                0.0F);
-            changed |= ui_kit_.drag_vec3(
-                "Scale",
-                "Scale",
-                &node.transform.scale.x,
-                0.02F,
-                1.0F,
-                0.0001F,
-                1000.0F);
-            ui_kit_.end_property_grid();
-        }
-    }
-    if (node.kind == SceneNodeKind::cube ||
-        node.kind == SceneNodeKind::ground) {
+    if (object_page && (node.kind == SceneNodeKind::cube || node.kind == SceneNodeKind::ground)) {
         ui_kit_.section_header(
             EditorIcon::material,
             "PBR Material");
@@ -4023,7 +4149,7 @@ void EditorUi::build_inspector(
             ui_kit_.end_property_grid();
         }
     }
-    if (node.kind == SceneNodeKind::particle_emitter || node.kind == SceneNodeKind::projected_decal) {
+    if (object_page && (node.kind == SceneNodeKind::particle_emitter || node.kind == SceneNodeKind::projected_decal)) {
         const bool emitter = node.kind == SceneNodeKind::particle_emitter;
         ui_kit_.section_header(EditorIcon::ground, emitter ? "VFX emitter" : "Decal projector");
         changed |= ImGui::ColorEdit4("Color and opacity", &node.material.base_color.x);
@@ -4076,14 +4202,13 @@ void EditorUi::build_inspector(
             }
         }
     }
-    if (const auto kind = water_kind(node.kind)) {
+    if (const auto kind = water_kind(node.kind); object_page && kind) {
         ui_kit_.section_header(EditorIcon::ground, to_string(node.kind).data());
         changed |= edit_water_surface(node.ocean, *kind, renderer.weather().sea_state());
         if (*kind == WaterKind::ocean && renderer.weather().available() && ImGui::Button("Open Weather"))
             workspace_.panels.weather = true;
     }
-    if (node.kind == SceneNodeKind::point_light ||
-        node.kind == SceneNodeKind::spot_light) {
+    if (object_page && (node.kind == SceneNodeKind::point_light || node.kind == SceneNodeKind::spot_light)) {
         ui_kit_.section_header(EditorIcon::light, "Punctual Light");
         if (ui_kit_.begin_property_grid("PunctualLightProperties")) {
             ui_kit_.property_row("Linear color");
@@ -4111,7 +4236,7 @@ void EditorUi::build_inspector(
             ui_kit_.end_property_grid();
         }
     }
-    {
+    if (page == Page::physics) {
         ui_kit_.section_header(EditorIcon::cube, "Collision");
         if (const auto attached_collider = scene.collider(selected_node_)) {
             ColliderComponent edited_collider = attached_collider->get();
@@ -4268,7 +4393,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::physics) {
         ui_kit_.section_header(EditorIcon::play, "Rigid Body");
         if (const auto attached_rb = scene.rigid_body(selected_node_)) {
             RigidBodyComponent edited_rb = attached_rb->get();
@@ -4397,7 +4522,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::audio) {
         ui_kit_.section_header(EditorIcon::play, "Audio Source");
         if (const auto attached_src = scene.audio_source(selected_node_)) {
             AudioSourceComponent edited_src = attached_src->get();
@@ -4674,7 +4799,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::audio) {
         ui_kit_.section_header(EditorIcon::camera, "Audio Listener");
         if (const auto attached_listener =
                 scene.audio_listener(selected_node_)) {
@@ -4745,7 +4870,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::audio) {
         ui_kit_.section_header(EditorIcon::environment, "Reverb Zone");
         if (const auto attached_zone = scene.reverb_zone(selected_node_)) {
             AudioReverbZoneComponent edited_zone = attached_zone->get();
@@ -4840,8 +4965,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    if (node.kind == SceneNodeKind::model ||
-        scene.has_animator(selected_node_)) {
+    if (page == Page::animation) {
         ui_kit_.section_header(EditorIcon::play, "Animator");
         const CookedSkeletonAsset* const skeleton = !node.asset_path.empty()
             ? renderer.find_model_skeleton(node.asset_path)
@@ -5120,7 +5244,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::game) {
         ui_kit_.section_header(EditorIcon::cube, "Gameplay");
         if (const auto attached_gp = scene.gameplay(selected_node_)) {
             GameplayComponent edited_gp = attached_gp->get();
@@ -5310,7 +5434,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::game) {
         ui_kit_.section_header(EditorIcon::eye, "UI Marker");
         if (const auto existing_um = scene.ui_marker(selected_node_)) {
             UiMarkerComponent edited_um = existing_um->get();
@@ -5441,7 +5565,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::object) {
         ui_kit_.section_header(EditorIcon::camera, "3D Spline");
         if (const auto attached_spline = scene.spline(selected_node_)) {
             SplineComponent edited_spline = attached_spline->get();
@@ -5616,7 +5740,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::navigation) {
         const auto draw_uuid_target_combo = [&](const char* const combo_id,
                                                 SceneUuid& target_uuid,
                                                 bool& changed) {
@@ -6223,7 +6347,7 @@ void EditorUi::build_inspector(
             }
         }
     }
-    {
+    if (page == Page::object) {
         ui_kit_.section_header(EditorIcon::model, "Prefab");
         const SceneNodeId enclosing_root =
             scene.enclosing_prefab_root(selected_node_);
@@ -6308,13 +6432,6 @@ void EditorUi::build_inspector(
     if (inspector_edit_snapshot_ && !ImGui::IsAnyItemActive()) {
         push_undo_snapshot(std::move(*inspector_edit_snapshot_));
         inspector_edit_snapshot_.reset();
-    }
-    if (!has_transform) {
-        ui_kit_.status_text(
-            node.kind == SceneNodeKind::camera
-                ? "Scene View currently uses the editor fly camera."
-                : "This component currently exposes visibility only.",
-            EditorTone::neutral);
     }
     ImGui::EndDisabled();
     if (!editable) {
@@ -7281,15 +7398,18 @@ namespace {
 
 struct SceneToolsLayout {
     ImVec2 size;
+    float combo_width;
     bool inline_speed;
 };
 
 SceneToolsLayout scene_tools_layout(float image_width, bool compact) {
     const float side = std::max(ImGui::GetFrameHeight(), compact ? 26.0F : 30.0F);
-    const float buttons = side * 4 + 20;
-    const float slider = ImGui::GetFontSize() * 11.0F;
-    const bool fits = image_width >= buttons + slider + 20.0F;
-    return {{buttons + (fits ? slider : 0.0F), side + 10}, fits};
+    const float combo = ImGui::CalcTextSize("Perspective").x + ImGui::GetFrameHeight()
+        + 2.F * ImGui::GetStyle().FramePadding.x + 5.F;
+    const float buttons = side + combo + 18.F;
+    const float slider = ImGui::GetFontSize() * 10.0F;
+    const bool fits = image_width >= buttons + slider + 160.0F;
+    return {{buttons + (fits ? slider : 0.0F), side + 10}, combo, fits};
 }
 
 void camera_speed_slider(EditorWorkspace& workspace) {
@@ -7373,9 +7493,7 @@ void EditorUi::draw_scene_image(
         const ImVec2 minimum = ImGui::GetItemRectMin();
         const ImVec2 maximum = ImGui::GetItemRectMax();
         const float x = std::max(minimum.x + 10.0F, maximum.x - ImGui::CalcTextSize(stats).x - 39.0F);
-        const auto tools = scene_tools_layout(maximum.x - minimum.x, ui_kit_.compact());
-        const bool below_tools = play_state_ == EditorPlayState::edit && x < minimum.x + tools.size.x + 20.0F;
-        const float y = minimum.y + (below_tools ? tools.size.y + 20.0F : 10.0F);
+        const float y = std::max(minimum.y + 10.F, maximum.y - ImGui::CalcTextSize(stats).y - 28.F);
         ImDrawList* draw = ImGui::GetWindowDrawList();
         draw->PushClipRect(minimum, maximum, true);
         ui_kit_.viewport_badge(ImVec2(x, y), stats, EditorTone::neutral);
@@ -7441,7 +7559,7 @@ void EditorUi::draw_viewport_content(
         ImGui::GetWindowDrawList()->AddRect(image_minimum, image_maximum,
             ImGui::ColorConvertFloat4ToU32(EditorUiKit::border_color()), 3.0F);
     }
-    if (!fullscreen || placing_piece) {
+    if (!editable || placing_piece) {
         ui_kit_.viewport_badge(ImVec2(image_minimum.x + 10.0F, image_maximum.y - 35.0F),
             editable ? (placing_piece ? "LMB Place  /  Esc Finish" : "Scene View") :
             play_state_ == EditorPlayState::paused ? "Paused" :
@@ -7789,6 +7907,15 @@ void EditorUi::draw_viewport_content(
         }
         ImGui::EndDragDropTarget();
     }
+    // Project the world axes through the live camera. No cube or sphere obscures
+    // the view, and the marker is entirely outside the picking path.
+    if (editable && image_width > 300.F && image_height > 180.F) {
+#ifdef NANE_UI_KIT_DESKTOP
+        const auto r = camera.right(), u = camera.up();
+        ui_kit_.orientation_marker({image_maximum.x - 57.F, image_minimum.y + 56.F},
+            {{{r.x,-u.x}, {r.y,-u.y}, {r.z,-u.z}}});
+#endif
+    }
     // Draw after the image drop target. The child owns pointer hits over the tools.
     if (editable && image_width > 182.0F && image_height > 95.0F) {
         ImGui::SetCursorScreenPos(ImVec2(image_minimum.x + 10, image_minimum.y + 10));
@@ -7802,14 +7929,26 @@ void EditorUi::draw_viewport_content(
         ImGui::PopStyleVar(2);
         if (tools) {
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3, 3));
-            const auto operation = [&](EditorIcon icon, const char* label, EditorGizmoOperation value) {
-                if (ui_kit_.icon_button(label, icon, label, EditorButtonStyle::quiet, true,
-                                        workspace_.operation == value)) workspace_.operation = value;
-                ImGui::SameLine();
-            };
-            operation(EditorIcon::move, "Move (W)", EditorGizmoOperation::translate);
-            operation(EditorIcon::rotate, "Rotate (E)", EditorGizmoOperation::rotate);
-            operation(EditorIcon::scale, "Scale (R)", EditorGizmoOperation::scale);
+            ImGui::SetNextItemWidth(layout.combo_width);
+            if (ImGui::BeginCombo("##Perspective", "Perspective")) {
+                const auto align = [&](const char* label, float yaw, float pitch) {
+                    if (!ImGui::Selectable(label)) return;
+                    const auto bounds = renderer.editor_node_bounds(selected_node_,
+                        placement_pick_.node == selected_node_ ? placement_pick_.placement : 0);
+                    const auto center = bounds ? bounds->center : glm::vec3(0.F);
+                    const float distance = bounds ? std::clamp(glm::length(bounds->extent)*2.8F, 2.F, 250.F)
+                        : std::max(3.F, glm::length(camera.position()));
+                    camera = FlyCamera(center, glm::radians(yaw), glm::radians(pitch));
+                    camera.focus(center, distance);
+                    renderer.request_exposure_reset();
+                };
+                align("Perspective", -116.F, -18.F);
+                align("Front", -90.F, 0.F);
+                align("Right", 180.F, 0.F);
+                align("Top", -90.F, -89.F);
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
             if (ui_kit_.icon_button("SceneOptions", EditorIcon::options,
                     layout.inline_speed ? "Orientation, snap and overlays" : "Camera speed, orientation, snap and overlays"))
                 ImGui::OpenPopup("SceneOptionsMenu");
@@ -7820,6 +7959,16 @@ void EditorUi::draw_viewport_content(
             }
             ImGui::PopStyleVar();
             if (ImGui::BeginPopup("SceneOptionsMenu")) {
+                if (ImGui::MenuItem("Move", "W", workspace_.operation == EditorGizmoOperation::translate))
+                    workspace_.operation = EditorGizmoOperation::translate;
+                if (ImGui::MenuItem("Rotate", "E", workspace_.operation == EditorGizmoOperation::rotate))
+                    workspace_.operation = EditorGizmoOperation::rotate;
+                if (ImGui::MenuItem("Scale", "R", workspace_.operation == EditorGizmoOperation::scale))
+                    workspace_.operation = EditorGizmoOperation::scale;
+                bool grid = grid_visible();
+                if (ImGui::Checkbox("Studio grid", &grid))
+                    workspace_.backdrop = grid ? EditorBackdrop::grid : EditorBackdrop::scene;
+                ImGui::Separator();
                 if (!layout.inline_speed) {
                     camera_speed_slider(workspace_);
                     ImGui::Separator();
@@ -7948,7 +8097,7 @@ void EditorUi::build_assets(
     }
     ImGui::SetNextWindowSize(
         ImVec2(720.0F, 270.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Assets")) {
+    if (!ImGui::Begin("Assets", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -8786,7 +8935,7 @@ void EditorUi::build_landscape(
     FlyCamera& camera) {
     ImGui::SetNextWindowSize(
         ImVec2(360.0F, 470.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Landscape")) {
+    if (!ImGui::Begin("Landscape", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -9885,7 +10034,7 @@ void EditorUi::build_material_editor() {
     ImGui::SetNextWindowSize(
         ImVec2(430.0F, 520.0F), ImGuiCond_FirstUseEver);
     bool keep_open = workspace_.panels.material;
-    if (ImGui::Begin("Material Editor", &keep_open)) {
+    if (ImGui::Begin("Material Editor", &keep_open, panel_flags())) {
         ui_kit_.panel_header(
             EditorIcon::material,
             "MATERIAL EDITOR",
@@ -10303,7 +10452,7 @@ void EditorUi::build_audio_input_panel() {
     }
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 560.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Audio & Input", &workspace_.panels.audio_input)) {
+    if (!ImGui::Begin("Audio & Input", &workspace_.panels.audio_input, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -10682,7 +10831,7 @@ void EditorUi::build_animation_gameplay_panel(
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 560.0F), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin(
-            "Animation & Gameplay", &workspace_.panels.animation_gameplay)) {
+            "Animation & Gameplay", &workspace_.panels.animation_gameplay, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -10857,7 +11006,7 @@ void EditorUi::build_ui_localization_panel(
     }
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 520.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("UI & Localization", &workspace_.panels.ui_localization)) {
+    if (!ImGui::Begin("UI & Localization", &workspace_.panels.ui_localization, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -11563,7 +11712,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
     // A saved dock or panel preference must never resurrect an unloaded tool.
     if (!weather_panel_visible()) return;
     ImGui::SetNextWindowSize(ImVec2(410, 720), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Weather", &workspace_.panels.weather)) {
+    if (ImGui::Begin("Weather", &workspace_.panels.weather, panel_flags())) {
         auto lighting = renderer.lighting_settings();
         auto field = scene.snow_surface;
         auto cover = scene.snow_cover;
@@ -11898,7 +12047,7 @@ void EditorUi::build_sequencer_panel(
 
     ImGui::SetNextWindowSize(
         ImVec2(840.0F, 300.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Sequencer", &workspace_.panels.sequencer)) {
+    if (!ImGui::Begin("Sequencer", &workspace_.panels.sequencer, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -13195,7 +13344,7 @@ void EditorUi::build_navigation_ai_panel(
 
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 520.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Navigation & AI", &workspace_.panels.navigation_ai)) {
+    if (!ImGui::Begin("Navigation & AI", &workspace_.panels.navigation_ai, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -13403,7 +13552,7 @@ void EditorUi::build_performance(
     const PerformanceSnapshot& performance) {
     ImGui::SetNextWindowSize(
         ImVec2(380.0F, 360.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Renderer")) {
+    if (!ImGui::Begin("Renderer", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }

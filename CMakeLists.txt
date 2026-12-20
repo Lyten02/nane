@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(nane VERSION 0.1.16 LANGUAGES C CXX)
+project(nane VERSION 0.1.17 LANGUAGES C CXX)
 
 include(FetchContent)
 include(ExternalProject)
@@ -372,19 +372,19 @@ if(NANE_RENDER_PROVIDER)
         message(FATAL_ERROR "A renderer must supply nane::render and nane_runtime_assets")
     endif()
     if(NANE_HAS_authoring AND TARGET nane::render_gui)
-        find_package(NaneUiKit 1 CONFIG QUIET HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../nane-ui-kit")
+        find_package(NaneUiKit 1.1 CONFIG QUIET HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../nane-ui-kit")
         if(NOT NaneUiKit_FOUND)
             include(FetchContent)
             if(POLICY CMP0135)
                 cmake_policy(SET CMP0135 NEW)
             endif()
-            # Nane UI Kit 1.0.0 for standalone checkouts and older SDKs.
+            # Nane UI Kit 1.1.0 for standalone checkouts and older SDKs.
             FetchContent_Declare(nane_ui_kit
-                URL https://codeload.github.com/nan-engine/nane-ui-kit/tar.gz/81d5276d1709fe277480b0b9f2d7f3b3a03c6ed8
-                URL_HASH SHA256=689392c0d490d5bedfa09cad7359563f18cd2f0a07c98a43bd1d985af4c77575)
+                URL https://codeload.github.com/nan-engine/nane-ui-kit/tar.gz/2790c70c5730597f67d848c2c367199ac4b3575a
+                URL_HASH SHA256=49fc276db6aaf98b068958762161337b1eb104ae363d21dcd385a6c416a60d7b)
             FetchContent_MakeAvailable(nane_ui_kit)
             set(NaneUiKit_DIR "${nane_ui_kit_SOURCE_DIR}")
-            find_package(NaneUiKit 1 CONFIG REQUIRED NO_DEFAULT_PATH)
+            find_package(NaneUiKit 1.1 CONFIG REQUIRED NO_DEFAULT_PATH)
         endif()
         add_library(nane_studio STATIC)
         target_link_libraries(nane_studio PRIVATE nane::ui_kit)

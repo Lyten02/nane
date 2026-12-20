@@ -153,6 +153,9 @@ public:
     [[nodiscard]] bool wireframe_supported() const noexcept;
     [[nodiscard]] bool wireframe() const noexcept;
     [[nodiscard]] bool set_wireframe(bool enabled) noexcept;
+    // Editor background only. Zero restores the authored sky. A negative step
+    // keeps the neutral studio backdrop without drawing its ruler.
+    void set_studio_grid(float major_metres, float contact_radius = 0.F) noexcept;
     [[nodiscard]] DepthPrepass depth_prepass_actual() const noexcept;
     [[nodiscard]] LodFadePattern lod_fade_pattern() const noexcept;
     [[nodiscard]] float lod_fade_seconds() const noexcept;

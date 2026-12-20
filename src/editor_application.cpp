@@ -768,7 +768,11 @@ void EditorApplication::initialize(const CliOptions& options) {
     if (!window_) {
         fatal(SDL_GetError());
     }
+    // SDL on Windows uses the first icon group in this EXE, as does Explorer.
+    // A bundled SDK can carry an older copy of the tool artwork.
+#ifndef _WIN32
     apply_window_builtin_icon(window_.get(), BuiltinIconKind::editor);
+#endif
     main_window_id_ = SDL_GetWindowID(window_.get());
     if (main_window_id_ == 0U) {
         fatal(SDL_GetError());
@@ -4400,6 +4404,7 @@ void EditorApplication::update_scene_snapshot() {
             view, ui_.asset_root(), asset_error)) {
         ui_.report_asset_error(std::move(asset_error));
     }
+    ui_.set_scene_sky_visible(view.sky_visible);
     submitted_scene_instance_id_ = scene_.instance_id();
     submitted_scene_revision_ = view.revision;
     if (ui_.play_state() != EditorPlayState::edit) return;

@@ -6,6 +6,10 @@ Open a project from Nain Launcher, or run `scripts\run_editor_windows.cmd --proj
 
 The editor saves the workspace in the project's `imgui.ini` during use and on exit. **Window** reopens a closed panel. **Window → Reset editor layout** restores the default panel set and docking layout. It keeps the Material Editor open if it has unsaved changes.
 
+New workspaces put **Scene Hierarchy** above the **Inspector** on the right. **Assets**, **Sequencer** and the other tools share the bottom dock. The main toolbar holds transform, coordinate space, snap, focus and Play controls. Choose **Window → Compact interface** to change spacing independently of the dock layout.
+
+Under **View**, **Auto (grid without sky)** adds a world-space ruler to the background when the scene has no visible sky. **Scene** keeps the authored background. **Studio grid** replaces the sky with a neutral backdrop and a metre grid with ten subdivisions. Opaque objects, including ground planes, occlude it. Hide the ground plane in the hierarchy if you need to see the ruler below it. The ruler is absent from Play and Sequencer preview. Toggle viewport statistics with **F9**.
+
 The workspace includes the main window's position, size and maximized state, open tabs, expanded tool sections, viewport overlays, wireframe, gizmo and snap options, the weather preview checkbox and Sequencer display settings. Play, fullscreen Scene View, sharing and unsaved edits do not resume. Scene data still requires **Save**.
 
 Older layouts record docking without visibility. On the first launch, previously docked Weather, Participants and White Box panels reopen. Later launches respect explicit closures. Passing `--width` or `--height` overrides window placement for that session. MCP stdio sessions use `imgui.ini` in their working directory so tests can run with isolated settings.

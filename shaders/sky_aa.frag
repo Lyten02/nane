@@ -4,6 +4,7 @@
 #define NANE_SKY 1
 #include "lighting_common.glsl"
 #include "sky_moon.glsl"
+#include "studio_grid.glsl"
 #include "subsurface_output.glsl"
 
 layout(location = 0) in vec2 inNdc;
@@ -43,7 +44,11 @@ void main()
     const vec4 previousClip =
         frame.previousUnjitteredViewProjection * vec4(viewDirection, 0.0);
     vec3 outputSky;
-    if(lighting.options.x>0.5 || lighting.cloudWindShadow.w>0.5) {
+    vec3 planePosition;
+    float planeWeight;
+    if (studio.majorMetres != 0.) {
+        outputSky = studioBackground(frame.cameraPosition.xyz, viewDirection, planePosition, planeWeight);
+    } else if(lighting.options.x>0.5 || lighting.cloudWindShadow.w>0.5) {
         outputSky=celestialSky(viewDirection);
     } else {
         const float longitude =
@@ -61,5 +66,12 @@ void main()
     outMotionVector =
         previousClip.xy / previousClip.w
         - currentClip.xy / currentClip.w;
+    // A world-space ruler has parallax, unlike the surrounding sky.
+    if (studio.majorMetres > 0. && planeWeight > 0.) {
+        vec4 here = frame.unjitteredViewProjection * vec4(planePosition, 1.);
+        vec4 last = frame.previousUnjitteredViewProjection * vec4(planePosition, 1.);
+        if (here.w > .0001 && last.w > .0001)
+            outMotionVector = mix(outMotionVector, last.xy / last.w - here.xy / here.w, planeWeight);
+    }
     outDepth = gl_FragCoord.z;
 }

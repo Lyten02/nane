@@ -162,6 +162,7 @@ public:
 #endif
     }
     [[nodiscard]] bool wireframe() const noexcept { return wireframe_; }
+    void set_studio_grid(float major_metres, float contact_radius) noexcept;
     [[nodiscard]] bool set_wireframe(bool enabled) noexcept {
         if (enabled && !wireframe_supported()) return false;
         if (wireframe_ != enabled) invalidate_temporal_history();
@@ -1172,6 +1173,8 @@ private:
     GraphicsPipeline* aa_terrain_pipeline_{};
     GraphicsPipeline* aa_sky_pipeline_{};
     bool wireframe_ = false;
+    float studio_grid_metres_ = 0.F;
+    float studio_contact_radius_ = 0.F;
     std::filesystem::path ocean_shader_directory_{};
     std::filesystem::path surface_shader_directory_{};
     struct WaterPipelines {

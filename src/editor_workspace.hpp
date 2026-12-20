@@ -12,6 +12,8 @@ enum class EditorGizmoOperation : std::uint8_t {
     scale,
 };
 
+enum class EditorBackdrop : std::uint8_t { automatic, scene, grid };
+
 enum class EditorGizmoSpace : std::uint8_t {
     world,
     local,
@@ -43,9 +45,10 @@ struct EditorWorkspace {
     bool skeleton = true;
     bool splines = true;
     bool navigation = true;
-    bool viewport_stats = true;
+    bool viewport_stats = false;
+    EditorBackdrop backdrop = EditorBackdrop::automatic;
     float camera_speed_multiplier = 1.0F;
-    bool compact_ui = false;
+    bool compact_ui = true;
     bool asset_grid = true;
     bool wireframe = false;
     bool weather_preview = false;

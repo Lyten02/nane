@@ -2,9 +2,19 @@
 
 Write the product name as **nane**. Its expanded form is **not an engine**. Use lowercase in prose and window titles. The SDK uses `nane::` in C++ and `NANE_` for configuration definitions.
 
-The mark is a folded strip in the shape of a lowercase **n**. Mint identifies its face and tangerine marks the cut end. The same fold appears in the pencil, folder, cube, portrait and leaf icons so each tool remains identifiable by silhouette.
+## Windows desktop tools
 
-![nane tool icon family](nane-icon-sheet.png)
+![Desktop icon family](desktop-tools.png)
+
+Launcher uses a folded blue N, Editor an amber cube, Character Studio a violet portrait and Vegetation Studio a green leaf. They share a graphite tile. Windows shortcuts and SDL window titles use resource group 1 of each executable.
+
+Run **build_desktop_icons.ps1** under Windows PowerShell to regenerate all nine sizes (16 to 256 px) in **icons/**. Copy the project manager ICO to the launcher as **resources/nane-launcher.ico**. Copy the studio ICOs to their respective **resources/** folders under their original names. The editor builds directly from **icons/**. The engine embeds these same files for SDK consumers.
+
+## Original identity
+
+The folded lowercase **n** remains the engine mark. Mint identifies its face and tangerine marks the cut end.
+
+![Original nane icon family](nane-icon-sheet.png)
 
 ## Colors
 
@@ -25,4 +35,4 @@ Use Midnight text on filled Mint or Tangerine controls. The exact values are in 
 
 [Application mark](nane-mark.png) · [Icon family](nane-icon-sheet.png) · [Windows icons](icons/)
 
-The two source PNGs carry the ImageGen prompts in their Description metadata. Each ICO contains 16, 20, 24, 32, 40, 48, 64, 128 and 256 px images. The six Windows applications embed their corresponding artwork. New game projects use the cube icon by default. The interface palette is staged for future use.
+The original two source PNGs carry the ImageGen prompts in their Description metadata. Each ICO contains 16, 20, 24, 32, 40, 48, 64, 128 and 256 px images. New game projects use the cube icon by default.
