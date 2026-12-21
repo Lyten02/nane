@@ -7,6 +7,7 @@
 #define NANE_SKY 1
 #include "lighting_common.glsl"
 #include "rain_common.glsl"
+#include "snowfall_shelter.glsl"
 #define POINT_SHADOW_BINDING 7
 #include "point_visibility.glsl"
 layout(set=0,binding=13,std140) uniform Frame {
@@ -165,7 +166,7 @@ void main() {
         (layer==3 && dist<14.) || (layer==1 && dist>4.)) return;
     vec3 p=frame.camera.xyz+offset;
     vec4 clip=frame.vp*vec4(p,1);
-    if (clip.w<=0. || any(greaterThan(abs(clip.xy),clip.ww*1.04)) || !rainExposed(p)) return;
+    if (clip.w<=0. || any(greaterThan(abs(clip.xy),clip.ww*1.04))) return;
     vec4 particleClip=clip;
     vec3 ray=offset/dist;
     vec3 velocity=vec3(lighting.snowfall.z*storm*3.5,-1.,lighting.snowfall.w*storm*3.5)+swirl*.55;
@@ -195,7 +196,15 @@ void main() {
     uv=corner;
     // One triangle per flake. Only vertex zero provokes flat attributes.
     if (v!=0) return;
-    float fade=(1.-smoothstep(.80,1.,rim))*smoothstep(.5,1.,dist);
+    // Follow the last stretch of windborne travel back towards open air.
+    // Light flakes can curl under eaves. Keep their eddy direction stable
+    // as the camera crosses the opening, even when the wind is blowing out.
+    float angle=6.2831853*variation.z;
+    float carry=(1.-mass)*(1.-mass)*min(1.,turbulence)*(2.35+1.85*storm);
+    vec2 source=vec2(cos(angle),sin(angle))*carry-lighting.snowfall.zw*storm*(.42+.86*(1.-mass));
+    float air=snowExposure(p,vec3(source.x,.72+.54*mass,source.y));
+    if (air<=.001) return;
+    float fade=air*(1.-smoothstep(.80,1.,rim))*smoothstep(.5,1.,dist);
     if (layer==1) fade*=1.-smoothstep(2.6,4.,dist);
     if (beam) fade*=1.-smoothstep(16.,27.,dist);
     else if (layer==2) fade*=smoothstep(2.,3.5,dist)*(1.-smoothstep(13.,16.,dist));

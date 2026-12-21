@@ -20,6 +20,14 @@ float snowExposure(vec3 origin, vec3 segment) {
         vec3 b = a + d;
         vec3 up = local[1];
         vec3 feather = 0.6 * vec3(length(x.xyz),length(y.xyz),length(z.xyz));
+#ifdef NANE_SNOW_PARTICLES
+        // A flake can travel through sheltered air but not through a solid
+        // wall or lintel. Trim against the box itself before its sky shadow.
+        vec2 solid = snowTrim(abs(a)-1.0,abs(b)-1.0,d,feather*.05);
+        float overlap = 1.0-solid.x-solid.y;
+        if (overlap >= .025) return 0.0;
+        covered = max(covered,vec4(smoothstep(0.0,.025,overlap)));
+#endif
         vec2 trim;
         if (up.x == 0.0 && up.z == 0.0) {
             // Upright box, including yaw. Its shelter extends down indefinitely.
