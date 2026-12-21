@@ -98,7 +98,8 @@ public:
                     const std::filesystem::path& ocean_shader_directory = {}, bool cluster_lod = false,
                     std::uint32_t scene_draw_capacity = default_scene_draw_capacity,
                     MeshShaderMode mesh_shaders = MeshShaderMode::off,
-                    const std::filesystem::path& surface_shader_directory = {});
+                    const std::filesystem::path& surface_shader_directory = {},
+                    const std::optional<SolarDay>& solar_day = {});
     void shutdown() noexcept;
     [[nodiscard]] bool wait_idle() const noexcept;
     [[nodiscard]] RenderDeviceInfo device_info() const noexcept;
@@ -126,6 +127,7 @@ public:
     };
     void set_mesh_shader_drawing(bool enabled) noexcept;
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept;
+    [[nodiscard]] unsigned snow_grid_triangles() const noexcept;
     [[nodiscard]] ModelVertexFormat model_vertex_format_actual() const noexcept;
     // In editor output mode a null UI packet renders only the scene texture.
     [[nodiscard]] bool draw_frame(
@@ -135,6 +137,7 @@ public:
     );
     void record_metrics(const FrameTimings& timings) noexcept;
     [[nodiscard]] const LightingSettings &lighting_settings() const noexcept;
+    [[nodiscard]] const SolarOrbit& solar_orbit() const noexcept;
     [[nodiscard]] const LightingStatistics &lighting_statistics() const noexcept;
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
     [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;

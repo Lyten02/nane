@@ -162,6 +162,72 @@ int main(int argc, char** argv) {
            "no solar energy at midnight");
     expect(glm::length(evaluate_sun(0).sky_zenith - evaluate_sun(24).sky_zenith) < 1e-6F,
            "midnight sky is periodic");
+    {
+        SolarDay site{48.8, -100, -6, std::chrono::year{1996}/1/28};
+        const SolarOrbit winter{site};
+        const auto direction = [&](double hour) { return glm::vec3(evaluate_sun(hour, winter).direction_intensity); };
+        const auto noon = direction(winter.noon_hour);
+        expect(std::abs(winter.noon_hour - 12.88) < .02 && std::abs(noon.x) < 1e-5F && noon.z > 0 &&
+               std::abs(glm::degrees(std::asin(noon.y)) - 23.F) < .25F, "low southern winter transit on civil time");
+        const auto rise = direction(8 + 16./60), set = direction(17.5);
+        const float limb = std::sin(glm::radians(-.833F));
+        expect(std::abs(rise.y - limb) < .002F && std::abs(set.y - limb) < .002F &&
+               rise.x > .85F && set.x < -.85F && rise.z > .44F && set.z > .44F,
+               "winter sunrise in the southeast and sunset in the southwest");
+        expect(direction(0) == direction(24) && direction(7).y < 0 && direction(18).y < 0,
+               "short day wraps through the winter night");
+        site.utc_offset_hours += 1;
+        expect(std::abs(SolarOrbit{site}.noon_hour - winter.noon_hour - 1) < 1e-6, "UTC offset shifts civil time");
+        site.longitude += 15;
+        expect(std::abs(SolarOrbit{site}.noon_hour - winter.noon_hour) < .001, "eastward longitude advances solar time");
+        MoonSettings moon;
+        moon.enabled = true;
+        moon.phase = .5F;
+        const auto full = evaluate_moon(moon, direction(0), winter);
+        const auto stars = evaluate_star_sky(direction(0), full, 0, winter);
+        expect(glm::length(glm::vec3(full.direction_radius) + direction(0)) < 1e-5F &&
+               glm::length(glm::cross(glm::vec3(stars.center_stars), glm::vec3(stars.longitude90_band)) -
+                           glm::vec3(stars.pole_moonlight)) < 1e-5F, "moon and galaxy share the tilted sky");
+        LightingUniforms sky;
+        sky.options.x = 1;
+        for (const double hour : {9.2, 16.56}) {
+            sky.cloud_layer = {1000, 500, 0, 4};
+            const auto clear = evaluate_sun(hour, winter, sky, {});
+            sky.cloud_layer.z = .55F;
+            const auto partial = evaluate_sun(hour, winter, sky, {});
+            sky.cloud_layer.z = 1;
+            const auto dense = evaluate_sun(hour, winter, sky, {});
+            expect(clear.sky_horizon == evaluate_sun(hour, winter).sky_horizon &&
+                   clear.sky_horizon.r > partial.sky_horizon.r && partial.sky_horizon.r > dense.sky_horizon.r &&
+                   dense.sky_horizon.b > dense.sky_horizon.r && partial.sky_horizon.r > partial.sky_horizon.b &&
+                   dense.direction_intensity.w < .2F * clear.direction_intensity.w &&
+                   glm::vec3(dense.direction_intensity) == glm::vec3(clear.direction_intensity),
+                   "clouds soften both twilights without moving the sun");
+            sky.sun_direction_intensity = dense.direction_intensity;
+            sky.sun_color = dense.color;
+            sky.sky_zenith = dense.sky_zenith;
+            sky.sky_horizon = dense.sky_horizon;
+            const auto fog = fog_illumination(sky);
+            expect(fog.r < fog.b && fog.r < .35F, "opaque clouds remove orange fog");
+            sky.cloud_layer.w = .05F;
+            expect(evaluate_sun(hour, winter, sky, {}).sky_horizon.r > partial.sky_horizon.r,
+                   "a thin layer passes more sunset light");
+            sky.cloud_layer.w = 0;
+            expect(evaluate_sun(hour, winter, sky, {}).direction_intensity == clear.direction_intensity,
+                   "zero density retains clear sunlight");
+        }
+        sky.cloud_layer.w = 4;
+        sky.cloud_gradient = {.01F, 0, 0, 1};
+        sky.cloud_wind_shadow.x = 200;
+        const auto clear = evaluate_sun(9, winter);
+        expect(evaluate_sun(9, winter, sky, {260,0,0}).sky_horizon == clear.sky_horizon &&
+               evaluate_sun(9, winter, sky, {0,1600,0}).sky_horizon == clear.sky_horizon &&
+               evaluate_sun(9, winter, sky, {140,0,0}).sky_horizon.r < clear.sky_horizon.r,
+               "advected front and observer height select the cloudy side");
+        expect(evaluate_sun(12, {}, sky, {}).sky_zenith == evaluate_sun(12).sky_zenith &&
+               evaluate_sun(0, {}, sky, {}).sky_horizon == evaluate_sun(0).sky_horizon,
+               "high sun and deep night keep their original sky");
+    }
     for (int minute = 0; minute < 1440; ++minute) {
         const auto sun = evaluate_sun(minute / 60.0);
         expect(std::abs(glm::length(glm::vec3(sun.direction_intensity)) - 1) < 1e-5F,
@@ -629,6 +695,22 @@ int main(int argc, char** argv) {
         WeatherSettings settings;
         expect(read_weather({{"snow", {{"enabled",true}, {"blizzard",1}, {"intensity",1}}}}, settings),
                "snow is independently authorable");
+        expect(settings.snow == SnowSettings{true,1.F,1.F} && settings.snow.flake_size_percent == 100 &&
+               settings.snow.size_spread_percent == 100 && settings.snow.turbulence_percent == 100,
+               "legacy scenes use original flakes");
+        expect(read_weather({{"snow", {{"flake_size_percent",160}, {"size_spread_percent",0},
+                                      {"turbulence_percent",220}}}}, settings), "edit individual flake controls");
+        const auto saved_flakes = settings;
+        for (const auto& f : snow_flake_fields) {
+            for (const auto bad : {f.minimum-1, f.maximum+1}) {
+                expect(!read_weather({{"snow", {{"enabled",false}, {f.key,bad}}}}, settings) &&
+                       settings == saved_flakes, "invalid flake percentage is atomic");
+            }
+        }
+        expect(!read_weather({{"snow", {{"size_spread_percent",1.7}}}}, settings) && settings == saved_flakes,
+               "reject fractional percentage");
+        expect(read_weather({{"snow", {{"intensity",1}}}}, settings) && settings == saved_flakes,
+               "partial weather update preserves flake controls");
         WeatherSettings copy;
         expect(read_weather(weather_json(settings), copy) && copy == settings, "snow settings round trip");
         SnowCoverSettings cover{.enabled=true, .automatic=false, .depth=.22F, .amount=.35F, .limit=.8F,
@@ -655,6 +737,8 @@ int main(int argc, char** argv) {
             weather.set(settings);
             weather.advance(1);
             expect(std::abs(weather.snowfall()-0.5F) < 1e-5F && weather.rainfall() == 0, "independent snow transition");
+            expect(weather.snow().flake_size_percent == 130 && weather.snow().size_spread_percent == 50 &&
+                   weather.snow().turbulence_percent == 160, "flake settings blend at mid-transition");
             const auto offset = weather.snow_offset();
             weather.set_paused(true);
             weather.advance(1);
@@ -926,7 +1010,101 @@ int main(int argc, char** argv) {
             expect(halo[x].normal_x==halo[1].normal_x,"wide grid normals follow world slope");
         bed.first_row=0;
         expect(!snow.set_tile(bed),"reject partial upload changing grid layout");
-        expect(snow.set_tile({}) && !snow.enabled(),"remove wide project tile");
+        for (int x=0;x<wide;++x) {
+            const int dx=ContactSnowGrid::offset(x);
+            expect(ContactSnowGrid::coordinate(float(dx))==x,"contact grid round trip");
+            for (int z=0;z<wide;++z) extended[z*wide+x].height=float(dx)/2048.F;
+        }
+        large.first_row=0;
+        large.samples=extended;
+        large.fine_center=true;
+        large.spacing=.046875F;
+        expect(snow.set_tile(large),"fine contact grid");
+        for (float x : {-35.5F,-18.F,-12.1F,-9.01F,-4.5F,0.F,4.49F,9.F,18.1F,35.F}) {
+            const auto y=snow.height({x,0});
+            expect(y && std::abs(*y-(x+36.F)/96.F)<.00001F,"contact band interpolation in metres");
+        }
+        std::array<SnowTopology::Vertex,1> extra{{{{0,.3F,0},{.1F,.2F},128,48}}};
+        std::array<std::uint32_t,7> strip{0,1,WideSnowGrid::count,UINT32_MAX,1,2,WideSnowGrid::count};
+        SnowTopology topo{extra,strip};
+        SnowLayers custom{.bed=large,.update_bed=true,.topology=&topo};
+        expect(snow.set_tile(custom.submission()) && snow.triangle_count()==2 &&
+               snow.detail().points.size()==1 && (snow.detail().points.front().normal_z&31)==16,
+               "adaptive snow strip with packed extra samples");
+        const auto revision_before=snow.revision();
+        strip[1]=WideSnowGrid::count+1;
+        expect(!snow.set_tile(custom.submission()) && snow.revision()==revision_before &&
+               snow.detail().order[1]==1,"invalid adaptive index does not replace the previous bed");
+        strip[1]=1;
+        extra[0].position.y=std::numeric_limits<float>::infinity();
+        expect(!snow.set_tile(custom.submission()),"nonfinite adaptive sample");
+        expect(snow.set_tile(large) && snow.detail().order.empty(),"regular update restores grid topology");
+        SnowLayers generated{.bed=large,.update_bed=true};
+        expect(snow.set_tile(generated.computed_submission()) && snow.computed() &&
+               snow.changed_samples(0,first).size()==extended.size() && first==0 &&
+               snow.changed_vertices(0,first).empty(),"compute tile keeps a compact height field");
+        const auto prior_grid=snow.revision();
+        generated.bed.first_row=wide/2;
+        generated.bed.samples=std::span{extended}.subspan(wide*(wide/2),wide);
+        const auto middle=std::size_t(wide)*wide/2;
+        const auto saved_sample=extended[middle];
+        extended[middle]={.48F,27,41,1};
+        expect(snow.set_tile(generated.computed_submission()) &&
+               snow.changed_samples(prior_grid,first).size()==wide && first==wide*(wide/2) &&
+               snow.height({0,0})==.48F,"partial compute upload and synchronous height query");
+        expect(!snow.set_tile(generated.submission()),"changing mesh source requires a complete grid");
+        extended[middle].height=std::numeric_limits<float>::infinity();
+        expect(!snow.set_tile(generated.computed_submission()) && snow.height({0,0})==.48F,
+               "invalid compute height preserves the previous field");
+        extended[middle]=saved_sample;
+        SnowWork work;
+        std::array<std::byte,16> arguments{};
+        work.packets={arguments,arguments,arguments};
+        work.fixed=3;
+        work.moving=1;
+        SnowLayers procedural{.bed=large,.update_bed=true,.update_fixed=true,.update_moving=true,.work=&work};
+        expect(!snow.set_tile(procedural.work_submission()),"surface programs require opt-in");
+        snow.configure({},true,true);
+        expect(snow.set_tile(procedural.work_submission()) && snow.programmed() && snow.patch_count()==4,
+               "project shader receives a complete source and two patch batches");
+        const auto pending=snow.packets()[1].revision;
+        const auto grid_generation=snow.revision();
+        procedural.update_bed=procedural.update_fixed=false;
+        work.moving=SnowPatch::moving_limit+1;
+        expect(!snow.set_tile(procedural.work_submission()) && snow.patch_count()==4,"reject oversized output");
+        work.moving=2;
+        arguments[0]=std::byte{17};
+        expect(snow.set_tile(procedural.work_submission()) && snow.patch_count()==5 &&
+               snow.revision()==grid_generation && snow.packets()[1].revision==pending &&
+               snow.packets()[1].data[0]==std::byte{} && snow.packets()[2].data[0]==arguments[0],
+               "patch-only dispatch neither rebuilds the grid nor mutates the stationary packet");
+        work.update_contacts=true;
+        procedural.update_moving=false;
+        expect(snow.set_tile(procedural.work_submission()) && snow.packets()[0].data[0]==arguments[0] &&
+               snow.revision()==grid_generation,"update contacts without uploading the bed");
+        expect(snow.set_tile(large) && !snow.computed(),"return from compute grid to CPU vertices");
+        expect(!snow.programmed() && !snow.patch_count(),"legacy upload resets all procedural patches");
+        SnowPatch cap{};
+        for (auto& v : cap.vertices) v={{2.F,8.F,3.F},{0.F,0.F}};
+        cap.vertices.back().downward=true;
+        SnowLayers layers{};
+        layers.update_fixed=true;
+        layers.fixed=std::span{&cap,1U};
+        expect(snow.set_tile(layers.submission()) && snow.batches()[0].size()==1 &&
+               snow.batches()[0].vertices.front().position[1]==8.F && snow.height({0,0}).value_or(20.F)<1.F,
+               "elevated snow is independent of ground contacts");
+        expect((snow.batches()[0].vertices.back().normal_x & 3)==2,
+               "closed snow patch retains the lower hemisphere");
+        const auto fixed_revision=snow.batches()[0].revision;
+        layers.update_fixed=false;
+        layers.update_moving=true;
+        layers.moving=layers.fixed;
+        expect(snow.set_tile(layers.submission()) && snow.batches()[1].size()==1 &&
+               snow.batches()[0].revision==fixed_revision,"moving patch preserves static geometry");
+        cap.vertices.front().position.y=std::numeric_limits<float>::quiet_NaN();
+        expect(!snow.set_tile(layers.submission()) && snow.batches()[1].vertices.front().position[1]==8.F,
+               "reject non-finite snow patch before updating buffers");
+        expect(snow.set_tile({}) && !snow.enabled() && !snow.drawable(),"remove wide tile and patches");
         snow.configure({.enabled=true});
         expect(snow.height({0,0})==rest,"authored snow survives tile mode change");
         snow.configure({.size={-1.F,1.F}},true);

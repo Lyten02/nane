@@ -3,6 +3,7 @@
 #include "ocean_settings.hpp"
 #include "nane_services.h"
 #include <type_traits>
+#include <cstddef>
 #include <cstdint>
 
 #include <algorithm>
@@ -53,9 +54,34 @@ struct RainSettings {
 
 struct SnowSettings {
     bool enabled = false;
+    // Use the three former padding bytes to preserve WeatherV1 and WeatherFrame.
+    std::uint8_t flake_size_percent = 100;
+    std::uint8_t size_spread_percent = 100;
+    std::uint8_t turbulence_percent = 100;
     float intensity = 0.3F;
     float blizzard = 0.0F; // wind-driven blowing snow and loss of visibility
+    constexpr SnowSettings() = default;
+    constexpr SnowSettings(bool active, float amount = .3F, float blowing = 0.F) noexcept
+        : enabled(active), intensity(amount), blizzard(blowing) {}
     friend bool operator==(const SnowSettings&, const SnowSettings&) = default;
+};
+static_assert(sizeof(SnowSettings) == 12 && offsetof(SnowSettings, intensity) == 4 &&
+              offsetof(SnowSettings, blizzard) == 8);
+
+struct SnowFlakeField {
+    const char* key;
+    const char* label;
+    std::uint8_t SnowSettings::*member;
+    int minimum, maximum;
+    const char* description;
+};
+inline constexpr std::array snow_flake_fields{
+    SnowFlakeField{"flake_size_percent", "Flake size", &SnowSettings::flake_size_percent, 25, 250,
+        "Scale flake diameters. At 100% the default distribution covers 3 to 11 mm."},
+    SnowFlakeField{"size_spread_percent", "Size spread", &SnowSettings::size_spread_percent, 0, 200,
+        "Variation around the mean diameter. At 0% all flakes have the same physical size."},
+    SnowFlakeField{"turbulence_percent", "Turbulence", &SnowSettings::turbulence_percent, 0, 250,
+        "Random swirling motion. At 0% flakes follow gravity and the prevailing wind."}
 };
 
 struct MoonSettings {
@@ -102,6 +128,10 @@ inline bool valid_weather(const WeatherSettings& weather) noexcept {
         within(m.intensity, 0, 16) &&
         std::ranges::all_of(m.color, [&](float v) { return within(v, 0, 1); }) &&
         within(weather.snow.intensity, 0, 1) && within(weather.snow.blizzard, 0, 1) &&
+        std::ranges::all_of(snow_flake_fields, [&](const auto& f) {
+            const int value = weather.snow.*f.member;
+            return value >= f.minimum && value <= f.maximum;
+        }) &&
         within(weather.sea_state, 0, 1) && within(r.intensity, 0, 1) && within(r.fall_speed, 1, 20) &&
         within(r.splashes, 0, 1) && within(r.volume, 0, 1) &&
         within(s.rain_buildup, 0, 1) && within(s.interval_seconds, 2, 120) &&

@@ -9,6 +9,9 @@
 #if !defined(NANE_OPAQUE_EARLY_Z) && !defined(NANE_TRANSPARENT_PASS)
 #define NANE_COVERAGE_CLASS
 #endif
+#ifdef NANE_PROJECT_SURFACE
+#define NANE_SNOWFALL 1
+#endif
 #include "surface_lighting_common.glsl"
 #ifdef NANE_PROJECT_SURFACE
 #include "project_surface.glsl"
@@ -179,14 +182,14 @@ void main()
     // Match VulkanRenderer::OpaqueSurface. The covered variants specialize
     // standard and foliage lighting, keeping skin in the generic path.
     const uint foliageClass = 3u;
-    const uint model = opaqueSkinClass == regularOpaqueClass ? 0u :
+    uint model = opaqueSkinClass == regularOpaqueClass ? 0u :
         (opaqueSkinClass == foliageClass ? 2u : inMaterialModel);
-    const uint profile = opaqueSkinClass == regularOpaqueClass ? 0u :
+    uint profile = opaqueSkinClass == regularOpaqueClass ? 0u :
         (opaqueSkinClass == foliageClass ? 4u : inSubsurfaceProfile);
 #else
-    const uint model = opaqueSkinClass == regularOpaqueClass ? 0u :
+    uint model = opaqueSkinClass == regularOpaqueClass ? 0u :
         (opaqueSkinClass == skinOpaqueClass ? 2u : inMaterialModel);
-    const uint profile = opaqueSkinClass == regularOpaqueClass ? 0u :
+    uint profile = opaqueSkinClass == regularOpaqueClass ? 0u :
         (opaqueSkinClass == skinOpaqueClass ? 5u : inSubsurfaceProfile);
 #endif
 #ifdef NANE_TRANSPARENT_PASS
@@ -441,9 +444,17 @@ void main()
                 ? sampledMetallicRoughness.r : 1.0));
 #ifdef NANE_PROJECT_SURFACE
         if (materialEmission.surfaceLayer > 0.0) {
+#ifdef NANE_PROJECT_MATERIAL_RESPONSE
+            surfaceExposure = shadeProjectSurface(materialEmission.surfaceLayer, inWorldPosition.xz, inUv,
+                dWorldDx.xz, dWorldDy.xz, rawUvDx, rawUvDy, geomNormal,
+                clampedBaseColor, surfaceNormal, surfaceMaterialParameters.y, normVar,
+                surfaceMaterialParameters.x, subsurfaceStrength, profile);
+            if (model == 0u && profile != 0u && subsurfaceStrength > 0.) model = 2u;
+#else
             surfaceExposure = shadeProjectSurface(materialEmission.surfaceLayer, inWorldPosition.xz, inUv,
                 dWorldDx.xz, dWorldDy.xz, rawUvDx, rawUvDy, geomNormal,
                 clampedBaseColor, surfaceNormal, surfaceMaterialParameters.y, normVar);
+#endif
         }
 #endif
         if (opaqueSkinClass == 0u && (pushConstants.padding & 256u) != 0u) {

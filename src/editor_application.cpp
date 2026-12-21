@@ -798,7 +798,7 @@ void EditorApplication::initialize(const CliOptions& options) {
                          options.model_vertex_format, asset_root->ocean_shader_directory(),
                          options.cluster_lod.value_or(asset_root->cluster_lod) && options.visibility_backend != "cpu",
                          asset_root->scene_draw_capacity, options.mesh_shaders.value_or(asset_root->mesh_shaders),
-                         asset_root->surface_shader_directory());
+                         asset_root->surface_shader_directory(), asset_root->solar_day);
     std::string font_error;
     if (!configure_project_overlay_font(asset_root->path, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -1934,6 +1934,7 @@ void EditorApplication::execute_mcp_command(
                 {"mesh_shaders_enabled", renderer_.mesh_shader_stats().enabled},
                 {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},
                 {"mesh_shader_terrain_draws", renderer_.mesh_shader_stats().terrain_commands},
+                {"snow_grid_triangles", renderer_.snow_grid_triangles()},
                 {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
                 {"impostor_type", impostor_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_type)]},
                 {"impostor_debug", impostor_debug_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_debug)]},

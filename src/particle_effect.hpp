@@ -7,7 +7,7 @@ namespace nane {
 
 enum class DecalPattern : std::uint8_t { impact, footprint, dirt, puddle };
 // Numeric values are shared with the particle vertex and fragment shaders.
-enum class ParticleShape : std::uint8_t { soft, flame, cloud, ribbon, pollen };
+enum class ParticleShape : std::uint8_t { soft, flame, cloud, ribbon, pollen, powder };
 
 struct VfxSettings {
     int particles = 96;
@@ -34,7 +34,8 @@ struct VfxSettings {
     const auto within = [](float n, float lo, float hi) { return n >= lo && n <= hi; };
     for (int i = 0; i < 4; ++i)
         if (!within(v.end_tint[i], 0, 1)) return false;
-    return v.shape <= ParticleShape::pollen && v.particles >= 1 && v.particles <= 4096 &&
+    return v.shape <= ParticleShape::powder && !(v.cpu_simulation && v.shape==ParticleShape::powder) &&
+        v.particles >= 1 && v.particles <= 4096 &&
         within(v.lifetime, 0.05F, 60) && within(v.speed, 0, 32) && within(v.radius, 0.005F, 5) &&
         within(v.end_size, 0, 16) && within(v.spread, 0, 8) && within(v.turbulence, 0, 8) &&
         within(v.source_radius, 0, 32) && within(v.brightness, 0, 16) &&

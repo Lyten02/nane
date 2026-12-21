@@ -414,6 +414,7 @@ int main() {
            "optional model defaults independently of explicit IOR");
 
     Fixture subsurface = create_fixture(asset_root, "subsurface");
+    subsurface.material["surface_layer"] = 12;
     subsurface.material["pbr"]["model"] = "subsurface";
     subsurface.material["pbr"]["subsurface_profile"] = "medium";
     subsurface.material["pbr"]["subsurface_strength"] = 0.37123457F;
@@ -421,7 +422,7 @@ int main() {
            "subsurface material fixture written");
     const auto first_subsurface = nane::load_cooked_model_asset(
         asset_root, subsurface.metadata_relative);
-    expect(first_subsurface &&
+    expect(first_subsurface && first_subsurface->materials[0].surface_layer == 12 &&
                first_subsurface->materials[0].factors.model ==
                    nane::MaterialModel::subsurface &&
                first_subsurface->materials[0].factors.subsurface_profile ==

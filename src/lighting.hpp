@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime_scene.hpp"
 #include "lighting_settings.hpp"
+#include "solar_day.hpp"
 #include "punctual_light.hpp"
 #include <array>
 #include <cstddef>
@@ -13,6 +14,16 @@ inline constexpr float sun_direction_x = 0.447F;
 inline constexpr float sun_direction_y = 0.707F;
 inline constexpr float sun_direction_z = -0.548F;
 
+// Fixed equatorial frame for a repeating local day. The default retains
+// the original solar track for projects without geographic coordinates.
+struct SolarOrbit {
+    double noon_hour = 12;
+    glm::vec3 pole{0, 0, -1};
+    float declination_tangent = 0.35F;
+    glm::vec2 right_ascension{}; // cosine, sine
+    SolarOrbit() noexcept;
+    explicit SolarOrbit(const SolarDay& day) noexcept;
+};
 struct SunState {
     glm::vec4 direction_intensity{};
     glm::vec4 color{};
@@ -21,7 +32,7 @@ struct SunState {
     glm::vec4 sky_horizon{};
 };
 [[nodiscard]] double wrap_day_hour(double hour) noexcept;
-[[nodiscard]] SunState evaluate_sun(double hour) noexcept;
+[[nodiscard]] SunState evaluate_sun(double hour, const SolarOrbit& orbit = {}) noexcept;
 struct MoonSettings;
 struct alignas(16) MoonUniforms {
     glm::vec4 direction_radius{}; // World direction, sine of angular radius (zero when hidden).
@@ -31,11 +42,13 @@ struct alignas(16) MoonUniforms {
     [[nodiscard]] float illuminated_fraction() const noexcept { return 0.5F * (1.0F + disc_up.w); }
     [[nodiscard]] float night_weight() const noexcept;
 };
-[[nodiscard]] MoonUniforms evaluate_moon(const MoonSettings& moon, glm::vec3 sun_direction) noexcept;
+[[nodiscard]] MoonUniforms evaluate_moon(const MoonSettings& moon, glm::vec3 sun_direction,
+                                         const SolarOrbit& orbit = {}) noexcept;
 struct MoonObservation {
     float azimuth{}, elevation{}, illuminated_fraction{};
 };
-[[nodiscard]] MoonObservation observe_moon(const MoonSettings& moon, const LightingSettings& clock) noexcept;
+[[nodiscard]] MoonObservation observe_moon(const MoonSettings& moon, const LightingSettings& clock,
+                                            const SolarOrbit& orbit = {}) noexcept;
 struct alignas(16) StarSkyUniforms {
     // World-to-galactic rotation rows. W holds visibility of bright stars,
     // visibility of the diffuse band, and scattered moonlight respectively.
@@ -44,7 +57,7 @@ struct alignas(16) StarSkyUniforms {
     glm::vec4 pole_moonlight{};
 };
 [[nodiscard]] StarSkyUniforms evaluate_star_sky(glm::vec3 sun_direction, const MoonUniforms& moon,
-                                               float precipitation) noexcept;
+                                               float precipitation, const SolarOrbit& orbit = {}) noexcept;
 [[nodiscard]] float starlight_gain(const SunState& sun, const StarSkyUniforms& stars,
                                    const glm::vec4& cloud_layer) noexcept;
 void advance_lighting_clock(LightingSettings &settings, double seconds, bool paused) noexcept;
@@ -125,6 +138,7 @@ struct alignas(16) LightingUniforms {
     MoonUniforms moon{};
     StarSkyUniforms stars{};
     std::array<glm::vec4, gi_cascade_count> gi_grids{}; // Probe origin and cell size, zero until published.
+    glm::vec4 snow_flakes{1.F, 1.F, 1.F, 0.F}; // Diameter scale, size spread, turbulence, reserved
 };
 static_assert(offsetof(LightingUniforms, snow_motion) == 1872);
 static_assert(offsetof(LightingUniforms, gi_focus) == 1072);
@@ -133,8 +147,11 @@ static_assert(offsetof(LightingUniforms, sky_occluder_rows) == 1104);
 static_assert(offsetof(LightingUniforms, moon) == 1904);
 static_assert(offsetof(LightingUniforms, stars) == 1968);
 static_assert(offsetof(LightingUniforms, gi_grids) == 2016);
-static_assert(gi_cascade_count == 5 && sizeof(LightingUniforms) == 2096);
+static_assert(offsetof(LightingUniforms, snow_flakes) == 2096);
+static_assert(gi_cascade_count == 5 && sizeof(LightingUniforms) == 2112);
 static_assert(sizeof(GiTriangle) == 48);
+[[nodiscard]] SunState evaluate_sun(double hour, const SolarOrbit& orbit,
+                                    const LightingUniforms& weather, glm::vec3 eye) noexcept;
 [[nodiscard]] glm::vec3 fog_illumination(const LightingUniforms& lighting) noexcept;
 struct LightingStatistics {
     std::uint64_t shadow_passes = 0, shadow_tiles = 0;

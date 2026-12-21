@@ -13,6 +13,27 @@ scripts\run_windows.cmd --lighting dynamic --gi voxel --day-length 600
 scripts\run_windows.cmd --lighting-room --time-of-day 12 --day-cycle off --camera-z 4 --gi-extent 48
 ```
 
+### Geographic daylight
+
+Set `solar_day` in `project.naneproject.json` to use the same local calendar day in the editor, Play and the packaged game. Restart the project after editing the manifest.
+
+```json
+{
+  "solar_day": {
+    "latitude": 52.52,
+    "longitude": 13.405,
+    "utc_offset_hours": 1,
+    "date": "2000-02-15"
+  }
+}
+```
+
+Latitude is positive north and longitude is positive east, in degrees. Supply the civil UTC offset in hours for the chosen date, including any summer time adjustment. Dates range from 1800 through 2200. The [US Naval Observatory solar equations](https://aa.usno.navy.mil/faq/sun_approx) give the declination and equation of time at local mean noon. These stay fixed through the repeating day. Changing the length of the day only changes the speed of the clock.
+
+In dynamic lighting, `weather.get` reports `current_sun.solar_noon` in local decimal hours, geometric `elevation` in degrees, and `bearing` clockwise from north. The sun, directional shadows, moon, stars and night-only lights share the same solar track. Night-only lights turn on when the sun's center drops below the geometric horizon.
+
+At sunrise and sunset, the sky, fog and direct light respond to the coverage and optical density of the cloud layer above the camera. The estimate follows moving fronts and rain buildup. Individual gaps and cloud shadows are resolved by the volume shaders.
+
 ### Diffuse daylight
 
 Dynamic lighting evaluates a sky and ground hemisphere for each surface normal. Upright surfaces receive horizon light and a warm estimate of light reflected by sunlit ground. The ground estimate follows the directional light and fades out when sky intensity reaches zero. This changes the light on materials without changing the visible sky, exposure or tone mapper.
@@ -89,7 +110,7 @@ Open **Window → Weather → Moon** and enable **Show moon**. Select **Full**, 
 | Intensity and Moon color | Brightness from 0 to 16 and linear RGB channels from 0 to 1. Zero intensity hides the disc and removes its light. |
 | Azimuth and Elevation | Read-only position. Azimuth runs from 0° along +X through 90° along +Z to 360°. Elevation is the angle above the horizon. |
 
-The dynamic sky uses one repeating model day at latitude 0°, longitude 0°, in local solar time. +X is east and −Z is north. The moon follows the ecliptic with a fixed phase until you change it. There is no monthly progression. The full moon is opposite the sun and rises at sunset. First quarter is highest in the evening and last quarter in the morning. The illuminated side always faces the sun, including below the horizon. Diameter, color and intensity remain independent of orbital position.
+Projects without `solar_day` use the original repeating equatorial day in local solar time. +X is east and −Z is north. The moon follows the ecliptic with a fixed phase until you change it. There is no monthly progression. The full moon is opposite the sun and rises at sunset. First quarter is highest in the evening and last quarter in the morning. The illuminated side always faces the sun, including below the horizon. Diameter, color and intensity remain independent of orbital position.
 
 In dynamic lighting the moon takes over directional shadows after sunset, with strength weighted by phase and altitude. Cloud cover can hide the disc. The legacy panorama has a fixed sun and no running day clock. Changing **Hour** switches to dynamic lighting.
 
@@ -109,7 +130,7 @@ In **Window → Weather**, set **Hour** to 22, select **New** under **Moon** and
 {"hour":22,"cycle":false,"transition_seconds":0,"moon":{"enabled":true,"phase":0},"clouds":{"enabled":false},"rain":{"enabled":false},"snow":{"enabled":false}}
 ```
 
-The star field rotates with the same fixed equatorial model day as the Sun and Moon. Its orientation uses the [ICRS to Galactic rotation from ESA](https://gea.esac.esa.int/archive/documentation/GDR4/Data_processing/chap_cu3ast/sec_cu3ast_intro/ssec_cu3ast_intro_tansforms.html). Individual stars, dust lanes and the glow of unresolved stars are procedural. The same sky repeats each day without seasonal drift.
+The star field rotates around the local celestial pole with the Sun and Moon. Its orientation uses the [ICRS to Galactic rotation from ESA](https://gea.esac.esa.int/archive/documentation/GDR4/Data_processing/chap_cu3ast/sec_cu3ast_intro_tansforms.html). Individual stars, dust lanes and the glow of unresolved stars are procedural. The same sky repeats each day without seasonal drift.
 
 The brightest stars appear first during twilight. The band reaches full contrast when the Sun is [18° below the horizon](https://aa.usno.navy.mil/faq/RST_defs). Moonlight reduces contrast according to the Moon's phase, altitude, brightness, color and angular separation from the view. A high full moon at default brightness washes out the band. Clouds block the sky along each sight line, and heavy rain or snow hides the stars.
 

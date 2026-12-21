@@ -33,12 +33,16 @@ void main() {
         }
         float falloff = max(0.0, 1.0 - dot(p, p));
         coverage = falloff * falloff;
-        if (shape == CLOUD) {
+        bool powder=fx.projection.w>1.5;
+        bool mist=powder && life.y<.22;
+        if (shape == CLOUD || mist) {
             vec2 q = mat2(cos(angle), sin(angle), -sin(angle), cos(angle)) * p;
             float lobes = sin(q.x * 7.0 + sin(q.y * 5.0)) * sin(q.y * 6.0 + angle);
             coverage = smoothstep(0.0, 0.65, falloff + 0.17 * lobes) * falloff;
             tint.rgb *= 0.85 + 0.15 * lobes;
         }
+        if(mist) tint.a*=.24;
+        else if(powder) coverage=smoothstep(.08,.8,falloff+.14*sin(p.x*6.+angle)*sin(p.y*7.));
         coverage *= smoothstep(0.0, 0.1, t) * (1.0 - smoothstep(0.35, 1.0, t));
     }
     if (fx.projection.w > .5) {
@@ -46,8 +50,14 @@ void main() {
         vec3 light = mat3(lighting.cameraView) * lighting.sunDirectionIntensity.xyz;
         float forward = max(dot(eyePoint,light) / max(length(eyePoint),.001),0.0);
         float visibility = -eyePoint.z < lighting.shadowSplits.w ? sunlightInMedium(worldCenter,-eyePoint.z) : 1.0;
-        float sun = clamp(lighting.sunDirectionIntensity.w,0.0,2.0);
-        tint.rgb *= .075 + sun * visibility * (.35 + .92 * forward*forward*forward);
+        if(fx.projection.w>1.5) {
+            vec3 sky=dynamicSkyHemisphereAmbient(vec3(0,1,0));
+            vec3 direct=lighting.sunColor.rgb*max(0.,lighting.sunDirectionIntensity.w)*visibility;
+            tint.rgb*=sky+direct*(.21+.1*forward*forward*forward);
+        } else {
+            float sun = clamp(lighting.sunDirectionIntensity.w,0.0,2.0);
+            tint.rgb *= .075 + sun * visibility * (.35 + .92 * forward*forward*forward);
+        }
     }
     float alpha = tint.a * coverage;
     color = vec4(tint.rgb * alpha, additive() ? 0.0 : alpha);

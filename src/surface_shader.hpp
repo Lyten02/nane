@@ -5,6 +5,7 @@
 namespace nane {
 // Complete set of overridable stages, including alternate draw and AA paths.
 // Files outside this list always come from the engine.
+inline constexpr std::string_view snow_work_shader="snow_work.comp.spv";
 inline constexpr std::array<std::string_view, 53> surface_shader_files{
     "editor_model.frag.spv",
     "editor_model_aa.frag.spv",

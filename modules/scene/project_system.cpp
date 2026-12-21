@@ -1247,6 +1247,14 @@ bool save_project_manifest(
     if (manifest.mesh_shaders != MeshShaderMode::off) encoded["mesh_shaders"] = to_token(manifest.mesh_shaders);
     if (manifest.cluster_lod) encoded["cluster_lod"] = true;
     if (manifest.temporal_anti_aliasing) encoded["temporal_anti_aliasing"] = true;
+    if (const auto& sun = manifest.solar_day) {
+        if (!sun->valid()) { error = "Invalid solar_day."; return false; }
+        std::array<char, 11> date{};
+        std::snprintf(date.data(), date.size(), "%04d-%02u-%02u", static_cast<int>(sun->date.year()),
+                      static_cast<unsigned>(sun->date.month()), static_cast<unsigned>(sun->date.day()));
+        encoded["solar_day"] = {{"latitude", sun->latitude}, {"longitude", sun->longitude},
+            {"utc_offset_hours", sun->utc_offset_hours}, {"date", date.data()}};
+    }
     return atomic_write_text(manifest_file, encoded.dump(2) + "\n", error);
 }
 
@@ -1285,6 +1293,25 @@ bool load_project_manifest(
         return false;
     }
     ProjectManifest parsed{};
+    if (const auto it = root.find("solar_day"); it != root.end()) {
+        const auto& sun = *it;
+        const auto number = [&](const char* key) { return sun.contains(key) && sun[key].is_number(); };
+        if (!number("latitude") || !number("longitude") || !number("utc_offset_hours") ||
+            !sun.contains("date") || !sun["date"].is_string()) {
+            error = "solar_day requires latitude, longitude, utc_offset_hours and date (YYYY-MM-DD).";
+            return false;
+        }
+        const auto date = sun["date"].get<std::string_view>();
+        if (date.size() != 10 || date.at(4) != '-' || date.at(7) != '-' ||
+            std::count_if(date.begin(), date.end(), [](char c){ return c >= '0' && c <= '9'; }) != 8) {
+            error = "solar_day.date must be YYYY-MM-DD.";
+            return false;
+        }
+        const auto pair = [&](std::size_t i) { return (date.at(i) - '0') * 10 + (date.at(i + 1) - '0'); };
+        parsed.solar_day = SolarDay{sun["latitude"].get<double>(), sun["longitude"].get<double>(),
+            sun["utc_offset_hours"].get<double>(), std::chrono::year{100 * pair(0) + pair(2)} / pair(5) / pair(8)};
+        if (!parsed.solar_day->valid()) { error = "Invalid solar_day coordinates, UTC offset or date."; return false; }
+    }
     if (root.contains("ocean_shader")) {
         if (!root["ocean_shader"].is_string()) {
             error = "ocean_shader must name a project shader family.";

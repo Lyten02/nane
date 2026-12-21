@@ -57,43 +57,101 @@ void advance_lighting_clock(LightingSettings &settings, double seconds, bool pau
     if (!paused && settings.dynamic && settings.cycle && std::isfinite(seconds) && seconds > 0)
         settings.hour = wrap_day_hour(settings.hour + seconds * 24.0 / settings.day_seconds);
 }
-// Equator at 0 degrees longitude, local solar time. +X is east, +Y up, -Z north.
-// The original daylight track fixes tan(solar declination) for this model day.
 namespace {
-constexpr float solar_declination_tangent = 0.35F;
 constexpr float obliquity = glm::radians(23.44F);
-constexpr glm::vec3 celestial_pole{0, 0, -1};
 }
-SunState evaluate_sun(double hour) noexcept {
-    const float angle = static_cast<float>((wrap_day_hour(hour) - 6.0) * 3.141592653589793 / 12.0);
-    const glm::vec3 d = glm::normalize(glm::vec3(std::cos(angle), std::sin(angle), -solar_declination_tangent));
+
+SolarOrbit::SolarOrbit() noexcept {
+    const float sine = declination_tangent / std::tan(obliquity);
+    right_ascension = {std::sqrt(1.0F - sine * sine), sine};
+}
+
+SolarOrbit::SolarOrbit(const SolarDay& day) noexcept : SolarOrbit() {
+    if (!day.valid()) return;
+    // USNO approximate solar coordinates, https://aa.usno.navy.mil/faq/sun_approx
+    // Freeze the ephemeris at local mean noon so midnight wraps continuously.
+    using namespace std::chrono;
+    const auto elapsed = sys_days{day.date} - sys_days{year{2000}/January/1};
+    const double days_since_epoch = static_cast<double>(elapsed.count()) - day.longitude / 360.0;
+    const double anomaly = glm::radians(357.529 + 0.98560028 * days_since_epoch);
+    const double mean = 280.459 + 0.98564736 * days_since_epoch;
+    const double longitude = glm::radians(mean + 1.915 * std::sin(anomaly) + 0.020 * std::sin(2 * anomaly));
+    const double tilt = glm::radians(23.439 - 0.00000036 * days_since_epoch);
+    const double ra = std::atan2(std::cos(tilt) * std::sin(longitude), std::cos(longitude));
+    const double correction = std::remainder(mean - glm::degrees(ra), 360.0);
+    noon_hour = wrap_day_hour(12 + day.utc_offset_hours - (day.longitude + correction) / 15.0);
+    const double latitude = glm::radians(day.latitude);
+    pole = {0, static_cast<float>(std::sin(latitude)), -static_cast<float>(std::cos(latitude))};
+    declination_tangent = static_cast<float>(std::tan(tilt) * std::sin(ra));
+    right_ascension = {static_cast<float>(std::cos(ra)), static_cast<float>(std::sin(ra))};
+}
+
+namespace {
+// Estimate the fraction of the sky obscured above the observer. Use the
+// advected front and the effective (rain-adjusted) layer sent to cloud_density.glsl.
+float cloud_opacity(const LightingUniforms& weather, glm::vec3 eye) noexcept {
+    const auto& layer = weather.cloud_layer;
+    if (layer.z <= 0 || layer.w <= 0 || layer.y <= 0) return 0;
+    float cover = layer.z;
+    const auto& front = weather.cloud_gradient;
+    if (front.w > 0) {
+        const glm::vec2 position = glm::vec2(eye.x, eye.z) - glm::vec2(weather.cloud_wind_shadow);
+        const float distance = glm::dot(position, glm::vec2(front)) - front.z;
+        cover *= 1.0F - front.w * glm::smoothstep(-0.5F, 0.5F, distance);
+    }
+    // The continuous deck has a triangular density profile, centered at
+    // 0.60 with half-width 0.30 and peak 1.50. Integrate only the part above us.
+    const float h = std::clamp(((eye.y - layer.x) / layer.y - 0.60F) / 0.30F, -1.0F, 1.0F);
+    const float edge = 1.0F - std::abs(h);
+    const float above = h < 0 ? 1.0F - 0.5F * edge * edge : 0.5F * edge * edge;
+    const float depth = 12.0F * 0.30F * 1.50F * layer.w * above;
+    return cover * (1.0F - std::exp(-depth));
+}
+
+SunState solar_lighting(double hour, const SolarOrbit& orbit, float obscured) noexcept {
+    // +X east, +Y up, -Z north. At transit the equator faces due south
+    // in the northern hemisphere and the pole is elevated by the latitude.
+    const float angle = static_cast<float>((wrap_day_hour(hour) - orbit.noon_hour + 6.0) * std::numbers::pi / 12.0);
+    const float meridian = std::sin(angle);
+    const glm::vec3 equator{std::cos(angle), -orbit.pole.z * meridian, orbit.pole.y * meridian};
+    const glm::vec3 d = glm::normalize(equator + orbit.pole * orbit.declination_tangent);
     const float day = glm::smoothstep(-0.08F, 0.18F, d.y);
     const float high = glm::smoothstep(0.0F, 0.5F, d.y);
+    // Suppress the low-sun contribution shared by the disk, cloud scattering,
+    // fog and surface lighting. The normal daylight and night endpoints stay fixed.
+    const float blocked = obscured * (1.0F - high);
+    const glm::vec3 zenith = glm::mix(glm::vec3(0.12F, 0.32F, 0.72F), glm::vec3(0.19F, 0.21F, 0.24F), blocked);
+    const glm::vec3 horizon = glm::mix(glm::vec3(0.8F, 0.24F, 0.06F), glm::vec3(0.31F, 0.32F, 0.34F), obscured);
     SunState result;
-    result.direction_intensity = glm::vec4(d, 1.6F * glm::smoothstep(-0.015F, 0.12F, d.y));
+    result.direction_intensity = glm::vec4(d, 1.6F * glm::smoothstep(-0.015F, 0.12F, d.y) * (1.0F - blocked));
     result.color =
-        glm::vec4(glm::mix(glm::vec3(1.0F, 0.28F, 0.08F), glm::vec3(1.0F, 0.94F, 0.82F), high), 1);
+        glm::vec4(glm::mix(glm::vec3(1.0F, 0.28F, 0.08F), glm::vec3(1.0F, 0.94F, 0.82F), high + blocked * obscured), 1);
     result.sky_zenith = glm::vec4(
-        glm::mix(glm::vec3(0.001F, 0.002F, 0.006F), glm::vec3(0.12F, 0.32F, 0.72F), day), 1);
+        glm::mix(glm::vec3(0.001F, 0.002F, 0.006F), zenith, day), 1);
     result.sky_horizon = glm::vec4(
         glm::mix(glm::vec3(0.003F, 0.005F, 0.012F),
-                 glm::mix(glm::vec3(0.8F, 0.24F, 0.06F), glm::vec3(0.52F, 0.67F, 0.82F), high),
+                 glm::mix(horizon, glm::vec3(0.52F, 0.67F, 0.82F), high),
                  day),
         1);
     return result;
 }
-MoonUniforms evaluate_moon(const MoonSettings& moon, glm::vec3 sun_direction) noexcept {
+} // namespace
+
+SunState evaluate_sun(double hour, const SolarOrbit& orbit) noexcept {
+    return solar_lighting(hour, orbit, 0);
+}
+SunState evaluate_sun(double hour, const SolarOrbit& orbit, const LightingUniforms& weather, glm::vec3 eye) noexcept {
+    return solar_lighting(hour, orbit, cloud_opacity(weather, eye));
+}
+MoonUniforms evaluate_moon(const MoonSettings& moon, glm::vec3 sun_direction, const SolarOrbit& orbit) noexcept {
     MoonUniforms result;
     result.radiance_sun_height.w = sun_direction.y;
     if (!moon.enabled) return result;
 
-    // Approximate the lunar orbit by the ecliptic. The tangent points east
-    // along it, so the waxing moon follows the sun across the local sky.
-    // cos(inclination at the sun) = cos(obliquity) / cos(declination).
-    const float cos_tilt = std::cos(obliquity) *
-        std::sqrt(1.0F + solar_declination_tangent * solar_declination_tangent);
-    const float sin_tilt = std::sqrt(1.0F - cos_tilt * cos_tilt);
-    const glm::vec3 east = glm::normalize(glm::cross(celestial_pole, sun_direction));
+    // The ecliptic tangent reverses its northward component after the June solstice.
+    const float sin_tilt = std::sin(obliquity) * orbit.right_ascension.x;
+    const float cos_tilt = std::sqrt(1.0F - sin_tilt * sin_tilt);
+    const glm::vec3 east = glm::normalize(glm::cross(orbit.pole, sun_direction));
     const glm::vec3 tangent = east * cos_tilt + glm::cross(sun_direction, east) * sin_tilt;
     const double angle = moon.phase * (2.0 * std::numbers::pi);
     const glm::vec3 axis = glm::normalize(sun_direction * static_cast<float>(std::cos(angle)) +
@@ -112,11 +170,11 @@ MoonUniforms evaluate_moon(const MoonSettings& moon, glm::vec3 sun_direction) no
     return result;
 }
 
-MoonObservation observe_moon(const MoonSettings& moon, const LightingSettings& clock) noexcept {
+MoonObservation observe_moon(const MoonSettings& moon, const LightingSettings& clock, const SolarOrbit& orbit) noexcept {
     if (!moon.enabled) return {};
-    const glm::vec3 sun = clock.dynamic ? glm::vec3(evaluate_sun(clock.hour).direction_intensity)
+    const glm::vec3 sun = clock.dynamic ? glm::vec3(evaluate_sun(clock.hour, orbit).direction_intensity)
         : glm::normalize(glm::vec3(sun_direction_x, sun_direction_y, sun_direction_z));
-    const auto state = evaluate_moon(moon, sun);
+    const auto state = clock.dynamic ? evaluate_moon(moon, sun, orbit) : evaluate_moon(moon, sun);
     const auto& d = state.direction_radius;
     return {std::fmod(glm::degrees(std::atan2(d.z, d.x)) + 360.0F, 360.0F),
             glm::degrees(std::asin(std::clamp(d.y, -1.0F, 1.0F))), state.illuminated_fraction()};
@@ -130,19 +188,16 @@ float MoonUniforms::night_weight() const noexcept {
 }
 
 StarSkyUniforms evaluate_star_sky(glm::vec3 sun_direction, const MoonUniforms& moon,
-                                  float precipitation) noexcept {
+                                  float precipitation, const SolarOrbit& orbit) noexcept {
     if (sun_direction.y >= 0.0F) return {};
 
-    // The model day is on the ascending branch of the ecliptic, as in
-    // evaluate_moon. sin(solar RA) = tan(declination) / tan(obliquity).
     // Project the sun onto the equator to share its clock, even at midnight.
-    const float sin_ra = solar_declination_tangent / std::tan(obliquity);
-    const float cos_ra = std::sqrt(1.0F - sin_ra * sin_ra);
-    const glm::vec3 equator = glm::normalize(glm::vec3(sun_direction.x, sun_direction.y, 0));
-    const glm::vec3 vernal = cos_ra * equator - sin_ra * glm::cross(celestial_pole, equator);
-    const glm::vec3 east = glm::cross(celestial_pole, vernal);
+    const glm::vec3 equator = glm::normalize(sun_direction - orbit.pole * glm::dot(orbit.pole, sun_direction));
+    const glm::vec3 vernal = orbit.right_ascension.x * equator -
+                             orbit.right_ascension.y * glm::cross(orbit.pole, equator);
+    const glm::vec3 east = glm::cross(orbit.pole, vernal);
     const auto local = [&](float x, float y, float z) {
-        return x * vernal + y * east + z * celestial_pole;
+        return x * vernal + y * east + z * orbit.pole;
     };
 
     // The diffuse band needs a darker sky than the brightest individual stars.

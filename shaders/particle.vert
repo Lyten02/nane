@@ -55,6 +55,22 @@ void main() {
     float normalizedTime = fx.animation.w / fx.animation.x;
     float phase = singleShot() ? normalizedTime : fract(normalizedTime + variation);
     float angle = randomUnit(seed + 1u) * 6.283185;
+    if(fx.projection.w>1.5) {
+        // Coarse droplets follow gravity. The fine fraction rapidly loses
+        // momentum to drag and expands as its carrier cloud disperses.
+        bool mist=variation<.22;
+        float age=phase*fx.animation.x;
+        float flight=mist?(1.-exp(-4.*age))*.25:age;
+        float travel=flight*fx.animation.y*(.48+.82*randomUnit(seed+3u));
+        float width=sqrt(randomUnit(seed+2u))*(fx.projection.z+travel*fx.motion.x);
+        vec3 p=vec3(cos(angle)*width,travel,sin(angle)*width);
+        p+=fx.worldY.xyz*(mist?age*fx.motion.y:-4.905*age*age);
+        drawSprite(p,phase,variation);
+        vec2 size=fx.projection.xy*fx.animation.z*mix(.55,fx.motion.z,phase);
+        float scale=mist?mix(6.,21.,phase):mix(.21,.84,variation);
+        gl_Position.xy+=uv*size*(scale-1.);
+        return;
+    }
     float travel = phase * fx.animation.x * fx.animation.y;
     float source = fx.projection.z * (particleShape() == FLAME ? 1.0 - phase : 1.0);
     float spread = sqrt(randomUnit(seed + 2u)) * (source + travel * fx.motion.x);

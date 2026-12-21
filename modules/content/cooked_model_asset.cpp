@@ -1047,9 +1047,9 @@ parse_material(
     std::uint8_t surface_layer{};
     if (const auto layer = metadata.find("surface_layer"); layer != metadata.end()) {
         if (!layer->is_number_integer() || *layer < 0 || *layer > 255 ||
-            factors.model != MaterialModel::standard || landscape_detail)
+            (factors.model != MaterialModel::standard && factors.model != MaterialModel::subsurface) || landscape_detail)
             return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
-                .message = "surface_layer requires a standard material and an integer in [0,255].",
+                .message = "surface_layer requires a standard or subsurface material and an integer in [0,255].",
                 .path = material_diag_path};
         surface_layer = layer->get<std::uint8_t>();
     }

@@ -1,6 +1,7 @@
 // No static imports from nane or SDL. Choose the project override before the
 // Windows loader resolves the host and game module's nane_engine.dll import.
 #include "game_host_path.hpp"
+#include "desktop_stdio.hpp"
 #include <bit>
 #include <fstream>
 #include <iostream>
@@ -54,6 +55,7 @@ fs::path explicit_project(int argc, char** argv, const fs::path& fallback) {
 } // namespace
 
 int main(int argc, char** argv) {
+    nane::initialize_desktop_stdio();
     try {
         const auto exe = nane::module_directory(nullptr);
         const auto bin = engine_bin(exe);

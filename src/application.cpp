@@ -146,6 +146,7 @@ void Application::initialize(const CliOptions& options) {
     std::filesystem::path resolved_project_root{};
     std::filesystem::path scene_asset_root{};
     std::filesystem::path ocean_shader_directory, surface_shader_directory;
+    std::optional<SolarDay> solar_day;
     bool project_cluster_lod = false;
     MeshShaderMode project_mesh_shaders = MeshShaderMode::off;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
@@ -167,6 +168,7 @@ void Application::initialize(const CliOptions& options) {
         scene_asset_root = asset_root->path;
         ocean_shader_directory = asset_root->ocean_shader_directory();
         surface_shader_directory = asset_root->surface_shader_directory();
+        solar_day = asset_root->solar_day;
         project_cluster_lod = asset_root->cluster_lod;
         project_mesh_shaders = asset_root->mesh_shaders;
         scene_draw_capacity = asset_root->scene_draw_capacity;
@@ -214,7 +216,7 @@ void Application::initialize(const CliOptions& options) {
                              options.render_fixture != RenderFixture::subsurface_profiles,
                          lighting, options.render_fixture, options.model_vertex_format, ocean_shader_directory,
                          options.cluster_lod.value_or(project_cluster_lod) && options.visibility_backend != "cpu", scene_draw_capacity,
-                         options.mesh_shaders.value_or(project_mesh_shaders), surface_shader_directory);
+                         options.mesh_shaders.value_or(project_mesh_shaders), surface_shader_directory, solar_day);
     std::string font_error;
     if (!configure_project_overlay_font(scene_asset_root, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -1838,6 +1840,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"mesh_shaders_enabled", renderer_.mesh_shader_stats().enabled},
                      {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},
                      {"mesh_shader_terrain_draws", renderer_.mesh_shader_stats().terrain_commands},
+                     {"snow_grid_triangles", renderer_.snow_grid_triangles()},
                      {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
                      {"impostor_type", impostor_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_type)]},
                      {"impostor_debug", impostor_debug_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_debug)]},

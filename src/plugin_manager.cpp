@@ -52,6 +52,7 @@ std::string run(const std::vector<std::string>& args) {
         !SDL_SetEnvironmentVariable(env.get(), "GCM_INTERACTIVE", "Never", true) ||
         !SDL_SetPointerProperty(props.id, SDL_PROP_PROCESS_CREATE_ENVIRONMENT_POINTER, env.get()) ||
         !SDL_SetPointerProperty(props.id, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, static_cast<void*>(argv.data())) ||
+        !SDL_SetBooleanProperty(props.id, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true) ||
         !SDL_SetNumberProperty(props.id, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP) ||
         !SDL_SetBooleanProperty(props.id, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true))
         throw runtime_error(SDL_GetError());
@@ -63,7 +64,6 @@ std::string run(const std::vector<std::string>& args) {
     std::string result;
     const auto deadline = std::chrono::steady_clock::now() +
                           (args.front() == "git" ? std::chrono::seconds(90) : std::chrono::seconds(600));
-    int code = 0;
     bool finished = false;
     try {
         while (true) {
@@ -76,7 +76,7 @@ std::string run(const std::vector<std::string>& args) {
                 result.append(buffer.data(), count);
             } else if (finished) {
                 break;
-            } else if (SDL_WaitProcess(child.get(), false, &code)) {
+            } else if (SDL_WaitProcess(child.get(), false, nullptr)) {
                 finished = true; // drain the last writes after exit
             } else {
                 SDL_Delay(10);
@@ -88,6 +88,14 @@ std::string run(const std::vector<std::string>& args) {
     }
     while (!result.empty() && (result.back() == '\r' || result.back() == '\n'))
         result.pop_back();
+    // SDL's background flag avoids a console window but masks the exit code.
+    // SDL retains its process handle (and thus the PID) until child is destroyed.
+    const auto pid = SDL_GetNumberProperty(SDL_GetProcessProperties(child.get()), SDL_PROP_PROCESS_PID_NUMBER, 0);
+    std::unique_ptr<void, CloseLock> process(
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid)));
+    DWORD code = 0;
+    if (!process || !GetExitCodeProcess(process.get(), &code))
+        throw runtime_error("Cannot read exit code for " + args.front());
     if (code)
         throw runtime_error(args.front() +
                             " failed: " + result.substr(result.size() > 4096 ? result.size() - 4096 : 0));

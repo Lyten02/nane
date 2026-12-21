@@ -94,5 +94,9 @@ inline bool valid_snow_cover(const SnowCoverSettings& s) noexcept {
 struct SnowPrint {
     float height{};
     std::uint8_t compaction{}, soil{};
+    // Only interpreted by SnowTile::compute_update. Reuse the two padding
+    // bytes so existing CPU tiles retain their size and offsets.
+    std::uint8_t detail{}, reserved{};
 };
+static_assert(sizeof(SnowPrint)==8);
 } // namespace nane

@@ -1,4 +1,5 @@
 #include "startup_trace.hpp"
+#include "desktop_stdio.hpp"
 #include "application.hpp"
 #include "crash_log.hpp"
 
@@ -9,6 +10,7 @@
 extern "C" __declspec(dllexport) int nane_run_game(const int argc, char** argv) {
 #else
 int main(const int argc, char** argv) {
+    nane::initialize_desktop_stdio();
 #endif
     nane::trace_startup("entry");
     nane::install_crash_handlers("nane", argc, argv);

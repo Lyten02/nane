@@ -1,6 +1,7 @@
 #pragma once
 #include "mesh_shader_mode.hpp"
 #include "scene_draw_capacity.hpp"
+#include "solar_day.hpp"
 
 #include <filesystem>
 #include <optional>
@@ -28,6 +29,7 @@ struct RuntimeAssetRoot {
     MeshShaderMode mesh_shaders = MeshShaderMode::off;
     float cluster_error_pixels = 1.F;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
+    std::optional<SolarDay> solar_day{};
     [[nodiscard]] std::filesystem::path surface_shader_directory() const {
         return surface_shader.empty() ? std::filesystem::path{} : path / "shaders" / surface_shader;
     }

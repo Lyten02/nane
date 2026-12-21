@@ -1,0 +1,146 @@
+#version 460
+// ContactSnowGrid in project_surface.hpp. One 2x2 block selects one of
+// three resolutions. Adjacent blocks share every edge sample, including
+// the additional vertices on the fine side of a transition.
+layout(local_size_x=8,local_size_y=8) in;
+const int n=385, side=192, nearSide=64, first=(side-nearSide)/2;
+const uint stop=0xffffffffu;
+layout(push_constant) uniform Settings { vec2 corner; float spacing; uint stage; } pc;
+layout(set=0,binding=0,std430) readonly buffer Source { uvec2 field[]; };
+layout(set=0,binding=1,std430) writeonly buffer Grid { uvec4 vertices[]; };
+layout(set=0,binding=2,std430) buffer Order {
+    uint count,instances,firstIndex,vertexOffset,firstInstance,faces;
+    uint levels[side*side];
+    uint indices[];
+};
+int offset(int i) {
+    int d=i-192,r=abs(d);
+    int x=r<=96?r:r<=144?96+2*(r-96):r<=160?192+4*(r-144):r<=176?256+8*(r-160):384+24*(r-176);
+    return 768+sign(d)*x;
+}
+float elevation(int k) { return uintBitsToFloat(field[k].x); }
+vec2 pigment(int k) { return vec2(field[k].y&255u,(field[k].y>>8)&255u); }
+uvec4 vertex(vec2 xz,float y,vec2 slope,uvec2 value) {
+    vec2 normal=slope*inversesqrt(1.+dot(slope,slope));
+    ivec2 v=ivec2(round(normal*vec2(511,1023)));
+    uint packed=(uint(v.x*64)&65535u)|((value.y>>3)<<1)|1u|
+                (uint(v.y*32)<<16)|((value.x>>3)<<16);
+    return uvec4(floatBitsToUint(vec3(xz.x,y,xz.y)),packed);
+}
+bool bent(int k,int stepSize,float tolerance) {
+    int b=k+stepSize,c=b+stepSize;
+    vec2 delta=abs(2.*pigment(b)-pigment(k)-pigment(c));
+    return abs(elevation(b)-.5*(elevation(k)+elevation(c)))>tolerance || max(delta.x,delta.y)>24.;
+}
+bool closeBlock(ivec2 b) {
+    return all(greaterThanEqual(b,ivec2(first))) && all(lessThan(b,ivec2(first+nearSide)));
+}
+uint classify(ivec2 b,int k) {
+    if(closeBlock(b)) {
+        uint flags=0;
+        for(int y=0;y<=2;++y) for(int x=0;x<=2;++x) flags|=field[k+y*n+x].y;
+        if((flags&0xff0000u)!=0) return 6u;
+    }
+    // Preserve kerbs and abrupt material changes. Far, smooth snow only
+    // needs the four outer corners, even when the field is refreshed.
+    ivec2 r=abs(b-ivec2(side/2));
+    float tolerance=max(r.x,r.y)<48?.007:.018;
+    return bent(k,1,tolerance)||bent(k+2*n,1,tolerance)||bent(k,n,tolerance)||
+           bent(k+2,n,tolerance)||bent(k,n+1,tolerance)?2u:1u;
+}
+void baseGrid(ivec2 p) {
+    if(any(greaterThanEqual(p,ivec2(n)))) return;
+    int k=p.y*n+p.x;
+    int l=min(p.x,1),r=min(n-1-p.x,1),u=min(p.y,1),d=min(n-1-p.y,1);
+    vec2 pitch=pc.spacing*vec2(offset(p.x+r)-offset(p.x-l),offset(p.y+d)-offset(p.y-u));
+    vec2 slope=vec2(elevation(k-l)-elevation(k+r),elevation(k+d*n)-elevation(k-u*n))/pitch;
+    vec2 xz=pc.corner+pc.spacing*vec2(offset(p.x),-offset(p.y));
+    vertices[k]=vertex(xz,elevation(k),slope,uvec2(pigment(k)));
+    if(((p.x|p.y)&1)==0 && p.x<n-1 && p.y<n-1)
+        levels[(p.y/2)*side+p.x/2]=classify(p/2,k);
+}
+uint level(ivec2 b) {
+    if(any(lessThan(b,ivec2(0)))||any(greaterThanEqual(b,ivec2(side)))) return 1u;
+    return levels[b.y*side+b.x];
+}
+uint fineIndex(ivec2 b,ivec2 q) {
+    int slot=(b.y-first)*nearSide+(b.x-first);
+    return uint(n*n+slot*49+q.y*7+q.x);
+}
+uint gridIndex(ivec2 b,ivec2 q) {
+    ivec2 g=b*2+q;
+    return uint(g.y*n+g.x);
+}
+void fan(inout uint cursor,uint centre,ivec2 b,ivec2 neighbour,uint divisions,
+         ivec2 origin,ivec2 dir) {
+    uint a=gridIndex(b,origin);
+    for(uint i=1;i<=divisions;++i) {
+        uint v=divisions==6u?fineIndex(neighbour,(origin+(b-neighbour)*2)*3+dir*int(i))
+                            :gridIndex(b,origin+dir*int(i*2u/divisions));
+        indices[cursor++]=centre;
+        indices[cursor++]=a;
+        indices[cursor++]=v;
+        indices[cursor++]=stop;
+        a=v;
+    }
+}
+void topology(ivec2 b) {
+    uint own=level(b);
+    ivec2 x=ivec2(1,0),y=ivec2(0,1);
+    uvec4 edges=max(uvec4(own),uvec4(level(b-y),level(b+x),level(b+y),level(b-x)));
+    if(any(greaterThan(edges,uvec4(own)))) {
+        uint total=edges.x+edges.y+edges.z+edges.w;
+        uint cursor=atomicAdd(count,4u*total);
+        atomicAdd(faces,total);
+        uint centre=gridIndex(b,ivec2(1));
+        fan(cursor,centre,b,b-y,edges.x,ivec2(0),x);
+        fan(cursor,centre,b,b+x,edges.y,2*x,y);
+        fan(cursor,centre,b,b+y,edges.z,ivec2(2),-x);
+        fan(cursor,centre,b,b-x,edges.w,2*y,-y);
+        return;
+    }
+    uint cursor=atomicAdd(count,own*(2u*own+3u));
+    atomicAdd(faces,2u*own*own);
+    for(int z=0;z<int(own);++z) {
+        for(int i=0;i<=int(own);++i) {
+            ivec2 p=ivec2(i,z);
+            indices[cursor++]=own==6u?fineIndex(b,p+y):gridIndex(b,(p+y)*(2/int(own)));
+            indices[cursor++]=own==6u?fineIndex(b,p):gridIndex(b,p*(2/int(own)));
+        }
+        indices[cursor++]=stop;
+    }
+}
+// Monotone Hermite interpolation cannot dig below either end of a
+// segment. Only occupied near-field blocks execute this stage.
+float tangent(float a,float b) { return a*b>0.?2.*a*b/(a+b):0.; }
+vec2 curve(float a,float b,float c,float d,float t) {
+    float delta=c-b;
+    float m=tangent(b-a,delta),r=tangent(delta,d-c);
+    float s=3.*delta-2.*m-r,q=m+r-2.*delta;
+    return vec2(b+t*(m+t*(s+t*q)),m+t*(2.*s+3.*t*q));
+}
+vec2 row(int k,float t) {
+    return curve(elevation(k-1),elevation(k),elevation(k+1),elevation(k+2),t);
+}
+void refine(ivec2 b,ivec2 q) {
+    if(level(b)!=6u || max(q.x,q.y)>6) return;
+    ivec2 base=b*2+q/3;
+    int k=base.y*n+base.x;
+    vec2 f=vec2(q%3)/3.;
+    vec2 a=row(k-n,f.x),c=row(k+n,f.x),mid=row(k,f.x),d=row(k+2*n,f.x);
+    vec2 h=curve(a.x,mid.x,c.x,d.x,f.y);
+    vec2 slope=vec2(-mix(mid.y,c.y,f.y),h.y)/pc.spacing;
+    // On the original grid lines use the same tangent on both sides
+    // of a transition to a coarse fan.
+    if(q.x%3==0 && q.y%3==0) {
+        slope=vec2(elevation(k-1)-elevation(k+1),elevation(k+n)-elevation(k-n))/(2.*pc.spacing);
+    }
+    vec2 colour=mix(mix(pigment(k),pigment(k+1),f.x),mix(pigment(k+n),pigment(k+n+1),f.x),f.y);
+    vec2 xz=pc.corner+pc.spacing*(vec2(offset(base.x),-offset(base.y))+vec2(f.x,-f.y));
+    vertices[fineIndex(b,q)]=vertex(xz,h.x,slope,uvec2(round(colour)));
+}
+void main() {
+    if(pc.stage==0u) baseGrid(ivec2(gl_GlobalInvocationID.xy));
+    else if(pc.stage==1u) topology(ivec2(gl_GlobalInvocationID.xy));
+    else refine(ivec2(gl_WorkGroupID.xy)+first,ivec2(gl_LocalInvocationID.xy));
+}

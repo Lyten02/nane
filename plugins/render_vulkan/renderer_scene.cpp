@@ -15,7 +15,9 @@ namespace nane {
 bool VulkanRenderer::set_snow_tile(SnowTile tile) noexcept {
     const auto previous = snow_surface_.revision();
     if (!snow_surface_.set_tile(tile)) return false;
-    shadow_dirty_ |= previous != snow_surface_.revision();
+    shadow_dirty_ |= previous != snow_surface_.revision() ||
+                     tile.first_row == SnowTile::layer_update || tile.first_row == SnowTile::mesh_update ||
+                     tile.first_row == SnowTile::compute_update || tile.first_row == SnowTile::work_update || tile.samples.empty();
     return true;
 }
 

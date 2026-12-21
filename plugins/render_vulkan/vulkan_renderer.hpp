@@ -18,6 +18,7 @@
 #include "depth_prepass.hpp"
 #include "lod_transition.hpp"
 #include "frame_context.hpp"
+#include "snow_mesher.hpp"
 #include "fsr3_upscaler.hpp"
 #include "exposure.hpp"
 #include "fog.hpp"
@@ -91,8 +92,10 @@ public:
                     const std::filesystem::path& ocean_shader_directory = {}, bool cluster_lod = false,
                     std::uint32_t scene_draw_capacity = default_scene_draw_capacity,
                     MeshShaderMode mesh_shaders = MeshShaderMode::off,
-                    const std::filesystem::path& surface_shader_directory = {});
+                    const std::filesystem::path& surface_shader_directory = {},
+                    const std::optional<SolarDay>& solar_day = {});
     void set_mesh_shader_drawing(bool enabled) noexcept { mesh_drawing_enabled_ = enabled; }
+    [[nodiscard]] unsigned snow_grid_triangles() const noexcept { return snow_surface_.grid_triangles(); }
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept {
         return {mesh_shader_mode_, mesh_draws_, mesh_terrain_draws_, mesh_shader_mode_ != MeshShaderMode::off && mesh_drawing_enabled_};
     }
@@ -113,6 +116,7 @@ public:
     [[nodiscard]] const LightingSettings &lighting_settings() const noexcept {
         return lighting_settings_;
     }
+    [[nodiscard]] const SolarOrbit& solar_orbit() const noexcept { return solar_orbit_; }
     [[nodiscard]] const LightingStatistics &lighting_statistics() const noexcept {
         return lighting_statistics_;
     }
@@ -993,6 +997,7 @@ private:
     const NaneVegetationV1* vegetation_{}; // observer, detached before project unload
     Thunderstorm thunderstorm_{};
     GpuTexture cloud_noise_{};
+    std::array<GpuTexture, 3> snow_maps_{};
     GpuTexture cloud_density_cache_{}, cloud_shadow_cache_{};
     DeviceObject<VkPipeline> cloud_density_bake_{}, cloud_shadow_bake_{};
     bool cloud_cache_layout_ready_ = false;
@@ -1013,6 +1018,7 @@ private:
     glm::vec3 shelter_origin_{};
     std::uint64_t shelter_scene_ = 0;
     LightingSettings lighting_settings_{};
+    SolarOrbit solar_orbit_{};
     ToneMapper tone_mapper_ = ToneMapper::reinhard;
     ExposureSettings exposure_settings_{};
     float vertical_fov_degrees_ = camera_vertical_fov;
@@ -1267,6 +1273,7 @@ private:
     RenderFixture fixture_ = RenderFixture::none;
     std::uint32_t pbr_sample_instance_count_ = 10;
     SnowSurface snow_surface_{};
+    SnowMesher snow_mesher_{};
     GpuBuffer snow_indices_{};
     GpuBuffer terrain_vertex_buffer_{};
     GpuBuffer terrain_index_buffer_{};

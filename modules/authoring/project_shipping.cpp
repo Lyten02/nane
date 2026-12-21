@@ -1200,7 +1200,7 @@ bool ship_project(
                 std::vector<std::uint32_t> words(static_cast<std::size_t>(bytes / 4));
                 std::ifstream shader(file, std::ios::binary);
                 if (!shader.read(reinterpret_cast<char*>(words.data()), static_cast<std::streamsize>(bytes)) ||
-                    !has_shader_main(words, variant.ends_with(".vert.spv"))) {
+                    !has_shader_main(words, variant.ends_with(".vert.spv"),variant==snow_work_shader)) {
                     error = "Invalid project shader: " + utf8(rel);
                     return false;
                 }
@@ -1210,6 +1210,9 @@ bool ship_project(
         };
         if (!copy_shaders(manifest.ocean_shader, ocean_shader_files) ||
             !copy_shaders(manifest.surface_shader, surface_shader_files)) return false;
+        if(!manifest.surface_shader.empty() &&
+           std::filesystem::exists(inspection.assets_directory/"shaders"/manifest.surface_shader/snow_work_shader) &&
+           !copy_shaders(manifest.surface_shader,std::array{snow_work_shader})) return false;
         SceneDocument startup;
         if (!load_scene_file(staging_path / "assets" / from_utf8(manifest.startup_scene), startup, error)) return false;
         const auto executable_name = bundled.executable_path.filename();

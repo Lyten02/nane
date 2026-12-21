@@ -5,6 +5,7 @@
 #include "gpu_visibility.hpp"
 
 #include <cstdint>
+#include <array>
 
 #if NANE_EDITOR_ENABLED
 #include "renderer.hpp"
@@ -21,8 +22,10 @@ struct FrameContext {
     VkFence fence = VK_NULL_HANDLE;
     VkSemaphore image_available = VK_NULL_HANDLE;
     GpuBuffer uniform_buffer{};
-    GpuBuffer snow_vertices{};
+    GpuBuffer snow_vertices{}, snow_order{};
+    std::uint64_t snow_detail_revision = 0;
     std::uint64_t snow_revision = 0;
+    std::array<std::uint64_t,2> snow_batch_revisions{};
     GpuBuffer lighting_uniform_buffer{}, voxel_job_buffer{}, voxel_dirty_buffer{};
     GpuBuffer local_light_buffer{};
     GpuBuffer surface_buffer{};

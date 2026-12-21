@@ -436,6 +436,9 @@ void append_weather_tools(Json& tools) {
     Json snow{{"enabled", {{"type","boolean"}}}};
     for (const auto& f : snow_fields)
         snow[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
+    for (const auto& f : snow_flake_fields)
+        snow[f.key] = {{"type","integer"}, {"minimum",f.minimum}, {"maximum",f.maximum},
+                       {"default",100}, {"description",f.description}};
     Json rain{{"enabled", {{"type","boolean"}}}};
     for (const auto& f : rain_fields)
         rain[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};

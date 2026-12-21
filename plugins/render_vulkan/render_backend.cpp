@@ -12,12 +12,13 @@ void Renderer::initialize(SDL_Window* window, bool validation, PresentPreference
                           bool capture, bool editor, bool authored, LightingSettings lighting,
                           RenderFixture fixture, ModelVertexFormat vertices,
                           const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders,
-                          const std::filesystem::path& surface_shader_directory) {
+                          const std::filesystem::path& surface_shader_directory, const std::optional<SolarDay>& solar_day) {
     state_->device.initialize(window, validation, mesh_shaders != MeshShaderMode::off);
     const auto preference = present == PresentPreference::mailbox ? VK_PRESENT_MODE_MAILBOX_KHR :
         present == PresentPreference::fifo ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     state_->renderer.initialize(state_->device, window, preference, mode, instances, workload, aa,
-                                capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory, cluster_lod, scene_draw_capacity, mesh_shaders, surface_shader_directory);
+                                capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory, cluster_lod,
+                                scene_draw_capacity, mesh_shaders, surface_shader_directory, solar_day);
 }
 
 bool Renderer::wait_idle() const noexcept {
@@ -68,6 +69,7 @@ std::uint32_t Renderer::surface_image_count() const noexcept {
 void Renderer::set_mesh_shader_drawing(bool enabled) noexcept { state_->renderer.set_mesh_shader_drawing(enabled); }
 
 MeshShaderStats Renderer::mesh_shader_stats() const noexcept { return state_->renderer.mesh_shader_stats(); }
+unsigned Renderer::snow_grid_triangles() const noexcept { return state_->renderer.snow_grid_triangles(); }
 
 ModelVertexFormat Renderer::model_vertex_format_actual() const noexcept {
     return state_->renderer.model_vertex_format_actual();
@@ -87,6 +89,10 @@ void Renderer::record_metrics(const FrameTimings& timings) noexcept {
 
 const LightingSettings &Renderer::lighting_settings() const noexcept {
     return state_->renderer.lighting_settings();
+}
+
+const SolarOrbit& Renderer::solar_orbit() const noexcept {
+    return state_->renderer.solar_orbit();
 }
 
 const LightingStatistics &Renderer::lighting_statistics() const noexcept {

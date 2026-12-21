@@ -158,6 +158,7 @@ namespace {
             .mesh_shaders = inspection.manifest.mesh_shaders,
             .cluster_error_pixels = inspection.manifest.cluster_error_pixels,
             .scene_draw_capacity = inspection.manifest.scene_draw_capacity,
+            .solar_day = inspection.manifest.solar_day,
         };
     } catch (const std::exception&) {
         return std::nullopt;
@@ -196,6 +197,7 @@ namespace {
                         .mesh_shaders = inspection.manifest.mesh_shaders,
                         .cluster_error_pixels = inspection.manifest.cluster_error_pixels,
                         .scene_draw_capacity = inspection.manifest.scene_draw_capacity,
+                        .solar_day = inspection.manifest.solar_day,
                     };
                 }
             }

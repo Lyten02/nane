@@ -124,7 +124,7 @@ inline nlohmann::json weather_state(const SceneDocument& scene, const Renderer& 
     result["current_snow"] = snow_json(renderer.weather().snow());
     result["current_moon"] = moon_json(renderer.weather().moon());
     if (renderer.weather().moon().enabled) {
-        const auto pose = observe_moon(renderer.weather().moon(), renderer.lighting_settings());
+        const auto pose = observe_moon(renderer.weather().moon(), renderer.lighting_settings(), renderer.solar_orbit());
         result["current_moon"]["azimuth"] = pose.azimuth;
         result["current_moon"]["elevation"] = pose.elevation;
         result["current_moon"]["illuminated_fraction"] = pose.illuminated_fraction;
@@ -136,6 +136,13 @@ inline nlohmann::json weather_state(const SceneDocument& scene, const Renderer& 
     result["storm_running"] = renderer.thunderstorm().running();
     result["discharges"] = renderer.thunderstorm().sequence();
     result["flash"] = renderer.thunderstorm().light();
+    if (renderer.lighting_settings().dynamic) {
+        const auto& orbit = renderer.solar_orbit();
+        const auto sun = evaluate_sun(renderer.lighting_settings().hour, orbit).direction_intensity;
+        result["current_sun"] = {{"solar_noon", orbit.noon_hour},
+            {"elevation", glm::degrees(std::asin(std::clamp(sun.y, -1.F, 1.F)))},
+            {"bearing", std::fmod(glm::degrees(std::atan2(sun.x, -sun.z)) + 360.F, 360.F)}};
+    }
     result["hour"] = renderer.lighting_settings().hour;
     result["cycle"] = renderer.lighting_settings().cycle;
     result["day_seconds"] = renderer.lighting_settings().day_seconds;

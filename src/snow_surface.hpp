@@ -47,16 +47,112 @@ public:
     [[nodiscard]] unsigned first_index() const noexcept {
         return tiled_ ? indices + (wide_ ? tile_indices : 0U) : 0U;
     }
+    static constexpr unsigned patch_stride = (2*SnowPatch::side+1)*(SnowPatch::side-1);
+    static constexpr unsigned patch_first = indices+tile_indices+wide_indices;
+    static constexpr unsigned vertex_capacity = count+(SnowPatch::fixed_limit+SnowPatch::moving_limit)*SnowPatch::count;
+    static_assert(WideSnowGrid::count+SnowTopology::vertex_limit<=count);
+    struct Detail {
+        std::vector<std::uint32_t> order;
+        std::vector<TerrainVertex> points;
+        std::uint64_t revision{};
+        unsigned triangles{};
+        void clear() noexcept {
+            if (!order.empty()) ++revision;
+            order.clear();
+            points.clear();
+            triangles=0;
+        }
+        [[nodiscard]] static bool valid(const SnowTopology& mesh, unsigned& faces) noexcept {
+            if (mesh.extra.size()>SnowTopology::vertex_limit || mesh.indices.size()>SnowTopology::index_limit)
+                return false;
+            for (const auto& v : mesh.extra)
+                if (!(std::abs(v.position.x)<=100000.F && std::abs(v.position.z)<=100000.F &&
+                      std::abs(v.position.y)<=100000.F && glm::dot(v.normal_xz,v.normal_xz)<=1.00001F)) return false;
+            const auto limit=WideSnowGrid::count+mesh.extra.size();
+            unsigned run=0;
+            faces=0;
+            for (auto index : mesh.indices) {
+                if (index==UINT32_MAX) { run=0; continue; }
+                if (index>=limit) return false;
+                if (++run>=3) ++faces;
+            }
+            return faces!=0;
+        }
+        void replace(const SnowTopology& mesh,unsigned faces) noexcept {
+            ++revision;
+            triangles=faces;
+            order.assign(mesh.indices.begin(),mesh.indices.end());
+            points.clear();
+            for (const auto& v : mesh.extra) {
+                const auto n=v.normal_xz;
+                points.push_back({{v.position.x,v.position.y,v.position.z},
+                    static_cast<std::int16_t>(std::lround(n.x*511.F)*64+(v.soil>>3)*2+1),
+                    static_cast<std::int16_t>(std::lround(n.y*1023.F)*32+(v.compaction>>3))});
+            }
+        }
+    };
+    [[nodiscard]] const Detail& detail() const noexcept {return detail_;}
+    struct Batch {
+        std::vector<TerrainVertex> vertices;
+        std::uint64_t revision{};
+        int offset{};
+        unsigned size() const noexcept { return static_cast<unsigned>(vertices.size()/SnowPatch::count); }
+        void replace(std::span<const SnowPatch> patches) noexcept {
+            ++revision;
+            vertices.clear();
+            for (const auto& patch : patches) for (const auto& v : patch.vertices) {
+                const auto n = v.normal_xz;
+                vertices.push_back({{v.position.x,v.position.y,v.position.z},
+                    static_cast<std::int16_t>(std::lround(n.x*511.F)*64+(v.downward?2:0)),
+                    static_cast<std::int16_t>(std::lround(n.y*1023.F)*32)});
+            }
+        }
+    };
+    [[nodiscard]] const auto& batches() const noexcept { return batches_; }
+    struct Packet {
+        std::vector<std::byte> data;
+        unsigned patches{};
+        std::uint64_t revision{};
+        // configure() reserves the bounded packet. set_work() rejects any
+        // update that would allocate in the noexcept submission callback.
+        void set(std::span<const std::byte> bytes,unsigned count) noexcept {
+            data.assign(bytes.begin(),bytes.end());
+            patches=count;
+            ++revision;
+        }
+    };
+    [[nodiscard]] const auto& packets() const noexcept { return packets_; }
+    [[nodiscard]] bool programmed() const noexcept {return programmed_;}
+    [[nodiscard]] bool drawable() const noexcept { return enabled() || patch_count(); }
+    [[nodiscard]] unsigned patch_count() const noexcept {
+        return batches_[0].size()+batches_[1].size()+packets_[1].patches+packets_[2].patches;
+    }
     [[nodiscard]] unsigned triangle_count() const noexcept {
         const auto side = tile_side()-1;
-        return tiled_ ? 2U*side*side : triangles;
+        const auto grid = computed() ? computed_triangles_ : !detail_.order.empty() ? detail_.triangles :
+                          tiled_ ? 2U*side*side : settings_.enabled ? triangles : 0U;
+        return grid + patch_count()*2U*(SnowPatch::side-1)*(SnowPatch::side-1);
     }
 
-    void configure(const SnowSurfaceSettings& settings, bool allow_tile = false) {
+    void configure(const SnowSurfaceSettings& settings, bool allow_tile = false,bool allow_work=false) {
         if (!settings.valid()) return;
         if (tiled_) { tiled_ = false; ++revision_; }
         tile_ready_ = allow_tile && !settings.enabled;
-        if (tile_ready_) vertices_.resize(WideSnowGrid::count);
+        work_ready_=tile_ready_ && allow_work;
+        clear_work();
+        if(work_ready_) for(unsigned i=0;i<3;++i) packets_[i].data.reserve(SnowWork::capacity[i]);
+        detail_.clear();
+        for (auto& batch : batches_) batch.replace({});
+        if (tile_ready_) {
+            vertices_.resize(WideSnowGrid::count);
+            samples_.resize(WideSnowGrid::count);
+            detail_.order.reserve(SnowTopology::index_limit);
+            detail_.points.reserve(SnowTopology::vertex_limit);
+            batches_[0].offset = count;
+            batches_[1].offset = count + SnowPatch::fixed_limit*SnowPatch::count;
+            batches_[0].vertices.reserve(SnowPatch::fixed_limit*SnowPatch::count);
+            batches_[1].vertices.reserve(SnowPatch::moving_limit*SnowPatch::count);
+        }
         if (settings == settings_) return;
         if (!settings.enabled) {
             settings_ = settings;
@@ -86,8 +182,102 @@ public:
     }
 
     [[nodiscard]] bool enabled() const noexcept { return settings_.enabled || tiled_; }
+    [[nodiscard]] bool computed() const noexcept { return tiled_ && computed_; }
+    [[nodiscard]] glm::vec2 tile_corner() const noexcept { return corner_; }
+    [[nodiscard]] float tile_pitch() const noexcept { return spacing_.x; }
+    void completed_mesh(unsigned faces) noexcept { computed_triangles_=faces; }
+    [[nodiscard]] unsigned grid_triangles() const noexcept {
+        return triangle_count()-patch_count()*2U*(SnowPatch::side-1)*(SnowPatch::side-1);
+    }
+    [[nodiscard]] std::span<const SnowPrint> changed_samples(std::uint64_t since, std::size_t& first) const noexcept {
+        if (!computed() || since==revision_) return {};
+        std::size_t begin=0,end=wide_width;
+        while (begin<end && row_revision_[begin]<=since) ++begin;
+        while (end>begin && row_revision_[end-1]<=since) --end;
+        first=begin*wide_width;
+        return std::span{samples_}.subspan(first,(end-begin)*wide_width);
+    }
 
     bool set_tile(SnowTile tile) noexcept {
+        if(tile.first_row==SnowTile::work_update) return set_work(tile.layers);
+        const bool custom=tile.first_row==SnowTile::mesh_update;
+        const bool compute=tile.first_row==SnowTile::compute_update;
+        if (!compute && !custom && tile.first_row != SnowTile::layer_update) {
+            if (!set_grid(tile)) return false;
+            clear_work();
+            detail_.clear();
+            if (tile.samples.empty()) for (auto& batch : batches_) batch.replace({});
+            return true;
+        }
+        if (!tile_ready_ || !tile.layers) return false;
+        const auto& layers = *tile.layers;
+        if (compute && (!layers.update_bed || !layers.bed.fine_center || !layers.bed.wide ||
+                        layers.bed.first_row<0 || layers.bed.samples.empty() || layers.topology)) return false;
+        const auto valid = [](std::span<const SnowPatch> patches, unsigned limit) {
+            if (patches.size()>limit) return false;
+            for (const auto& patch : patches) for (const auto& v : patch.vertices) {
+                if (!(std::abs(v.position.x)<=100000.F && std::abs(v.position.y)<=100000.F &&
+                      std::abs(v.position.z)<=100000.F && glm::dot(v.normal_xz,v.normal_xz)<=1.00001F)) return false;
+            }
+            return true;
+        };
+        if ((layers.update_fixed && !valid(layers.fixed, SnowPatch::fixed_limit)) ||
+            (layers.update_moving && !valid(layers.moving, SnowPatch::moving_limit))) return false;
+        unsigned faces=0;
+        if (custom && (!layers.update_bed || !layers.topology || !layers.bed.wide ||
+            layers.bed.first_row<0 || layers.bed.samples.empty() || !Detail::valid(*layers.topology,faces))) return false;
+        if (layers.update_bed) {
+            if (layers.bed.first_row<0 || !set_grid(layers.bed,compute)) return false;
+            clear_work();
+            if (custom) detail_.replace(*layers.topology,faces);
+            else detail_.clear();
+        }
+        if (layers.update_fixed) batches_[0].replace(layers.fixed);
+        if (layers.update_moving) batches_[1].replace(layers.moving);
+        return true;
+    }
+
+private:
+    std::array<Packet,3> packets_;
+    bool programmed_{},work_ready_{};
+    void clear_work() noexcept {
+        if(!programmed_) return;
+        for(auto& packet:packets_) packet.set({},0);
+        programmed_=false;
+    }
+    bool set_work(const SnowLayers* layer) noexcept {
+        if(!work_ready_ || !layer || !layer->work || layer->topology) return false;
+        const auto& w=*layer->work;
+        const bool start=!programmed_;
+        if(start && !(layer->update_bed && layer->update_fixed && layer->update_moving)) return false;
+        if(w.fixed>SnowPatch::fixed_limit || w.moving>SnowPatch::moving_limit) return false;
+        for(unsigned i=0;i<3;++i)
+            if(w.packets[i].size()>SnowWork::capacity[i] || w.packets[i].size()>packets_[i].data.capacity() ||
+               w.packets[i].size()%16) return false;
+        if((layer->update_fixed && w.fixed && w.packets[1].empty()) ||
+           (layer->update_moving && w.moving && w.packets[2].empty()) ||
+           ((layer->update_bed || w.update_contacts) && w.packets[0].empty())) return false;
+        if(layer->update_bed) {
+            const auto& bed=layer->bed;
+            if(bed.first_row!=0 || !bed.wide || !bed.fine_center || bed.samples.size()!=WideSnowGrid::count ||
+               !set_grid(bed,true)) return false;
+        }
+        if(start) {
+            for(auto& batch:batches_) batch.replace({});
+            detail_.clear();
+        }
+        programmed_=true;
+        if(w.update_contacts || layer->update_bed) packets_[0].set(w.packets[0],0);
+        if(layer->update_fixed) packets_[1].set(w.packets[1],w.fixed);
+        if(layer->update_moving) packets_[2].set(w.packets[2],w.moving);
+        return true;
+    }
+    Detail detail_{};
+    std::array<Batch,2> batches_{};
+    std::vector<SnowPrint> samples_;
+    bool computed_{};
+    unsigned computed_triangles_{};
+    bool set_grid(SnowTile tile,bool compute=false) noexcept {
         if (tile.samples.empty()) {
             if (tiled_) { tiled_ = false; ++revision_; }
             return true;
@@ -95,33 +285,48 @@ public:
         const int side = tile.wide ? wide_width : tile_width;
         if (!tile_ready_ || !tile.valid() ||
             (tile.samples.size()!=static_cast<std::size_t>(side*side) &&
-             (!tiled_ || tile.wide!=wide_ || tile.corner!=corner_ || tile.spacing!=spacing_.x))) return false;
+             (!tiled_ || computed_!=compute || tile.wide!=wide_ || tile.fine_center!=fine_center_ || tile.corner!=corner_ || tile.spacing!=spacing_.x))) return false;
         for (const auto& s : tile.samples) if (!(std::abs(s.height) <= 100000.F)) return false;
         tiled_ = true;
+        computed_=compute;
         wide_ = tile.wide;
+        fine_center_ = tile.fine_center;
         corner_ = tile.corner;
         spacing_ = glm::vec2(tile.spacing);
         const int start = tile.first_row;
         const int end = start + static_cast<int>(tile.samples.size()/side);
-        const auto offset = [&](int i) { return wide_ ? WideSnowGrid::offset(i) : i; };
+        if (compute) {
+            std::copy(tile.samples.begin(),tile.samples.end(),samples_.begin()+start*side);
+            ++revision_;
+            std::fill(row_revision_.begin()+start,row_revision_.begin()+end,revision_);
+            return true;
+        }
+        const auto offset = [&](int i) {
+            return fine_center_ ? ContactSnowGrid::offset(i) : wide_ ? WideSnowGrid::offset(i) : i;
+        };
+        std::array<float, wide_width> world_x, scale;
+        for (int i=0; i<side; ++i) {
+            world_x[i]=corner_.x+offset(i)*tile.spacing;
+            scale[i]=1.F/((offset(std::min(side-1,i+1))-offset(std::max(0,i-1)))*tile.spacing);
+        }
         for (int z=start; z<end; ++z) {
             const float world_z = corner_.y-offset(z)*spacing_.y;
             for (int x=0; x<side; ++x) {
                 const auto& s = tile.samples[(z-start)*side+x];
-                vertices_[z*side+x] = {{corner_.x+offset(x)*spacing_.x,s.height,world_z},
+                vertices_[z*side+x] = {{world_x[x],s.height,world_z},
                     static_cast<std::int16_t>((s.soil>>3)*2+1),static_cast<std::int16_t>(s.compaction>>3)};
             }
         }
         ++revision_;
-        // Differentiate in world metres, including across both changes of spacing.
+        // Differentiate in world metres across the band boundaries.
         const auto y = [&](int x,int z) { return vertices_[z*side+x].position[1]; };
         for (int z=std::max(start-1,0); z<std::min(end+1,side); ++z) {
             row_revision_[z] = revision_;
             const int za=std::max(0,z-1), zb=std::min(side-1,z+1);
-            const float scale_z=1.F/((offset(zb)-offset(za))*tile.spacing);
+            const float scale_z=scale[z];
             for (int x=0; x<side; ++x) {
                 const int xa=std::max(0,x-1), xb=std::min(side-1,x+1);
-                const float scale_x=1.F/((offset(xb)-offset(xa))*tile.spacing);
+                const float scale_x=scale[x];
                 auto& v=vertices_[z*side+x];
                 const auto n=glm::normalize(glm::vec3{
                     (y(xa,z)-y(xb,z))*scale_x,1.F,(y(x,zb)-y(x,za))*scale_z});
@@ -132,6 +337,7 @@ public:
         return true;
     }
 
+public:
     void reset() noexcept {
         if (!settings_.enabled) return;
         disturbed_ = {};
@@ -148,8 +354,8 @@ public:
         const int x = std::min(static_cast<int>(g.x), w - 2), z = std::min(static_cast<int>(g.y), h - 2);
         const float u = g.x - x, v = g.y - z;
         const auto i = z*w+x;
-        const float a = vertices_[i].position[1], b = vertices_[i+1].position[1],
-                    c = vertices_[i+w].position[1], d = vertices_[i+w+1].position[1];
+        const auto sample=[&](int k){return computed()?samples_[k].height:vertices_[k].position[1];};
+        const float a=sample(i), b=sample(i+1), c=sample(i+w), d=sample(i+w+1);
         // Terrain strip has the diagonal from top-left to bottom-right.
         return u > v ? a + u*(b-a) + v*(d-b) : a + v*(c-a) + u*(d-c);
     }
@@ -222,7 +428,7 @@ public:
 
     [[nodiscard]] std::uint64_t revision() const noexcept { return revision_; }
     [[nodiscard]] std::span<const TerrainVertex> changed_vertices(std::uint64_t since, std::size_t& first) const noexcept {
-        if (!enabled() || since == revision_) return {};
+        if (computed() || !enabled() || since == revision_) return {};
         std::size_t begin = 0, end = tiled_ ? tile_side() : rows;
         while (begin < end && row_revision_[begin] <= since) ++begin;
         while (end > begin && row_revision_[end - 1] <= since) --end;
@@ -243,6 +449,7 @@ private:
     int tile_side() const noexcept { return wide_ ? wide_width : tile_width; }
     glm::vec2 grid(glm::vec2 p) const noexcept {
         const glm::vec2 q{(p.x-corner_.x)/spacing_.x, (corner_.y-p.y)/spacing_.y};
+        if (tiled_ && fine_center_) return {ContactSnowGrid::coordinate(q.x),ContactSnowGrid::coordinate(q.y)};
         return tiled_ && wide_ ? glm::vec2{WideSnowGrid::coordinate(q.x),WideSnowGrid::coordinate(q.y)} : q;
     }
     static std::size_t index(int x, int z) noexcept {
@@ -271,7 +478,7 @@ private:
         }
     }
     SnowSurfaceSettings settings_{};
-    bool tiled_ = false, tile_ready_ = false, wide_ = false;
+    bool tiled_ = false, tile_ready_ = false, wide_ = false, fine_center_ = false;
     glm::vec2 corner_{}, spacing_{1.0F};
     std::vector<float> rest_heights_;
     std::vector<TerrainVertex> vertices_;

@@ -74,7 +74,10 @@ inline constexpr std::array snow_fields{
     SnowField{"blizzard", &SnowSettings::blizzard, 0, 1}
 };
 inline nlohmann::json snow_json(const SnowSettings& snow) {
-    return {{"enabled", snow.enabled}, {"intensity", snow.intensity}, {"blizzard", snow.blizzard}};
+    nlohmann::json result{{"enabled", snow.enabled}};
+    for (const auto& f : snow_fields) result[f.key] = snow.*f.member;
+    for (const auto& f : snow_flake_fields) result[f.key] = snow.*f.member;
+    return result;
 }
 
 struct MoonField {
@@ -143,6 +146,13 @@ bool read_weather_fields(const nlohmann::json& object, Settings& settings, const
         const auto field = std::find_if(fields.begin(), fields.end(), [&](const auto& f) { return key == f.key; });
         if (!value.is_number()) return false;
         if (field == fields.end()) {
+            if constexpr (std::is_same_v<Settings, SnowSettings>) {
+                const auto it = std::ranges::find_if(snow_flake_fields, [&](const auto& f) { return key == f.key; });
+                if (it == snow_flake_fields.end() || !value.is_number_integer() ||
+                    value < it->minimum || value > it->maximum) return false;
+                settings.*(it->member) = value.template get<std::uint8_t>();
+                continue;
+            }
             if constexpr (requires { settings.parameters; }) {
                 if (settings.set(key, value.template get<float>())) continue;
             }

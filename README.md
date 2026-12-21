@@ -8,6 +8,8 @@ Open [nane Launcher](https://github.com/nan-engine/nane-launcher) to install an 
 
 In launcher 0.1.2 or later, choose **Engines and studios → Prebuilt release → Refresh releases**, select a version and click **Download and use**. The same Windows x64 and Linux x86-64 ZIPs are available from [GitHub Releases](https://github.com/nan-engine/nane/releases). Extract the complete ZIP and start the editor from `bin`. The editor and runtime require a Vulkan 1.3 driver.
 
+On Windows, opening `nane_editor.exe` or `nane.exe` directly starts a desktop application without a new terminal. Start them from nane Launcher to see their logs in **Output**. Shell commands and agents can still use the same executables with redirected standard streams. With `--mcp-stdio`, stdout carries JSON-RPC and stderr carries diagnostics.
+
 The Linux x86-64 ZIP also includes `bin/nane_headless`. It runs a project's simulation without a display, audio output or Vulkan driver. The following command advances the project by 120 fixed steps of 1/60 second and exits.
 
 ```sh

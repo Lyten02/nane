@@ -11791,7 +11791,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
         changed |= ImGui::Checkbox("Show moon", &moon.enabled);
         if (moon.enabled) {
             const auto& live = renderer.weather().moon();
-            const auto position = observe_moon(live, lighting);
+            const auto position = observe_moon(live, lighting, renderer.solar_orbit());
             const bool below = position.elevation <= -0.5F * live.diameter_degrees;
             ImGui::SameLine();
             ImGui::BeginDisabled(play_state_ != EditorPlayState::edit || !live.enabled || below ||
@@ -11938,11 +11938,29 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             ImGui::SeparatorText("Snow");
             auto& snow = weather.snow;
             changed |= ImGui::Checkbox("Snowfall enabled", &snow.enabled);
-            if (ImGui::Button("Flurries")) { snow = {true, 0.3F, 0.0F}; changed = true; }
+            const auto preset = [&](float intensity, float blowing) {
+                snow.enabled = true;
+                snow.intensity = intensity;
+                snow.blizzard = blowing;
+                changed = true;
+            };
+            if (ImGui::Button("Flurries")) preset(.3F, 0.F);
             ImGui::SameLine();
-            if (ImGui::Button("Blizzard")) { snow = {true, 1.0F, 1.0F}; changed = true; }
+            if (ImGui::Button("Blizzard")) preset(1.F, 1.F);
             changed |= ImGui::SliderFloat("Snowfall intensity", &snow.intensity, 0, 1, "%.2f", clamp);
             changed |= ImGui::SliderFloat("Blowing snow", &snow.blizzard, 0, 1, "%.2f", clamp);
+            for (const auto& flake : snow_flake_fields) {
+                int value = snow.*flake.member;
+                if (ImGui::SliderInt(flake.label, &value, flake.minimum, flake.maximum, "%d%%", clamp)) {
+                    snow.*flake.member = static_cast<std::uint8_t>(value);
+                    changed = true;
+                }
+                ImGui::SetItemTooltip("%s", flake.description);
+            }
+            if (ImGui::Button("Reset flakes")) {
+                for (const auto& flake : snow_flake_fields) snow.*flake.member = SnowSettings{}.*flake.member;
+                changed = true;
+            }
         }
         ImGui::EndDisabled();
         ImGui::Separator();

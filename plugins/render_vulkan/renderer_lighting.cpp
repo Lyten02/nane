@@ -3,6 +3,7 @@
 #include "camera_projection.hpp"
 #include "shadow_coverage.hpp"
 #include "cloud_noise.hpp"
+#include "texture_compression.hpp"
 #include "scene_transform.hpp"
 #include <algorithm>
 #include <cassert>
@@ -183,6 +184,61 @@ void VulkanRenderer::create_lighting_resources() {
                                voxel_storage_view_.put(context_->device(), vkDestroyImageView)));
     context_->set_debug_name(VK_OBJECT_TYPE_IMAGE_VIEW, handle_value(voxel_storage_view_.get()),
                              "GI mip zero storage view");
+    // Per-project maps share the shader family's asset path. Read through the
+    // content loader so packaged and loose projects obey the same path rules.
+    if (surface_buffer_size) {
+        constexpr std::array names{"snow_base_color", "snow_normal", "snow_surface"};
+        constexpr std::array semantics{CookedTextureSemantic::base_color, CookedTextureSemantic::normal,
+                                       CookedTextureSemantic::data};
+        const auto root = surface_shader_directory_.parent_path().parent_path();
+        const auto folder = surface_shader_directory_.lexically_relative(root);
+        const CookedTextureLoadOptions options{
+            .maximum_source_file_bytes = 24ULL * 1024 * 1024, .maximum_pixels = 4096ULL * 4096,
+            .maximum_dimension = std::min(4096U, limits.maxImageDimension2D),
+            .maximum_decoded_bytes = 64ULL * 1024 * 1024};
+        unsigned present = 0;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const std::string label = names.at(i);
+            const auto path = folder / (label + ".nanetexture.json");
+            auto result = load_cooked_texture_asset(root, path, options);
+            auto& gpu = snow_maps_.at(i);
+            if (!result) {
+                if (result.error().code != CookedTextureLoadErrorCode::file_not_found)
+                    fatal("Failed to load " + label + ": " + result.error().message);
+                continue;
+            }
+            const auto& tex = *result;
+            const auto space = i == 0 ? CookedTextureColorSpace::srgb : CookedTextureColorSpace::linear;
+            std::vector<std::size_t> offsets;
+            std::uint64_t bytes = 0;
+            if (tex.semantic != semantics.at(i) || tex.color_space != space ||
+                tex.pixel_format != CookedTexturePixelFormat::bc7_unorm || tex.mip_levels < 2 ||
+                tex.mip_levels != compute_full_mip_levels(tex.width, tex.height) ||
+                !compute_bc_mip_layout(tex.width, tex.height, tex.mip_levels, tex.pixel_format, offsets, bytes) ||
+                offsets != tex.mip_byte_offsets || bytes != tex.pixels.size())
+                fatal("Expected a BC7 snow map with a complete mip chain: " + label);
+            const auto format = i == 0 ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+            VkFormatProperties caps{};
+            vkGetPhysicalDeviceFormatProperties(context_->physical_device(), format, &caps);
+            constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            if (!context_->texture_compression_bc_enabled() || (caps.optimalTilingFeatures & required) != required)
+                fatal("This device cannot sample the project's BC7 snow maps");
+            gpu.create_precomputed_mipmapped(*context_, tex.width, tex.height, tex.mip_levels, format, label);
+            upload_to_device_texture(gpu, std::as_bytes(std::span{tex.pixels}), 16U, label, offsets);
+            std::clog << "Project snow map " << label << " " << tex.width << "x" << tex.height
+                      << ", " << tex.mip_levels << " mips\n";
+            ++present;
+        }
+        if (present && present != names.size()) fatal("Incomplete project snow texture set");
+        if (!present) {
+            // A single 1x1 image signals procedural fallback on older projects.
+            constexpr std::array<std::uint8_t, 4> pixel{255,255,255,255};
+            auto& fallback = snow_maps_.front();
+            fallback.create(*context_, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, "No project snow maps");
+            upload_to_device_texture(fallback, std::as_bytes(std::span{pixel}), 4, "No project snow maps");
+        }
+    }
     create_lighting_descriptor_layout();
     surface_data_.resize(static_cast<std::size_t>(surface_buffer_size));
     for (auto &frame : frames_) {
@@ -262,12 +318,13 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
         VkDescriptorSetLayoutBinding{17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         VkDescriptorSetLayoutBinding{18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        // Keep the optional binding and its corresponding write last.
+        // Optional project resources form the tail of the bindings and writes.
         VkDescriptorSetLayoutBinding{20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     const VkDescriptorSetLayoutCreateInfo layout{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
-        static_cast<std::uint32_t>(bindings.size()) - (surface_shader_directory_.empty() ? 1U : 0U), bindings.data()};
+        static_cast<std::uint32_t>(bindings.size()) - (surface_shader_directory_.empty() ? 2U : 0U), bindings.data()};
     VK_CHECK(vkCreateDescriptorSetLayout(
         context_->device(), &layout, nullptr,
         lighting_layout_.put(context_->device(), vkDestroyDescriptorSetLayout)));
@@ -277,7 +334,7 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
 void VulkanRenderer::create_lighting_pipelines() {
     const std::array sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, surface_data_.empty() ? 10U : 16U},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, surface_data_.empty() ? 12U : 14U},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
     };
@@ -318,7 +375,17 @@ void VulkanRenderer::create_lighting_pipelines() {
             VkDescriptorImageInfo{VK_NULL_HANDLE, voxel_storage_view_.get(),
                                   VK_IMAGE_LAYOUT_GENERAL},
         };
-        std::array<VkWriteDescriptorSet, 18> writes{};
+        std::array<VkWriteDescriptorSet, 19> writes{};
+        std::array<VkDescriptorImageInfo, 3> snow_info{};
+        if (!surface_data_.empty()) {
+            for (std::size_t i = 0; i < snow_info.size(); ++i) {
+                const auto& map = snow_maps_.at(i) ? snow_maps_.at(i) : snow_maps_.front();
+                snow_info.at(i) = {map.sampler(), map.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            }
+            writes[18] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = frame.lighting_descriptor_set, .dstBinding = 21, .descriptorCount = 3,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = snow_info.data()};
+        }
         const VkDescriptorBufferInfo surface_info{frame.surface_buffer.handle(), 0, frame.surface_buffer.size()};
         writes[17] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = frame.lighting_descriptor_set, .dstBinding = 20, .descriptorCount = 1,
@@ -370,7 +437,7 @@ void VulkanRenderer::create_lighting_pipelines() {
             }
         }
         vkUpdateDescriptorSets(
-            context_->device(), static_cast<std::uint32_t>(writes.size()) - (surface_data_.empty() ? 1U : 0U),
+            context_->device(), static_cast<std::uint32_t>(writes.size()) - (surface_data_.empty() ? 2U : 0U),
             writes.data(), 0, nullptr);
     }
     const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VoxelPush)};
@@ -661,7 +728,8 @@ void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 
     auto& u = lighting_uniforms_;
     rain_sheltered_ = false;
     if ((!(weather_.channels().rain && scene.weather.rain.enabled) &&
-         !(weather_.channels().snow && scene.weather.snow.enabled) && weather_.snowfall() == 0 && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
+         !(weather_.channels().snow && scene.weather.snow.enabled) && !scene.snow_cover.enabled &&
+         weather_.snowfall() == 0 && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
         scene.colliders().owners().empty()) {
         u.rain_motion.w = 0;
         shelter_refresh_ = 0;
@@ -762,7 +830,10 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     const auto& snow_offset = weather_.snow_offset();
     u.snow_motion = glm::vec4(static_cast<float>(snow_offset[0]), static_cast<float>(snow_offset[1]),
                              static_cast<float>(snow_offset[2]), static_cast<float>(weather_.snow_phase()));
-    u.snowfall = {weather_.snowfall(), weather_.snow().blizzard, std::cos(heading), std::sin(heading)};
+    const auto& snow = weather_.snow();
+    u.snowfall = {weather_.snowfall(), snow.blizzard, std::cos(heading), std::sin(heading)};
+    u.snow_flakes = {snow.flake_size_percent * .01F, snow.size_spread_percent * .01F,
+                     snow.turbulence_percent * .01F, 0.F};
     const float wet = storm.rain_buildup;
     const float base = clouds.base_height - 0.24F * clouds.thickness * wet;
     const float thickness = clouds.thickness * (1.0F + 0.85F * wet);
@@ -770,10 +841,11 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
                      clouds.density * (1.0F + 0.80F * wet)};
     const float margin = clouds.variation_chance > 0 ? thickness * clouds.variation_amount : 0.0F;
     u.cloud_variation = {clouds.variation_chance, clouds.variation_amount, base - margin, base + thickness + margin};
+    const glm::mat3 rotation = glm::transpose(glm::mat3(view));
+    const glm::vec3 eye = -(rotation * glm::vec3(view[3]));
     if (!weather_.paused() && clouds_active() && thunderstorm_.requested(storm)) {
         if (!lighting_paused_) {
-            const glm::mat3 rotation = glm::transpose(glm::mat3(view));
-            thunderstorm_.advance(dt, storm, -(rotation * glm::vec3(view[3])), -rotation[2], base, thickness);
+            thunderstorm_.advance(dt, storm, eye, -rotation[2], base, thickness);
         }
     } else if (thunderstorm_.running()) {
         thunderstorm_.stop();
@@ -796,7 +868,6 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
                 static_cast<float>(nz / clouds.gradient_width), static_cast<float>(offset / clouds.gradient_width),
                 clouds.gradient_strength};
         }
-        const glm::vec3 eye = -(glm::transpose(glm::mat3(view)) * glm::vec3(view[3]));
         const glm::vec2 wind{u.cloud_wind_shadow.x, u.cloud_wind_shadow.y};
         const float width = glm::mix(6400.0F, 25600.0F, glm::smoothstep(550.0F, 3800.0F, thickness));
         // Snap in advected space by an integer number of texels in both caches.
@@ -806,7 +877,8 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         u.cloud_cache = {cloud_tile_origin_ + wind, width, std::round(eye.y / 16.0F) * 16.0F};
     }
     const double hour = wrap_day_hour(lighting_settings_.hour);
-    const bool night = hour < 6.0 || hour >= 18.0;
+    const auto daylight = lighting_settings_.dynamic ? evaluate_sun(hour, solar_orbit_, u, eye) : SunState{};
+    const bool night = lighting_settings_.dynamic ? daylight.direction_intensity.y < 0 : hour < 6.0 || hour >= 18.0;
     const bool local_lights_changed =
         frame.local_light_revision != local_light_revision_ ||
         frame.local_lights_night != night;
@@ -887,9 +959,9 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         return;
     }
     frame.lighting_needs_static_reset = true;
-    const auto sun = evaluate_sun(lighting_settings_.hour);
-    u.moon = evaluate_moon(weather_.moon(), glm::vec3(sun.direction_intensity));
-    u.stars = evaluate_star_sky(glm::vec3(sun.direction_intensity), u.moon, std::max(u.rain.x, u.snowfall.x));
+    const auto& sun = daylight;
+    u.moon = evaluate_moon(weather_.moon(), glm::vec3(sun.direction_intensity), solar_orbit_);
+    u.stars = evaluate_star_sky(glm::vec3(sun.direction_intensity), u.moon, std::max(u.rain.x, u.snowfall.x), solar_orbit_);
     u.sun_direction_intensity = sun.direction_intensity;
     const auto& key = lighting_settings_.sun_tint;
     const auto& sky = lighting_settings_.sky_tint;
@@ -921,9 +993,9 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
          lighting_shadow_fov_ != vertical_fov_degrees_)) {
         // Both shadow casters follow the same one-second clock. A phase edit
         // must also move the cascades while the clock is stopped.
-        glm::vec3 direction(evaluate_sun(shadow_hour).direction_intensity);
+        glm::vec3 direction(evaluate_sun(shadow_hour, solar_orbit_).direction_intensity);
         if (moonlight > 0)
-            direction = glm::vec3(evaluate_moon(weather_.moon(), direction).direction_radius);
+            direction = glm::vec3(evaluate_moon(weather_.moon(), direction, solar_orbit_).direction_radius);
         const auto tile_resolution = shadow_map_.width() / 2;
         auto matrices = shadow_cascades(view, aspect, direction, tile_resolution, vertical_fov_degrees_);
 #if NANE_EDITOR_ENABLED
@@ -1268,7 +1340,7 @@ void VulkanRenderer::record_clustered_lights(
     memory_barrier(
         command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     const VkBufferCopy statistics_copy{
         .srcOffset = local_light_cluster_statistics_offset,
@@ -1420,6 +1492,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
     lighting_pool_.reset();
     lighting_layout_.reset();
     voxel_storage_view_.reset();
+    for (auto& map : snow_maps_) map.destroy();
     cloud_noise_.destroy();
     cloud_density_cache_.destroy();
     cloud_shadow_cache_.destroy();

@@ -2,7 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #define LIGHTING_SET 0
 #define LIGHTING_BINDING 19
+#define NANE_SNOWFALL 1
 #include "lighting_common.glsl"
+#include "rain_common.glsl"
 layout(set=0,binding=13,std140) uniform VolumeCamera {
     mat4 vp;
     mat4 inverseVP;
@@ -13,13 +15,23 @@ struct Emitter { vec4 sphere; vec4 direction; vec4 energy; vec4 parameters; };
 layout(set=0,binding=6,std430) readonly buffer Emitters { Emitter lights[]; };
 layout(location=0) flat out uint lightIndex;
 void main() {
-    lightIndex = lighting.localLightCounts.x - lighting.localLightCounts.z + uint(gl_InstanceIndex);
+    lightIndex = lighting.localLightCounts.x - 1u - uint(gl_InstanceIndex);
     Emitter light = lights[lightIndex];
     vec3 c = light.sphere.xyz;
     float r = light.sphere.w;
     // Project the eight corners of the light's view-aligned bounds.
     vec4 clip = frame.vp * vec4(c, 1.0);
-    if (clip.w <= -r || light.parameters.y <= 0.0) {
+    bool authored = light.parameters.w == 0.;
+    if (authored) {
+        if (light.direction.w>.5) {
+            // Bound narrow spot sectors by a smaller sphere on their axis.
+            float outer=-light.parameters.y/max(light.parameters.x,.001);
+            float shift=min(.707,.5/max(outer,.001));
+            if (outer>.707) { c+=light.direction.xyz*(shift*r); r*=shift; }
+        } else r*=.46;
+    }
+    if (clip.w <= -r || light.energy.w <= 0. ||
+        (authored ? (lighting.snowfall.x<=0. || light.energy.w<.8 || clip.w-r>45. || !rainExposed(c)) : light.parameters.y<=0.)) {
         gl_Position = vec4(2,2,0,1);
         return;
     }

@@ -1,6 +1,7 @@
 #pragma once
 #include "mesh_shader_mode.hpp"
 #include "scene_draw_capacity.hpp"
+#include "solar_day.hpp"
 
 #include <array>
 #include <cstddef>
@@ -88,6 +89,7 @@ struct ProjectManifest {
     bool editor_snow_preview = false;
     float cluster_error_pixels = 1.F;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
+    std::optional<SolarDay> solar_day{};
 };
 
 enum class ProjectDiskState : std::uint8_t {

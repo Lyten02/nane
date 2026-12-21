@@ -54,6 +54,9 @@ layout(set=LIGHTING_SET,binding=LIGHTING_BINDING,std140) uniform Lighting {
 #ifdef NANE_VOXEL_SAMPLING
     layout(offset=2016) vec4 giGrids[5];
 #endif
+#ifdef NANE_SNOW_PARTICLES
+    layout(offset=2096) vec4 snowFlakes;
+#endif
 } lighting;
 vec3 dynamicSkyBackground(vec3 direction) {
     float elevation=sqrt(clamp(direction.y,0.0,1.0));

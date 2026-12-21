@@ -61,7 +61,9 @@ void main()
             resolved = mix(current.rgb, previous, historyWeight);
         }
     }
-    outColor = vec4(resolved, current.a);
+    // The final scene is opaque. Cutout coverage in the history is not
+    // window alpha: blending it again in the editor darkens fogged needles.
+    outColor = vec4(resolved, 1.0);
     if (postProcess.displayMappingEnabled != 0u)
         outColor.rgb = displayMapping(
             outColor.rgb, postProcess.displayMappingEnabled,
