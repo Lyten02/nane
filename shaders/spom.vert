@@ -28,9 +28,9 @@ layout(set = 0, binding = 5, std430) readonly buffer VisibilityBuffer {
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUv;
+layout(location = 1) out vec4 outBaseColor;
 #ifndef NANE_SPOM_DEPTH
 layout(location = 3) in vec4 inTangent;
-layout(location = 1) out vec4 outBaseColor;
 layout(location = 2) flat out uint outInstanceIndex;
 layout(location = 3) out vec4 outShadowPosition;
 layout(location = 11) flat out float outDielectricF0;
@@ -41,6 +41,9 @@ layout(location = 15) flat out float outSubsurfaceStrength;
 layout(location = 0) out vec3 outWorldNormal;
 layout(location = 13) flat out uint outLodToken;
 layout(location = 16) out vec4 outLayer;
+#ifdef NANE_SPOM_POINT
+layout(location = 17) flat out vec3 outPointLight;
+#endif
 #ifdef NANE_SSS_TEMPORAL
 layout(location = 4) in vec3 inPreviousPosition;
 layout(location = 4) out vec4 outCurrentClip;
@@ -67,7 +70,9 @@ invariant gl_Position;
 
 void main()
 {
-#ifdef NANE_SPOM_SHADOW
+#ifdef NANE_SPOM_POINT
+    const uint source = uint(gl_InstanceIndex);
+#elif defined(NANE_SPOM_SHADOW)
     const uint token = frame.globalRotation.y > 0.5 ? visibleIndices[gl_InstanceIndex] : uint(gl_InstanceIndex);
     const uint source = token;
 #else
@@ -89,7 +94,15 @@ void main()
     float faceWeight = pushConstants.filtering.x > 0.5
         ? smoothstep(0.0, max(min(0.2, 1.0 - pushConstants.filtering.y), 0.001),
                      normal.y - pushConstants.filtering.y) : 1.0;
-#ifdef NANE_SPOM_SHADOW
+#ifdef NANE_SPOM_POINT
+    // The point atlas projection has three orthogonal rows (X, Y, W).
+    // Recover its eye without an extra buffer or per-fragment matrix inverse.
+    mat4 rows = transpose(pushConstants.lightViewProjection);
+    outPointLight = -rows[0].xyz * (rows[0].w / dot(rows[0].xyz, rows[0].xyz))
+                    -rows[1].xyz * (rows[1].w / dot(rows[1].xyz, rows[1].xyz))
+                    -rows[3].xyz * (rows[3].w / dot(rows[3].xyz, rows[3].xyz));
+    vec3 towardEye = outPointLight - base;
+#elif defined(NANE_SPOM_SHADOW)
     vec3 towardEye = frame.sunDirectionIntensity.xyz;
 #else
     vec3 towardEye = frame.cameraPosition.xyz - base;
@@ -101,15 +114,15 @@ void main()
     outLayer = vec4(layer * side, side);
     outWorldPosition = base + layer * (entry - pushConstants.relief.y);
     outUv = vec2(inUv.x, 1.0 - inUv.y);
-#ifdef NANE_SPOM_SHADOW
+#if defined(NANE_SPOM_SHADOW) || defined(NANE_SPOM_POINT)
     gl_Position = pushConstants.lightViewProjection * vec4(outWorldPosition, 1.0);
     outLodToken = 0u;
 #else
     gl_Position = frame.viewProjection * vec4(outWorldPosition, 1.0);
     outLodToken = token;
 #endif
-#ifndef NANE_SPOM_DEPTH
     outBaseColor = instance.baseColor;
+#ifndef NANE_SPOM_DEPTH
     outInstanceIndex = uint(instance.materialParameters.w);
     outShadowPosition = frame.lightViewProjection * vec4(outWorldPosition, 1.0);
     outMaterialParameters = instance.materialParameters;

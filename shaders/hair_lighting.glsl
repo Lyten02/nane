@@ -1,5 +1,6 @@
 #ifndef NANE_HAIR_LIGHTING_GLSL
 #define NANE_HAIR_LIGHTING_GLSL
+#include "third_party/tressfx/TressFXLighting.glsl"
 
 // Vendor-agnostic Marschner / Karis (R + TT + TRT) keratin fiber BRDF
 // with Zinke/Kajiya multiple-scattering volume diffuse and 3D groom AO.
@@ -20,7 +21,7 @@ PbrLightingComponents evaluateHairDirectLight(
     vec3 lightDirection,
     vec3 lightRadiance,
     float visibility,
-    float tanVar)
+    float tanVar, float shaftId)
 {
     PbrLightingComponents outComp;
     outComp.diffuse = vec3(0.0);
@@ -30,6 +31,31 @@ PbrLightingComponents evaluateHairDirectLight(
         return outComp;
     }
 
+    if (shaftId >= 0.0) {
+        vec3 f = tressfxLightFactors(viewDirection, lightDirection, fiberTangent,
+                                    roughness, shaftId, tanVar);
+        float nl = dot(macroNormal,lightDirection);
+        float nv = abs(dot(macroNormal,viewDirection));
+        float wrap = clamp((nl+.48)/1.48,0.0,1.0);
+        float rim = (1.0-nv)*(1.0-nv);
+        vec3 radiance = lightRadiance * visibility;
+        float mask = ao*mix(.24,1.0,ao);
+        // A cylinder can reflect from any azimuth. At the volume scale the
+        // inward half is occluded by other shafts. Weight the white cuticle
+        // lobe most strongly where both the lamp and eye see the same side.
+        float front = smoothstep(-.18,.70,nl);
+        float matte = smoothstep(.38,.73,roughness);
+        float reflection = (.09+.91*front)*mask*(.69+.31*nv);
+        float intensity = (1.0-.78*roughness)*(.59+.77*shaftId)*(1.0-.54*matte);
+        float forward = max(0.0,-dot(viewDirection,lightDirection));
+        float escape = mask*mask*(1.0-.71*matte);
+        vec3 transmission = sqrt(baseColor)*rim*(.006+.057*forward*forward)*f.x*escape;
+        outComp.diffuse = radiance * ((baseColor*(.28+.72*f.x)*wrap*pbrInversePi
+            * mix(.30,1.0,ao)) + transmission);
+        outComp.specular = radiance*reflection*intensity*
+            (vec3(.023*f.y) + .097*sqrt(baseColor)*f.z);
+        return outComp;
+    }
     const float sinThetaI = clamp(dot(fiberTangent, lightDirection), -0.995, 0.995);
     const float sinThetaO = clamp(dot(fiberTangent, viewDirection), -0.995, 0.995);
     const float thetaI = asin(sinThetaI);
@@ -108,7 +134,7 @@ PbrLightingComponents evaluateHairPunctualLight(
     vec3 cylinderNormal,
     vec3 viewDirection,
     vec3 worldPosition,
-    float tanVar)
+    float tanVar, float shaftId)
 {
     PbrLightingComponents zeroComp;
     zeroComp.diffuse = vec3(0.0);
@@ -140,7 +166,7 @@ PbrLightingComponents evaluateHairPunctualLight(
     const vec3 rad = light.colorIntensity.rgb * (light.colorIntensity.w * atten * angular * pointAttenuation(light, toLight));
     return evaluateHairDirectLight(
         baseColor, roughness, ao, fiberTangent, cylinderNormal,
-        viewDirection, lDir, rad, 1.0, tanVar);
+        viewDirection, lDir, rad, 1.0, tanVar, shaftId);
 }
 
 PbrLightingComponents evaluateHairSurfaceComponents(
@@ -149,7 +175,7 @@ PbrLightingComponents evaluateHairSurfaceComponents(
     vec3 cylinderNormal,
     vec3 worldTangent,
     vec3 worldPosition,
-    float tanVar)
+    float tanVar, float shaftId)
 {
     const float roughness = clamp(materialParameters.y, pbrMinimumRoughness, 1.0);
     const float ao = clamp(materialParameters.z, 0.0, 1.0);
@@ -177,7 +203,7 @@ PbrLightingComponents evaluateHairSurfaceComponents(
             * cloudSunVisibility(worldPosition, lightDirection);
         const PbrLightingComponents sunHair = evaluateHairDirectLight(
             clampedBaseColor, roughness, ao, fiberTangent, cylinderNormal,
-            viewDirection, lightDirection, sunRadiance, sunVis, tanVar);
+            viewDirection, lightDirection, sunRadiance, sunVis, tanVar, shaftId);
         total.diffuse += sunHair.diffuse;
         total.specular += sunHair.specular;
     }
@@ -207,7 +233,7 @@ PbrLightingComponents evaluateHairSurfaceComponents(
                 {
                     const PbrLightingComponents pHair = evaluateHairPunctualLight(
                         clusterData[first + entry], clampedBaseColor, roughness, ao,
-                        fiberTangent, cylinderNormal, viewDirection, worldPosition, tanVar);
+                        fiberTangent, cylinderNormal, viewDirection, worldPosition, tanVar, shaftId);
                     total.diffuse += pHair.diffuse;
                     total.specular += pHair.specular;
                 }
@@ -219,7 +245,7 @@ PbrLightingComponents evaluateHairSurfaceComponents(
             {
                 const PbrLightingComponents pHair = evaluateHairPunctualLight(
                     index, clampedBaseColor, roughness, ao,
-                    fiberTangent, cylinderNormal, viewDirection, worldPosition, tanVar);
+                    fiberTangent, cylinderNormal, viewDirection, worldPosition, tanVar, shaftId);
                 total.diffuse += pHair.diffuse;
                 total.specular += pHair.specular;
             }
@@ -242,7 +268,8 @@ PbrLightingComponents evaluateHairSurfaceComponents(
     const float fresEnv = fresnelSchlickRoughness(dot(anisoNormal, viewDirection), vec3(0.0465), envRoughness).x;
 
     total.diffuse = max(total.diffuse + clampedBaseColor * diffuseAmbient * mix(0.20, 0.90, ao), vec3(0.0));
-    total.specular = max(total.specular + envSpec * fresEnv * mix(0.15, 0.60, ao) * 0.38, vec3(0.0));
+    const float environmentGloss = shaftId < 0.0 ? .38 : mix(.36,.13,smoothstep(.30,.68,roughness));
+    total.specular = max(total.specular + envSpec * fresEnv * mix(0.15, 0.60, ao) * environmentGloss, vec3(0.0));
     return total;
 }
 

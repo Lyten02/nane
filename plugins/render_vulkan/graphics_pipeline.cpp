@@ -36,7 +36,8 @@ struct GraphicsPipeline::Definition {
     VkPipelineDynamicStateCreateInfo dynamic{};
     std::array<VkFormat, 4> formats{};
     std::array<VkVertexInputBindingDescription, 2> bindings{};
-    std::array<VkVertexInputAttributeDescription, 5> attributes{};
+    // TressFX reads the neighbouring vertices of a skinned knot.
+    std::array<VkVertexInputAttributeDescription, 10> attributes{};
     std::array<VkPipelineColorBlendAttachmentState, 4> attachments{};
     std::array<VkDynamicState, 4> dynamic_states{};
     std::array<VkPipelineShaderStageCreateInfo, 4> stages{};

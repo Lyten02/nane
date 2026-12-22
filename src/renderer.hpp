@@ -10,6 +10,7 @@
 #include "lod_transition.hpp"
 #include "exposure.hpp"
 #include "fog.hpp"
+#include "hair_rendering.hpp"
 #include "thunderstorm.hpp"
 #include "color_grading.hpp"
 #include "subsurface.hpp"
@@ -164,6 +165,9 @@ public:
     [[nodiscard]] float lod_fade_seconds() const noexcept;
     [[nodiscard]] LodFadePattern lod_fade_actual() const noexcept;
     [[nodiscard]] bool set_lod_fade(LodFadePattern pattern, float seconds) noexcept;
+    [[nodiscard]] HairRenderSettings hair_render_settings() const noexcept;
+    [[nodiscard]] bool set_hair_render_settings(HairRenderSettings settings) noexcept;
+    [[nodiscard]] HairDrawStats hair_draw_stats() const noexcept;
     [[nodiscard]] bool set_depth_prepass(
         DepthPrepass mode, bool explicit_override = true) noexcept;
     [[nodiscard]] bool set_tone_mapper(ToneMapper mapper) noexcept;

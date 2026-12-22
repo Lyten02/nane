@@ -163,6 +163,92 @@ struct ImpostorCard {
     std::vector<glm::vec2> points;
 };
 
+// A guide and each of its followers occupy 'particles' left/right pairs.
+// Rest geometry is directly renderable without dispatching simulation.
+struct TressFxStrands {
+    // Surface of one lobe, in rings with a duplicated UV seam. The offset
+    // is relative to its binding, so character assembly can move the mesh.
+    struct Band {
+        std::uint32_t offset{}, rows{}, stride{};
+        [[nodiscard]] std::uint32_t strips() const noexcept { return stride / 2U; }
+    };
+    // A plait is a rigidly woven cross-section carried by one guide.
+    // Bound ranges precede first_vertex, ordered and non-overlapping.
+    struct Binding {
+        std::uint32_t first_vertex{}, vertex_count{}, guide{};
+        std::array<Band,3> bands{};
+    };
+    std::vector<Binding> bindings;
+    // A collision sphere follows a skinned surface sample. Its centre
+    // is inset along the negative deformed normal, all distances in metres.
+    struct Contact {
+        std::uint32_t vertex{};
+        float radius{},inset{};
+    };
+    static_assert(sizeof(Contact)==3*sizeof(std::uint32_t));
+    static constexpr std::uint32_t max_contacts=32;
+    std::vector<Contact> contacts;
+    [[nodiscard]] std::size_t contact_bytes() const noexcept {return contacts.size()*sizeof(Contact);}
+    // Skinned, expression-driven guide strips. They receive the same
+    // subpixel expansion without accumulating inertia around the eyes.
+    struct Attached {
+        std::uint32_t first_vertex{}, guides{}, particles{}, fibers{};
+        float radius{};
+        [[nodiscard]] std::uint32_t end() const noexcept {
+            return first_vertex + guides * particles * 2U;
+        }
+    };
+    static constexpr std::uint32_t attached_pair_budget = 131072U;
+    std::vector<Attached> attached;
+    std::uint32_t first_vertex = 0U;
+    std::uint32_t guides = 0U;
+    std::uint32_t followers = 0U;
+    float damping = .18F;
+    float stiffness = .32F;
+    float gravity = 1.F;
+    float wind = 0.F;
+    float distance = 6.F;
+    float clearance = .001F;
+    std::uint32_t particles = 8U;
+    // Children are expanded from the deformed guide on the GPU. No child
+    // vertex ranges, simulation history or extra mesh data are serialized.
+    std::uint32_t fibers = 0U;
+    float fiber_radius = .00004F;
+    float fiber_distance = 2.F;
+    std::uint32_t guide_submesh = UINT32_MAX;
+    [[nodiscard]] bool present() const noexcept { return guides || !attached.empty(); }
+    [[nodiscard]] std::uint32_t attached_fibers() const noexcept {
+        std::uint32_t count=0U;
+        for (const auto& group : attached) count += group.guides * group.fibers;
+        return count;
+    }
+    // Keep the same deterministic bound in the Studio preview, on disk
+    // and in the renderer, including external recipes with many plaits.
+    static constexpr std::uint32_t fiber_pair_budget = 524288U;
+    [[nodiscard]] std::uint32_t fiber_count() const noexcept {
+        std::uint32_t pairs = guides * particles * (followers + 1U);
+        for (const auto& binding : bindings)
+            for (const auto& band : binding.bands)
+                pairs += band.strips() * band.rows;
+        if (!pairs) return 0U;
+        const auto cap = fiber_pair_budget / pairs;
+        return fibers < cap ? fibers : cap;
+    }
+    [[nodiscard]] std::uint32_t fiber_strips() const noexcept {
+        auto count = guides;
+        for (const auto& binding : bindings)
+            for (const auto& band : binding.bands)
+                count += band.strips();
+        return count;
+    }
+    [[nodiscard]] std::uint32_t rest_begin() const noexcept {
+        return bindings.empty() ? first_vertex : bindings.front().first_vertex;
+    }
+    [[nodiscard]] std::uint32_t history_vertices() const noexcept {
+        return guides * particles * 2U;
+    }
+};
+
 struct CookedModelAsset {
     std::optional<SphericalImpostor> spherical_impostor{};
     std::vector<ImpostorCard> impostors{};
@@ -188,6 +274,7 @@ struct CookedModelAsset {
     bool prebaked_lods = false;
     // Authored volumes enclosed by opaque render geometry at every LOD.
     std::vector<CookedCollisionBox> occlusion_boxes{};
+    TressFxStrands tressfx{};
 
     [[nodiscard]] bool is_skinned() const noexcept {
         return !skeleton.empty() &&

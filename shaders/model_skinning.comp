@@ -30,6 +30,7 @@ layout(push_constant) uniform SkinPushConstants {
     uint bone_count;
     uint flags;
     uint morph_offset_words;
+    uint first_vertex;
 } pc;
 
 vec3 safe_normalize3(vec3 v, vec3 fallback) {
@@ -74,7 +75,7 @@ void write_word(uint idx, uint value) {
 }
 
 void main() {
-    uint vid = gl_GlobalInvocationID.x;
+    uint vid = gl_GlobalInvocationID.x+pc.first_vertex;
     if (vid >= pc.vertex_count || pc.bone_count == 0u) {
         return;
     }

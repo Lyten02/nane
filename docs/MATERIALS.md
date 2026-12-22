@@ -38,6 +38,22 @@ Set a linear `textures.displacement` map and enable **Silhouette Parallax Occlus
 
 The indexed triangles rasterize a shell. The color and depth passes trace the view ray through that shell. Directional shadow maps trace from the light. Material maps use the hit UVs, and lighting, depth and temporal reprojection use the hit position. Collider geometry stays on the authored mesh.
 
+Use `"alpha_mode":"mask"` with SPOM for a perforated surface. The ray tests the base texture's alpha multiplied by the material's base alpha at candidate hit UVs against `alpha_cutoff`. A cutout can expose a deeper occupied sample along the ray. The displaced depth, directional and point shadow paths use the same mask. Keep the height and coverage charts registered, including their gutters and mip levels. Large texel jumps, very thin features and grazing angles can need more steps. This is useful for shaved hair, frayed cloth and surface wear.
+
+```json
+{
+  "alpha_mode": "mask",
+  "alpha_cutoff": 0.48,
+  "textures": {
+    "base_color": "groom_roots_base_color.nanetexture.json",
+    "displacement": "groom_roots_displacement.nanetexture.json"
+  },
+  "spom": { "enabled": true, "displacement_scale": 0.0011, "displacement_center": 0.5, "max_steps": 16 }
+}
+```
+
+Character Studio can also bake [TressFX guides](TRESSFX.md) for secondary motion. A `strand_hair` material with an alpha mask uses full 2D atlas UVs, with a depth-writing core and feathered transparent edges. Legacy unmasked procedural ribbons keep the analytic cylinder profile.
+
 For an open edge, give the face its own submesh with a rectangular UV domain. UVs can tile across that domain. Silhouette clipping uses its outer bounds and a local curvature approximation on smooth surfaces. Irregular atlas islands, overhangs and disconnected layers need modeled geometry for an accurate outline.
 
 ## Skin and indoor reflections

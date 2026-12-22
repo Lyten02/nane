@@ -60,6 +60,10 @@ CMake keeps pinned sources in `.tools/deps`. Use `NANE_DEPENDENCY_CACHE` to choo
 
 ## Windows tools SDK
 
+[TressFX strands](TRESSFX.md) describes the optional motion and fibre data
+in skinned models, the bundled shader sources, AMD notice and the standalone
+GPU test. Export the SDK again after changing the model contract or shaders.
+
 Download the matching tools SDK from [engine releases](https://github.com/nan-engine/nane/releases) and extract it to `%LOCALAPPDATA%\nane\SDK\windows-release`, or build the Release engine and export its headers, MSVC libraries and private Vulkan runtime.
 
 ```bat

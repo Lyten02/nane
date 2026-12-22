@@ -212,7 +212,15 @@ void VulkanRenderer::preload_editor_models_batch(
                 fail_model("Model '" + entry.path + "' exceeds the GPU buffer size range.");
                 continue;
             }
-            const VkDeviceSize gpu_bytes = static_cast<VkDeviceSize>(vertex_bytes + index_bytes);
+            const auto fiber_bytes=enable_tressfx_detail_?entry.fiber_indices.size()*sizeof(std::uint32_t):0U;
+            const auto skin_bytes=model.skin_vertices.size()*sizeof(CookedSkinVertex)+
+                model.tressfx.contact_bytes()+entry.morphs.size();
+            const auto extra_bytes=fiber_bytes+skin_bytes;
+            if (extra_bytes>std::numeric_limits<VkDeviceSize>::max()-vertex_bytes-index_bytes) {
+                fail_model("Model '" + entry.path + "' exceeds the combined buffer size range.");
+                continue;
+            }
+            const VkDeviceSize gpu_bytes = static_cast<VkDeviceSize>(vertex_bytes + index_bytes + extra_bytes);
             if (gpu_bytes > maximum_single_editor_model_gpu_bytes ||
                 projected_model_gpu_bytes > maximum_editor_model_gpu_bytes - gpu_bytes) {
                 fail_model("Model '" + entry.path + "' exceeds the bounded editor GPU mesh cache.");
@@ -243,6 +251,7 @@ void VulkanRenderer::preload_editor_models_batch(
             };
             add_aligned_stage(static_cast<std::size_t>(vertex_bytes));
             add_aligned_stage(static_cast<std::size_t>(index_bytes));
+            add_aligned_stage(fiber_bytes);
             add_aligned_stage(entry.meshlets.words.size() * sizeof(std::uint32_t));
             if (model.is_skinned()) {
                 if (model.skin_vertices.size() >

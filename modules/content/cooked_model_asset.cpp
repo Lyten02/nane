@@ -988,12 +988,8 @@ parse_material(
         }
         if (spec->get<bool>()) coverage |= material_skin_specular_bit;
     }
-    if ((coverage & 1U) != 0U) {
+    if ((coverage & material_coverage_alpha_mask_bit) != 0U) {
         coverage |= static_cast<std::uint32_t>(std::lround(alpha_cutoff * 65535.0F)) << 16U;
-        if (tessellation.enabled()) {
-            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
-                .message = "Alpha-masked SPOM is not supported.", .path = material_diag_path};
-        }
     }
     if (factors.model == MaterialModel::gpu_grass &&
         ((coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) != 0U || has_relief)) {
@@ -2242,6 +2238,184 @@ CookedModelLoadResult load_model_with_morphs(
         }
     }
 
+    if (const auto entry = metadata.find("tressfx"); entry != metadata.end()) {
+        auto& t = asset.tressfx;
+        const auto read = [](const Json& obj, const char* key, std::uint32_t& out, std::uint32_t max=UINT32_MAX) {
+            const auto field = obj.find(key);
+            if (field == obj.end() || !field->is_number_unsigned() || field->get<std::uint64_t>() > max)
+                return false;
+            out = field->get<std::uint32_t>();
+            return true;
+        };
+        const auto integer = [&](const char* key, std::uint32_t& out, std::uint32_t max) {
+            return read(*entry,key,out,max);
+        };
+        const auto parameter = [&](const char* key, float& out, float max) {
+            const auto field = entry->find(key);
+            if (field == entry->end()) return true;
+            if (!field->is_number()) return false;
+            out = field->get<float>();
+            return out >= 0.F && out <= max;
+        };
+        std::uint32_t version = 0;
+        if (!entry->is_object() || !asset.is_skinned() || asset.generate_lods ||
+            !asset.lods.empty() || !integer("version", version, 3U) || version == 0U ||
+            !integer("first_vertex", t.first_vertex, UINT32_MAX) ||
+            !integer("guides", t.guides, 8192U) || !integer("followers", t.followers, 4U) ||
+            !parameter("damping", t.damping, 1.F) || !parameter("stiffness", t.stiffness, 1.F) ||
+            !parameter("gravity", t.gravity, 3.F) || !parameter("wind", t.wind, 32.F) ||
+            !parameter("distance", t.distance, 100.F) || !parameter("clearance", t.clearance, .025F)) {
+            return fail(CookedModelLoadErrorCode::invalid_mesh,
+                "TressFX requires fixed-topology skinned strips and valid simulation parameters.", model_diag_path);
+        }
+        // The even/odd distance solve and the 64-wide LDS layout require
+        // even lengths dividing the entire workgroup. Older strips use eight.
+        if ((version < 3U && entry->contains("particles")) ||
+            (version == 3U && (!integer("particles",t.particles,32U) ||
+                (t.particles!=8U && t.particles!=16U && t.particles!=32U))))
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid TressFX sampling.", model_diag_path);
+        if (entry->contains("fibers") || entry->contains("fiber_radius") || entry->contains("fiber_distance")) {
+            if (version != 3U || !integer("fibers", t.fibers, 32U) ||
+                !parameter("fiber_radius", t.fiber_radius, .00025F) || t.fiber_radius < .000005F ||
+                !parameter("fiber_distance", t.fiber_distance, 20.F))
+                return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid TressFX fiber detail.", model_diag_path);
+        }
+        const std::size_t count = std::size_t{t.history_vertices()} * (std::size_t{1} + t.followers);
+        if (t.first_vertex > asset.vertices.size() || count > asset.vertices.size() - t.first_vertex)
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "TressFX range outside mesh.", model_diag_path);
+        const auto bindings=entry->find("bindings");
+        if ((version<3U && (version==2U)!=(bindings!=entry->end())) || (bindings!=entry->end() &&
+            (!bindings->is_array() || bindings->empty() || bindings->size()>24)))
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid TressFX attachment table.", model_diag_path);
+        if (bindings!=entry->end()) {
+            std::uint32_t end=0;
+            for (const auto& item:*bindings) {
+                TressFxStrands::Binding b;
+                if (!item.is_object() || !read(item,"first_vertex",b.first_vertex) ||
+                    !read(item,"vertex_count",b.vertex_count) || !read(item,"guide",b.guide) ||
+                    !b.vertex_count || b.guide>=t.guides || b.first_vertex<end ||
+                    b.first_vertex>=t.first_vertex || b.vertex_count>t.first_vertex-b.first_vertex ||
+                    t.first_vertex-b.first_vertex>320000U)
+                    return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid TressFX attachment range.", model_diag_path);
+                if (const auto bands=item.find("bands"); bands!=item.end()) {
+                    if (!t.fibers || !bands->is_array() || bands->size()!=b.bands.size())
+                        return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid TressFX plait surfaces.", model_diag_path);
+                    std::uint32_t next=0;
+                    for (std::size_t j=0; j<b.bands.size(); ++j) {
+                        const auto& band=(*bands)[j];
+                        auto& s=b.bands[j];
+                        if (!band.is_object() || !read(band,"offset",s.offset) ||
+                            !read(band,"rows",s.rows) || !read(band,"stride",s.stride) ||
+                            s.rows<2 || s.rows>512 || s.stride<3 || s.stride>33 || !(s.stride&1U) ||
+                            s.offset<next || s.offset>=b.vertex_count || s.rows*s.stride>b.vertex_count-s.offset)
+                            return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid TressFX plait rings.", model_diag_path);
+                        next=s.offset+s.rows*s.stride;
+                    }
+                }
+                end=b.first_vertex+b.vertex_count;
+                t.bindings.push_back(b);
+            }
+        }
+        if (const auto groups=entry->find("attached"); groups!=entry->end()) {
+            if (version!=3U || !groups->is_array() || groups->empty() || groups->size()>20)
+                return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid TressFX attached groups.", model_diag_path);
+            std::uint32_t end=0, remaining=TressFxStrands::attached_pair_budget;
+            const auto limit=t.guides?std::size_t(t.rest_begin()):asset.vertices.size();
+            for (const auto& item:*groups) {
+                TressFxStrands::Attached g;
+                if (!item.is_object() || !read(item,"first_vertex",g.first_vertex) ||
+                    !read(item,"guides",g.guides,12000U) || !g.guides ||
+                    !read(item,"particles",g.particles,32U) || g.particles<2 ||
+                    !read(item,"fibers",g.fibers,8U) || !g.fibers ||
+                    !item.contains("radius") || !item.at("radius").is_number() ||
+                    g.first_vertex<end || g.first_vertex>=limit ||
+                    2ULL*g.guides*g.particles>std::min<std::size_t>(limit,UINT32_MAX)-g.first_vertex ||
+                    g.guides*g.particles*g.fibers>remaining)
+                    return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid attached TressFX strips.", model_diag_path);
+                g.radius=item.at("radius").get<float>();
+                if (!(g.radius>=.000005F && g.radius<=.00025F))
+                    return fail(CookedModelLoadErrorCode::invalid_mesh, "Invalid attached hair radius.", model_diag_path);
+                end=g.end();
+                remaining-=g.guides*g.particles*g.fibers;
+                t.attached.push_back(g);
+            }
+        }
+        if (const auto contacts=entry->find("contacts");contacts!=entry->end()) {
+            if (version!=3U || !t.guides || !contacts->is_array() || contacts->empty() ||
+                contacts->size()>TressFxStrands::max_contacts)
+                return fail(CookedModelLoadErrorCode::invalid_mesh,"Invalid TressFX colliders.",model_diag_path);
+            for (const auto& item:*contacts) {
+                TressFxStrands::Contact c;
+                // Only read independent skin. Reading from a moving strip
+                // would race another workgroup and a frozen pose can skip a
+                // reskin of every vertex outside the dynamic interval.
+                if (!item.is_object() || !read(item,"vertex",c.vertex) || c.vertex>=asset.vertices.size() ||
+                    (c.vertex>=t.rest_begin() && c.vertex<t.first_vertex+count) ||
+                    !item.contains("radius") || !item["radius"].is_number() ||
+                    !item.contains("inset") || !item["inset"].is_number())
+                    return fail(CookedModelLoadErrorCode::invalid_mesh,"Invalid TressFX contact anchor.",model_diag_path);
+                c.radius=item["radius"].get<float>();
+                c.inset=item["inset"].get<float>();
+                if (!(c.radius>=.001F && c.radius<=.5F && c.inset>=0 && c.inset<=c.radius))
+                    return fail(CookedModelLoadErrorCode::invalid_mesh,"Invalid TressFX contact radius.",model_diag_path);
+                t.contacts.push_back(c);
+            }
+        }
+        if (!t.guides && (t.attached.empty() || t.first_vertex || t.followers || t.fibers))
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "Missing TressFX drivers.", model_diag_path);
+        const auto start=t.attached.empty()?t.rest_begin():t.attached.front().first_vertex;
+        // Bound the prefix independently of the validated guide range.
+        // With no dynamic guides the prefix is the entire facial interval.
+        const std::size_t prefix_end=t.guides?t.first_vertex:t.attached.back().end();
+        if (prefix_end<start || prefix_end-start>720000U || prefix_end>asset.vertices.size() ||
+            count>asset.vertices.size()-prefix_end)
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "TressFX strips exceed the groom span.", model_diag_path);
+        const bool all_fibers=!t.attached.empty() || (t.fibers && t.fiber_strips()!=t.guides);
+        // The renderer and all model indices use 32-bit offsets. Reject a
+        // wider end even if the caller supplied an oversized vertex buffer.
+        if (count>UINT32_MAX-prefix_end)
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "TressFX end exceeds index range.", model_diag_path);
+        const auto span_size=static_cast<std::uint32_t>((prefix_end-start)+count);
+        std::vector<bool> dynamic(span_size,false);
+        if (t.guides) std::fill(dynamic.begin()+(t.first_vertex-start),dynamic.end(),true);
+        for (const auto& g:t.attached)
+            std::fill_n(dynamic.begin()+(g.first_vertex-start),g.end()-g.first_vertex,true);
+        for (const auto& b:t.bindings)
+            std::fill_n(dynamic.begin()+(b.first_vertex-start),b.vertex_count,true);
+        std::vector<bool> used(dynamic.size(),false);
+        std::size_t budget=asset.indices.size()*model_lod_count;
+        for (const auto& sub : asset.submeshes) {
+            const bool hair = asset.materials[sub.material_index].factors.model == MaterialModel::strand_hair;
+            // Index-only LODs share one immutable skin order. Require all
+            // dynamic vertices in LOD0 and forbid other materials from
+            // referencing them even in a distant level.
+            for (std::size_t lod = 0; lod < (asset.prebaked_lods ? model_lod_count : 1U); ++lod) {
+                if (lod && (hair || (sub.lod_first[lod]==sub.lod_first[0] && sub.lod_count[lod]==sub.lod_count[0])))
+                    continue;
+                const auto first = lod ? sub.lod_first[lod] : sub.first_index;
+                const auto size = lod ? sub.lod_count[lod] : sub.index_count;
+                if (size>budget)
+                    return fail(CookedModelLoadErrorCode::invalid_mesh, "Excessive TressFX LOD overlap.", model_diag_path);
+                budget-=size;
+                for (auto i : std::span(asset.indices).subspan(first, size)) {
+                    if (i<start || i-start>=dynamic.size() || !dynamic[i-start]) continue;
+                    if (!hair)
+                        return fail(CookedModelLoadErrorCode::invalid_mesh,
+                            "TressFX cannot move a vertex shared with a non-hair surface.", model_diag_path);
+                    if (all_fibers || (t.fibers && i >= t.first_vertex)) {
+                        const auto part = static_cast<std::uint32_t>(&sub-asset.submeshes.data());
+                        if (t.guide_submesh != UINT32_MAX && part != t.guide_submesh)
+                            return fail(CookedModelLoadErrorCode::invalid_mesh,
+                                "TressFX generated fibers require a single strip material section.", model_diag_path);
+                        t.guide_submesh = part;
+                    }
+                    used[i-start]=true;
+                }
+            }
+        }
+        if (used!=dynamic)
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "Unbound TressFX strip.", model_diag_path);
+    }
     if (const auto anims_it = metadata.find("animations"); anims_it != metadata.end()) {
         if (!anims_it->is_array()) {
             return fail(

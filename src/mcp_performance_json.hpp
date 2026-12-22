@@ -16,6 +16,7 @@ namespace nane {
         {"gpu_frame_ms", timings.gpu_frame_ms},
         {"gpu_geometry_ms", timings.gpu_geometry_ms},
         {"gpu_hair_color_ms", timings.gpu_hair_color_ms},
+        {"gpu_tressfx_ms", timings.gpu_tressfx_ms},
         {"gpu_light_culling_ms", timings.gpu_light_culling_ms},
         {"gpu_workload_ms", timings.gpu_workload_ms},
         {"gpu_shadow_ms", timings.gpu_shadow_ms},

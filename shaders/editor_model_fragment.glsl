@@ -70,6 +70,7 @@ layout(location = 14) flat in uint inSubsurfaceProfile;
 layout(location = 15) flat in float inSubsurfaceStrength;
 #endif
 
+layout(set = 1, binding = 0) uniform sampler2D materialBaseColorTexture;
 #ifdef NANE_SPOM
 #ifdef NANE_SPOM_RESOLVE
 // Same invariant shell as the reverse-Z visibility pass. Covered fragments
@@ -88,7 +89,6 @@ layout(location = 17) in vec4 inPreviousLayerClip;
 
 // Base color uses an sRGB image view so Vulkan performs the transfer-function
 // decode. Normal maps use linear views, including signed BC5.
-layout(set = 1, binding = 0) uniform sampler2D materialBaseColorTexture;
 layout(set = 1, binding = 1) uniform sampler2D materialNormalTexture;
 // Linear glTF data: G roughness, B metallic; white preserves scalar factors.
 layout(set = 1, binding = 2) uniform sampler2D materialMetallicRoughnessTexture;
@@ -162,6 +162,10 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
 
 #ifdef NANE_TRANSPARENT_PASS
 #include "stream_surface.glsl"
+#endif
+#if defined(NANE_TRANSPARENT_PASS) && !defined(NANE_SPOM) && !defined(NANE_MESH_FRAGMENT)
+#define NANE_FIBER_DETAIL
+#include "third_party/tressfx/TressFXRendering.glsl"
 #endif
 
 void main()
@@ -261,7 +265,12 @@ void main()
     // before any coverage discard so helper invocations remain valid.
     // Masked locks carry a two-dimensional fiber atlas. Encoded procedural
     // ribbons instead sample one column and resolve a subpixel cylinder.
-    const bool proceduralHair = model == 4u && (pushConstants.padding & kMaterialAlphaMaskBit) == 0u;
+#ifdef NANE_FIBER_DETAIL
+    const bool childFiber = model == 4u && inMaterialParameters.w > 1.5;
+#else
+    const bool childFiber = false;
+#endif
+    const bool proceduralHair = model == 4u && !childFiber && (pushConstants.padding & kMaterialAlphaMaskBit) == 0u;
     float hairFootprint = 0.0;
     if (proceduralHair)
         hairFootprint = length(vec2(dFdx(inMaterialParameters.w), dFdy(inMaterialParameters.w)));
@@ -339,10 +348,11 @@ void main()
 #endif
     materialSampleUv = hit.uv;
     lightingPosition = hit.world;
-    // Keep the lateral parallax shift. Undo only the layer displacement for
-    // point-shadow comparison, including bottom-entry and nonuniform scales.
+    // Cutout relief also traces the light ray. Other materials use their
+    // undisplaced reference mesh in the point atlas.
     float baseDepth = inLayer.w > 0.0 ? 1.0 - pushConstants.relief.y : pushConstants.relief.y;
-    pointReceiverOffset = inLayer.xyz * (hit.depth - baseDepth);
+    if ((pushConstants.padding & kMaterialAlphaMaskBit) == 0u)
+        pointReceiverOffset = inLayer.xyz * (hit.depth - baseDepth);
 #ifdef NANE_SSS_TEMPORAL
     vec4 currentHitClip = inCurrentClip + frame.unjitteredViewProjection * vec4(hit.world - inWorldPosition, 0.0);
     vec4 previousHitClip = inPreviousClip + dFdx(inPreviousClip) * hit.pixelOffset.x
@@ -399,7 +409,9 @@ void main()
     }
 #if !defined(NANE_OPAQUE_EARLY_Z) && !defined(NANE_TRANSPARENT_PASS)
     if (!lodKeep(inLodToken, uvec2(gl_FragCoord.xy))) discard;
+#ifndef NANE_SPOM
     if (useMask && model != 4u && !materialKeepsAlpha(pushConstants.padding, baseColor.a)) discard;
+#endif
 #endif
 
     const float kHairOpaqueCoreThreshold = 0.78;
@@ -420,6 +432,13 @@ void main()
     if (model == 4u && strandCoverage < kHairOpaqueCoreThreshold) discard;
 #endif
 #ifdef NANE_TRANSPARENT_PASS
+#ifdef NANE_FIBER_DETAIL
+    // For generated children the two projected edges replace the shadow
+    // coordinate. The shadow receiver uses the actual world position.
+    if (childFiber) {
+        strandCoverage = min(.77, inBaseColor.a*tressfxCoverage(inShadowPosition, gl_FragCoord.xy));
+    }
+#endif
     // A lock's feathered tips use the same depth-tested fringe pass as analytic fibers.
     if (model == 4u && (strandCoverage >= kHairOpaqueCoreThreshold || strandCoverage < 1.0/255.0)) discard;
 #endif
@@ -467,13 +486,24 @@ void main()
         if (model == 4u) {
             vec3 strandNormal = geomNormal;
             vec3 strandTangent = inWorldTangent;
-            if (!proceduralHair) {
+            float shaftId = -1.0;
+            if (childFiber) {
+                shaftId = inMaterialParameters.w - 2.0;
+            } else if (!proceduralHair) {
                 // The card atlas resolves the fiber ridges across a lock. Tilt
                 // the fiber frame together so highlights still follow the flow.
                 vec2 tilt = textureGrad(materialNormalTexture, materialSampleUv, uvDx, uvDy).rg;
                 if (materialEmission.normalXYEncoding >= 0.0) tilt = tilt * 2.0 - 1.0;
                 vec3 along = safeNormalize(inWorldTangent, vec3(0.0, -1.0, 0.0));
                 vec3 across = safeNormalize(cross(geomNormal, along), vec3(1.0, 0.0, 0.0));
+                // Groom atlases opt in with metallic=1 on a keratin material.
+                // The blue channel encodes transverse flow and alpha the shaft
+                // ID. Neither is needed for metalness on dielectric fibers.
+                if (inMaterialParameters.x > .99 && sampledMetallicRoughness.b > .01) {
+                    along = safeNormalize(along + across * ((sampledMetallicRoughness.b-.5)*1.3), along);
+                    across = safeNormalize(cross(geomNormal,along),across);
+                    shaftId = sampledMetallicRoughness.a;
+                }
                 strandNormal = safeNormalize(geomNormal + across * tilt.y + along * tilt.x, geomNormal);
                 strandTangent = along - strandNormal * dot(strandNormal, along);
             }
@@ -482,8 +512,8 @@ void main()
                 surfaceMaterialParameters,
                 strandNormal,
                 strandTangent,
-                inWorldPosition,
-                hairTanVar);
+                lightingPosition,
+                hairTanVar, shaftId);
         } else {
             const float r = clamp(surfaceMaterialParameters.y, pbrMinimumRoughness, 1.0);
             const float alpha = r * r;

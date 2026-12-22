@@ -182,6 +182,18 @@ bool Renderer::set_lod_fade(LodFadePattern pattern, float seconds) noexcept {
     return state_->renderer.set_lod_fade(pattern, seconds);
 }
 
+HairRenderSettings Renderer::hair_render_settings() const noexcept {
+    return state_->renderer.hair_render_settings();
+}
+
+bool Renderer::set_hair_render_settings(HairRenderSettings settings) noexcept {
+    return state_->renderer.set_hair_render_settings(settings);
+}
+
+HairDrawStats Renderer::hair_draw_stats() const noexcept {
+    return state_->renderer.hair_draw_stats();
+}
+
 bool Renderer::set_depth_prepass(
         DepthPrepass mode, bool explicit_override) noexcept {
     return state_->renderer.set_depth_prepass(mode, explicit_override);

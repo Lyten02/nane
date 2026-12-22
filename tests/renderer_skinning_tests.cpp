@@ -1,6 +1,8 @@
+#include "asset_preparation.hpp"
 #include "cooked_model_asset.hpp"
 #include "exposure.hpp"
 #include "fly_camera.hpp"
+#include "png_encoder.hpp"
 #include "renderer.hpp"
 #include "fatal.hpp"
 #include "scene_document.hpp"
@@ -321,6 +323,155 @@ void write_skinned_hero_asset(
     studio["skinned_lods"] = true;
     studio["detail_aa"] = "coverage";
     require(write_json(dir / "studio.naneasset.json", studio), "write studio skinned fixture");
+
+    // A bound plait, an eight-particle guide, and a follower. The guide
+    // group has seven idle lanes, which must still reach every barrier.
+    auto hair_material=material;
+    hair_material["pbr"]["model"]="strand_hair";
+    require(write_json(dir/"materials"/"hair.nanematerial.json",hair_material),"write hair material");
+    auto hair=metadata;
+    hair["generate_lods"]=false;
+    hair["materials"][0]="materials/hair.nanematerial.json";
+    hair["submeshes"][0]["material"]=hair["materials"][0];
+    hair["mesh"]="mesh/hair.nanemesh";
+    std::vector<TestVertex> strips;
+    std::vector<std::uint32_t> tris;
+    for (unsigned i=0;i<3;++i) {
+        const unsigned rows=i?8U:9U;
+        for (unsigned j=0;j<rows;++j) {
+            const auto k=static_cast<std::uint32_t>(strips.size());
+            const float v=float(j)/float(rows-1);
+            for (unsigned q=0;q<2;++q) {
+                const float x=.11F*(float(q)-.5F)+.12F*(float(i)-1);
+                strips.push_back({{x,.4F-.8F*v,.01F*float(i)},{0,0,1},{float(q),v},{0,-1,0,1}});
+            }
+            if (j) tris.insert(tris.end(),{k-2,k-1,k,k,k-1,k+1});
+        }
+    }
+    const std::array parts{TestSubmesh{0,tris.size(),0}};
+    require(write_bytes(dir/"mesh"/"hair.nanemesh",make_mesh_bytes(strips,tris,parts)),"write TressFX strips");
+    hair["geometry"]["index_count"]=tris.size();
+    hair["submeshes"][0]["index_count"]=tris.size();
+    hair["tressfx"]={{"version",1},{"first_vertex",18},{"guides",1},{"followers",1},
+                     {"wind",10},{"distance",30}};
+    const auto load_hair=[&](const Json& doc) {
+        require(write_json(dir/"hair.naneasset.json",doc),"write hair fixture");
+        return nane::load_cooked_model_asset(asset_root,"hero/hair.naneasset.json");
+    };
+    const auto single=load_hair(hair);
+    require(single && single->tressfx.guides==1 && single->tressfx.history_vertices()==16,
+            "a single TressFX strip group loads");
+    auto dense=hair;
+    dense["tressfx"].update(Json{{"version",3},{"particles",16},{"followers",0}});
+    const auto sampled=load_hair(dense);
+    require(sampled && sampled->tressfx.history_vertices()==32U,"TressFX v3 extended sampling");
+    dense["tressfx"]["contacts"]=Json::array({{{"vertex",4},{"radius",.054F},{"inset",.05F}}});
+    const auto anchored=load_hair(dense);
+    require(anchored && anchored->tressfx.contact_bytes()==12 && anchored->tressfx.contacts.front().vertex==4,
+            "TressFX sphere follows an independent skinned vertex");
+    const Json invalid_contacts{{"vertex",18},{"radius",.007F},{"inset",-.03F}};
+    for (const auto& [field,value]:invalid_contacts.items()) {
+        auto invalid=dense;
+        invalid["tressfx"]["contacts"][0][field]=value;
+        require(!load_hair(invalid),"reject invalid collider "+field);
+    }
+    auto crowded=dense;
+    for (int k=0;k<32;++k) crowded["tressfx"]["contacts"].push_back(dense["tressfx"]["contacts"][0]);
+    require(!load_hair(crowded),"TressFX contact limit");
+    for (const int samples:{0,4,15,17,32,64}) {
+        dense["tressfx"]["particles"]=samples;
+        require(!load_hair(dense),"invalid sampling or truncated strip must be rejected");
+    }
+    const Json bad{{"version",3},{"guides",0},{"first_vertex",19},{"followers",2},
+                   {"damping",-1},{"wind",33},{"gravity",4},{"stiffness",2},{"clearance",.05F}};
+    for (const auto& [k,v]:bad.items()) {
+        auto invalid=hair;
+        invalid["tressfx"][k]=v;
+        require(!load_hair(invalid),"reject bad TressFX "+k);
+    }
+    auto wrong=metadata;
+    wrong["generate_lods"]=false;
+    wrong["tressfx"]=hair["tressfx"];
+    require(!load_hair(wrong),"TressFX cannot deform non-hair surfaces");
+    auto mixed=hair;
+    auto& fx=mixed.at("tressfx");
+    fx.update(Json{{"version",3},{"particles",8}});
+    fx["attached"]=Json::array({{{"first_vertex",0},{"particles",9},{"guides",1},{"fibers",3},{"radius",.00004F}}});
+    const auto with_face=load_hair(mixed);
+    require(with_face && with_face->tressfx.attached_fibers()==3 && with_face->tressfx.history_vertices()==16,
+            "attached hair does not add history to the dynamic strips");
+    const Json bad_attached{{"first_vertex",1},{"guides",0},{"particles",1},{"fibers",9},{"radius",-1}};
+    for (const auto& [k,v]:bad_attached.items()) {
+        auto invalid=mixed;
+        invalid["tressfx"]["attached"][0][k]=v;
+        require(!load_hair(invalid),"reject invalid attached strip "+k);
+    }
+    fx.update(Json{{"first_vertex",0},{"guides",0},{"followers",0},{"fiber_distance",16},{"fibers",0}});
+    fx["attached"].push_back({{"first_vertex",18},{"particles",8},{"guides",2},{"fibers",5},{"radius",.00003F}});
+    const auto attached=load_hair(mixed);
+    require(attached && attached->tressfx.attached_fibers()==13 && !attached->tressfx.history_vertices(),
+            "expression-driven hair can render without simulated scalp hair");
+    require(write_json(dir/"attached.naneasset.json",mixed),"write facial fixture");
+    fx["attached"][1]["first_vertex"]=17;
+    require(!load_hair(mixed),"reject overlapping facial strips");
+    hair["tressfx"]["version"]=2;
+    require(!load_hair(hair),"TressFX v2 requires attachment spans");
+    hair["tressfx"]["bindings"]=Json::array({{{"first_vertex",0},{"vertex_count",18},{"guide",0}}});
+    const Json bad_binding{{"first_vertex",18},{"vertex_count",19},{"guide",1}};
+    for (const auto& [k,v]:bad_binding.items()) {
+        auto invalid=hair;
+        invalid["tressfx"]["bindings"][0][k]=v;
+        require(!load_hair(invalid),"reject bad attachment "+k);
+    }
+    auto overlapping=hair;
+    overlapping["tressfx"]["bindings"].push_back(hair["tressfx"]["bindings"][0]);
+    require(!load_hair(overlapping),"attachments cannot share output vertices");
+    const auto plait=load_hair(hair);
+    require(plait && plait->tressfx.bindings.size()==1 && plait->tressfx.rest_begin()==0,
+            "TressFX plait binding loads");
+    hair["tressfx"]["fibers"]=6;
+    require(!load_hair(hair),"old TressFX files cannot silently enable strand detail");
+    hair["tressfx"].update(Json{{"version",3},{"particles",8},{"fiber_distance",16}});
+    auto& bands=hair["tressfx"]["bindings"][0]["bands"];
+    for (unsigned int i=0; i<3; ++i)
+        bands.push_back({{"offset",i*6U},{"rows",2},{"stride",3}});
+    const Json bad_ring{{"rows",1},{"stride",4},{"offset",5}};
+    for (const auto& [k,v]:bad_ring.items()) {
+        auto invalid=hair;
+        invalid["tressfx"]["bindings"][0]["bands"][1][k]=v;
+        require(!load_hair(invalid),"reject invalid plait ring "+k);
+    }
+    for (const Json& value : {Json::array(),Json::array({bands[0]}),Json(42)}) {
+        auto invalid=hair;
+        invalid["tressfx"]["bindings"][0]["bands"]=value;
+        require(!load_hair(invalid),"reject incomplete plait surfaces");
+    }
+    const Json bad_fiber{{"fibers",33},{"fiber_radius",0},{"fiber_distance",21}};
+    for (const auto& [k,v]:bad_fiber.items()) {
+        auto invalid=hair;
+        invalid["tressfx"][k]=v;
+        require(!load_hair(invalid),"reject bad TressFX fiber parameter "+k);
+    }
+    const auto decorated=load_hair(hair);
+    require(decorated && decorated->tressfx.fibers==6 && decorated->tressfx.guide_submesh==0 &&
+            decorated->tressfx.fiber_strips()==4 && decorated->tressfx.fiber_count()==6 &&
+            decorated->tressfx.history_vertices()==16U,"generated fibers use the strip material without extra history");
+    auto crossed=hair;
+    crossed["tressfx"]["contacts"]=dense["tressfx"]["contacts"];
+    require(!load_hair(crossed),"reject a TressFX collider driven by a bound plait");
+    require(bool(load_hair(hair)),"restore valid plait");
+    const auto upload=nane::prepare_model_asset(asset_root,"hero/hair.naneasset.json");
+    // Seven segments of the driver and one per lobe need independent
+    // indices. Even full-width vertices must fit in a fresh staging arena.
+    require(upload.model && upload.fiber_indices.size()==60 && upload.fiber_first_index==0,
+            "TressFX draw stream must be prepared before upload");
+    const auto bytes=upload.model->vertices.size()*sizeof(nane::CookedModelVertex)+
+        (upload.model->indices.size()+upload.fiber_indices.size())*sizeof(std::uint32_t)+
+        upload.model->skin_vertices.size()*sizeof(nane::CookedSkinVertex);
+    require(upload.upload_bytes>=bytes+4*256U,"TressFX staging must include every aligned buffer");
+    const auto reuse=nane::prepare_model_asset(asset_root,"hero/attached.naneasset.json");
+    require(reuse.model && reuse.fiber_indices.empty() && reuse.fiber_first_index==0,
+            "contiguous skinned facial hair reuses the LOD0 stream");
 
     skeleton.bones.push_back(nane::SkeletonBone{
         .name = "morph:raise", .parent_index = -1, .inverse_bind_matrix = glm::mat4(1.0F)});
@@ -879,6 +1030,99 @@ void run() {
         renderer.clear_skinned_model_poses();
     }
 
+    {
+        constexpr std::string_view path="hero/hair.naneasset.json";
+        doc.node(char_0)->get().asset_path=path;
+        doc.node(char_1)->get().asset_path=path;
+        doc.mark_content_changed();
+        const auto view=doc.build_render_view(cube_instances,model_instances,light_instances);
+        std::string error;
+        require(renderer.update_editor_scene(view,temp_assets.path(),error),"load TressFX fixtures: "+error);
+        const auto pose=make_pose(glm::vec3(0.F));
+        renderer.set_skinned_model_pose(char_0,path,pose);
+        renderer.set_skinned_model_pose(char_1,path,pose);
+        render_frames(5U);
+        const auto left=renderer.inspect_rendered_node(char_0);
+        const auto right=renderer.inspect_rendered_node(char_1);
+        const char* setting=SDL_getenv("NANE_TRESSFX");
+        const bool disabled=setting && std::string_view(setting)=="0";
+        require(left.uses_skinned_pool && right.uses_skinned_pool &&
+                right.draw_vertex_offset-left.draw_vertex_offset==(disabled?50:66),
+                "pair of TressFX instances reserve disjoint motion history");
+        using nane::HairMode;
+        const auto original_hair = renderer.hair_render_settings();
+        const auto original_counts = renderer.hair_draw_stats();
+        require(!renderer.set_hair_render_settings({HairMode::full,-.25F}) &&
+                !renderer.set_hair_render_settings({HairMode::mesh,1.1F}) &&
+                !renderer.set_hair_render_settings({static_cast<HairMode>(255),1.F}) &&
+                renderer.hair_render_settings()==original_hair,"reject invalid hair controls atomically");
+        require(renderer.set_hair_render_settings({HairMode::mesh}),"switch off hair without reloading");
+        render_frames(4U);
+        require(!renderer.hair_draw_stats().guides && !renderer.hair_draw_stats().fibers,
+                "baked view skips hair simulation and all fine hairs");
+        require(renderer.set_hair_render_settings({HairMode::motion})==!disabled,
+                "respect startup simulation capability");
+        render_frames(4U);
+        require(renderer.hair_draw_stats().guides==(disabled?0U:2U) &&
+                renderer.hair_draw_stats().fibers==0,"restore motion on frozen skeletons");
+        if (original_hair.mode==HairMode::full) {
+            require(renderer.set_hair_render_settings({HairMode::full,.5F}),"switch fiber budget");
+            render_frames(3U);
+            require(original_counts.fibers>0 && renderer.hair_draw_stats().fibers*2==original_counts.fibers,
+                    "halve the actual child instance count with no asset upload");
+        } else {
+            require(!renderer.set_hair_render_settings({HairMode::full}),"honor disabled hair resources");
+        }
+        require(renderer.set_hair_render_settings(original_hair),"restore original hair controls");
+        render_frames(3U);
+        require(renderer.inspect_rendered_node(char_1).draw_vertex_offset==right.draw_vertex_offset &&
+                renderer.hair_draw_stats().fibers==original_counts.fibers,
+                "quality switches preserve allocations and draw counts");
+        // Move the scene node while its bone palette stays frozen, then
+        // cross the simulation distance and return to a fresh history.
+        auto turn=make_rows(glm::vec3(1.4F,0.F,-6.F));
+        require(renderer.set_runtime_transform(char_1,turn),"prime hair node transform");
+        render_frames(2U);
+        turn.x={.9998F,-.02F,0.F,1.415F};
+        turn.y={.02F,.9998F,0.F,0.F};
+        require(renderer.set_runtime_transform(char_1,turn),"move hair node");
+        render_frames(2U);
+        require(renderer.set_runtime_transform(char_1,make_rows({1.4F,0.F,-38.F})),"far hair");
+        render_frames(3U);
+        require(renderer.set_runtime_transform(char_1,turn),"near hair");
+        render_frames(3U);
+        renderer.remove_skinned_model_pose(char_0);
+        renderer.set_skinned_model_pose(char_1,path,make_pose(glm::vec3(.1F,0,0)));
+        render_frames(4U);
+        require(renderer.inspect_rendered_node(char_1).draw_vertex_offset==0,
+                "TressFX history is rebuilt after palette compaction");
+        renderer.clear_skinned_model_poses();
+        constexpr std::string_view attached="hero/attached.naneasset.json";
+        doc.node(char_0)->get().asset_path=attached;
+        doc.node(char_1)->get().asset_path=attached;
+        doc.mark_content_changed();
+        require(renderer.update_editor_scene(doc.build_render_view(cube_instances,model_instances,light_instances),
+                                             temp_assets.path(),error),"load attached fibres: "+error);
+        renderer.set_skinned_model_pose(char_0,attached,pose);
+        renderer.set_skinned_model_pose(char_1,attached,pose);
+        render_frames(4U);
+        require(renderer.inspect_rendered_node(char_1).draw_vertex_offset==50,
+                "facial strips keep both palettes adjacent without a history allocation");
+        if (original_hair.mode==HairMode::full) {
+            // Each actor has one strip with three fibers and two with five.
+            // At 50% the pair of five-fiber strips must split into 3 + 2.
+            require(renderer.hair_draw_stats().fibers==26,"two independent 13-fiber faces");
+            for (const auto& [fraction,total] : std::array{
+                    std::pair{.5F,14U}, std::pair{.25F,6U}, std::pair{.08F,2U},
+                    std::pair{0.F,0U}, std::pair{1.F,26U}}) {
+                require(renderer.set_hair_render_settings({HairMode::full,fraction}),"scale facial hair");
+                render_frames(3U);
+                require(renderer.hair_draw_stats().fibers==total,"round fiber budget once per actor");
+            }
+        }
+        renderer.clear_skinned_model_poses();
+    }
+
     // G. Forward transparent dielectric glass blending (no Bayer screen-door checkerboard).
     {
         const auto write_quad_model = [&](const std::string_view model_name,
@@ -908,7 +1152,7 @@ void run() {
                 write_bytes(dir / "mesh" / "quad.nanemesh", make_mesh_bytes(vertices, indices, submeshes)),
                 "write static quad nanemesh");
 
-            const Json material{
+            Json material{
                 {"schema", "nane.asset"},
                 {"version", 1U},
                 {"kind", "material"},
@@ -925,6 +1169,30 @@ void run() {
                  }},
                 {"textures", Json::object()},
             };
+            if (alpha_mode=="mask") {
+                // A green perforated sheet over red. White texels to one
+                // side of the aperture enter the shell at depth zero.
+                constexpr std::uint32_t size=64;
+                for (const bool height:{false,true}) {
+                    const std::string usage=height?"displacement":"base_color";
+                    std::vector<std::uint8_t> pixels(size*size*4,255);
+                    for (std::uint32_t y=0;y<size;++y) for (std::uint32_t x=0;x<size;++x) {
+                        const auto offset=4*(y*size+x);
+                        if (height) pixels[offset]=x<32?255:16;
+                        else if (x>=24 && x<40) pixels[offset+3]=148;
+                    }
+                    const auto png=nane::encode_png_rgba(pixels,size,size);
+                    require(png && write_bytes(dir/(usage+".png"),std::as_bytes(std::span(png.bytes))),
+                            "write SPOM test pixels");
+                    const auto ref=usage+".nanetexture.json";
+                    require(write_json(dir/ref,{{"schema","nane.asset"},{"version",1},{"kind","texture"},
+                        {"name",usage},{"usage",usage},{"source",usage+".png"},{"decode","deferred"},
+                        {"color_space",height?"linear":"srgb"}}),"write SPOM test texture");
+                    material["textures"][usage]=ref;
+                }
+                material["alpha_cutoff"]=.50F;
+                material["spom"]={{"displacement_scale",.80F},{"displacement_center",0.F},{"max_steps",32}};
+            }
             require(
                 write_json(dir / "materials" / "0_surface.nanematerial.json", material),
                 "write static quad material");
@@ -980,6 +1248,7 @@ void run() {
             true,
             true);
 
+        write_quad_model("relief","Perforated",2.5F,{.025F,.96F,.025F,.8F},.76F,"mask",false,true);
         const auto build_glass_scene = [&](const bool include_glass) {
             nane::SceneDocument glass_doc;
             static_cast<void>(glass_doc.create_node("Sky", nane::SceneNodeKind::environment));
@@ -1113,6 +1382,36 @@ void run() {
                     "dielectric glass contributes cyan-blue tint/reflection over background");
             require(m_glass.mean_neighbor_diff < 6.0,
                     "transparent glass blends smoothly without Bayer screen-door checkerboard");
+
+            // Test a material that does not use the strand lighting model.
+            // The texture alpha alone is above the cutoff in the hole, but
+            // multiplying by the material factor puts it below the cutoff.
+            renderer.invalidate_editor_scene();
+            auto cutout=build_glass_scene(false);
+            const auto sheet=cutout.create_node("Relief",nane::SceneNodeKind::model);
+            auto& surface=cutout.node(sheet)->get();
+            surface.asset_path="relief/relief.naneasset.json";
+            surface.transform.translation={0.F,0.F,-4.F};
+            const auto view=cutout.build_render_view(cubes_glass,models_glass,lights_glass);
+            require(renderer.update_editor_scene(view,temp_assets.path(),sync_err),"load cutout relief: "+sync_err);
+            const std::array point{nane::RuntimePointLight{.position={.45F,.45F,-1.8F},.range=10.F}};
+            require(renderer.set_runtime_lights(point,1.F),"enable point shadow atlas");
+            const auto initial=renderer.depth_prepass();
+            for (const auto mode:{nane::DepthPrepass::off,nane::DepthPrepass::full}) {
+                require(renderer.set_depth_prepass(mode),"change SPOM prepass");
+                render_frames(5U);
+                for (int i=0;i<120 && renderer.resident_editor_texture_count()<2;++i) render_frames(1U);
+                const auto shot=capture_frame();
+                const auto center=measure_center_patch(shot);
+                require(center.mean_r>80 && center.mean_r>center.mean_g+30,
+                        "masked SPOM hole reveals the red background through the prepass");
+                for (const auto x:{shot.width/3,2*shot.width/3}) {
+                    const auto i=4*(std::size_t(shot.height/2)*shot.width+x);
+                    require(shot.rgba[i+1]>shot.rgba[i]+25,"both relief heights keep opaque green texels");
+                }
+            }
+            require(renderer.set_depth_prepass(initial,false),"restore depth mode");
+            require(renderer.set_runtime_lights({},1.F),"clear point shadow atlas");
         }
     }
 

@@ -1,3 +1,4 @@
+param([switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly)
 $ErrorActionPreference = "Stop"
 
 $rendererRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -36,6 +37,18 @@ $spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
+if (!$SpomOnly -and !$ModelOnly) {
+    $dxc = Resolve-VulkanTool "dxc.exe"
+    $tressfx = Join-Path $outputRoot 'tressfx.comp.spv'
+    # DXC's Vulkan 1.2 target emits SPIR-V 1.5 as required by the engine.
+    & $dxc -T cs_6_0 -E main -spirv '-fspv-target-env=vulkan1.2' -O3 -Ges -WX -Fo $tressfx (Join-Path $shaderRoot 'tressfx.comp.hlsl')
+    if ($LASTEXITCODE -ne 0) { throw "TressFX compilation failed" }
+    if ($spirvVal) {
+        & $spirvVal --target-env vulkan1.3 $tressfx
+        if ($LASTEXITCODE -ne 0) { throw "TressFX validation failed" }
+    }
+}
+
 function Compile-Shader {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -43,6 +56,9 @@ function Compile-Shader {
         [string[]]$ExtraArguments = @()
     )
 
+    if ($TressFxOnly -and $Source -notin @('model_skinning.comp','tressfx.vert')) { return }
+    if ($SpomOnly -and $Output -notlike '*spom*') { return }
+    if ($ModelOnly -and $Source -notlike 'editor_model*.frag' -and $Source -notin @('editor_model.vert','editor_model_aa.vert')) { return }
     # Inline the spectral evaluation so height-only breaker searches can omit the analytic normal.
     if ($Source -eq 'ocean.frag') { $ExtraArguments += '-Os' }
     $sourcePath = Join-Path $shaderRoot $Source
@@ -100,6 +116,7 @@ foreach ($shader in $regularShaders) {
     }
     Compile-Shader -Source $shader.Name -Output ($shader.Name + '.spv') -ExtraArguments $extraArguments
 }
+Compile-Shader -Source 'tressfx.vert' -Output 'tressfx_aa.vert.spv' -ExtraArguments @('-DNANE_TEMPORAL=1')
 Compile-Shader -Source 'fog.frag' -Output 'fog_trace.frag.spv' -ExtraArguments @('-DNANE_FOG_TRACE=1')
 Compile-Shader -Source 'fog.frag' -Output 'fog_resolve.frag.spv' -ExtraArguments @('-DNANE_FOG_RESOLVE=1')
 Compile-Shader -Source 'clouds.frag' -Output 'cloud_trace.frag.spv' -ExtraArguments @('-DNANE_CLOUD_TRACE=1')
@@ -123,6 +140,8 @@ Compile-Shader -Source 'spom.vert' -Output 'spom_aa.vert.spv' -ExtraArguments @(
 Compile-Shader -Source 'spom.vert' -Output 'spom_depth.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1')
 Compile-Shader -Source 'spom.vert' -Output 'spom_shadow.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1','-DNANE_SPOM_SHADOW=1')
 Compile-Shader -Source 'spom_depth.frag' -Output 'spom_shadow.frag.spv' -ExtraArguments @('-DNANE_SPOM_SHADOW=1')
+Compile-Shader -Source 'spom.vert' -Output 'spom_point.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1','-DNANE_SPOM_POINT=1')
+Compile-Shader -Source 'spom_depth.frag' -Output 'spom_point.frag.spv' -ExtraArguments @('-DNANE_SPOM_POINT=1')
 Compile-Shader -Source 'spom_depth.frag' -Output 'spom_visibility.frag.spv' -ExtraArguments @('-DNANE_SPOM_VISIBILITY=1')
 foreach ($stem in @('editor_model','editor_model_aa')) {
     $resolve = @('-DNANE_SPOM=1','-DNANE_SPOM_RESOLVE=1')

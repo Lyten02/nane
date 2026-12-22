@@ -44,6 +44,8 @@ struct PreparedModel {
     PreparedMeshlets meshlets;
     std::size_t upload_bytes = 0;
     std::vector<std::uint8_t> morphs{};
+    std::vector<std::uint32_t> fiber_indices{};
+    std::uint32_t fiber_first_index{};
 };
 // Resident paths are an owned snapshot at the queue boundary.
 [[nodiscard]] PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,

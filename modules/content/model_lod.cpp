@@ -872,6 +872,8 @@ float append_cluster_crown(CookedModelAsset& model, const CookedModelMaterial& m
 }
 
 void optimize_model_geometry(CookedModelAsset &model) {
+    // TressFX addresses ordered pairs and their followers by vertex span.
+    if (model.tressfx.present()) return;
     if (model.vertices.empty() || model.indices.empty()) return;
     if (model.vertices.size() > std::numeric_limits<std::uint32_t>::max() ||
         std::ranges::any_of(model.indices, [&](auto index) { return index >= model.vertices.size(); })) {

@@ -661,6 +661,23 @@ int main() {
            spom->materials[0].tessellation.max_steps == 24U &&
            spom->materials[0].tessellation.displacement_scale == 0.12F,
            "SPOM preserves ray budget and thickness without legacy tessellation fields");
+    displaced.material["alpha_mode"] = "mask";
+    displaced.material["alpha_cutoff"] = 0.375F;
+    displaced.material["double_sided"] = true;
+    expect(write_json(displaced.material_absolute, displaced.material), "Cutout SPOM material is written");
+    const auto cutout = nane::load_cooked_model_asset(asset_root, displaced.metadata_relative);
+    expect(cutout && cutout->materials[0].tessellation.enabled() &&
+           (cutout->materials[0].coverage & nane::material_coverage_alpha_mask_bit) != 0U &&
+           (cutout->materials[0].coverage & nane::material_coverage_two_sided_bit) != 0U &&
+           (cutout->materials[0].coverage >> 16U) == 24576U,
+           "SPOM preserves two-sided cutout coverage and quantized cutoff");
+    displaced.material["alpha_cutoff"] = 1.1F;
+    expect(write_json(displaced.material_absolute, displaced.material) &&
+           !nane::load_cooked_model_asset(asset_root, displaced.metadata_relative),
+           "cutout SPOM still validates the opacity threshold");
+    displaced.material.erase("alpha_mode");
+    displaced.material.erase("alpha_cutoff");
+    displaced.material.erase("double_sided");
     for (const auto& invalid_steps : {Json(3), Json(65), Json(12.5)}) {
         displaced.material["spom"]["max_steps"] = invalid_steps;
         expect(write_json(displaced.material_absolute, displaced.material) &&

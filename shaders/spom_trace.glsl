@@ -34,6 +34,15 @@ float surfaceDepth(vec2 uv, float mip, float side)
                             uvMin, uvMax, invUvSize, pushConstants.relief.y);
 }
 
+// Coverage belongs to the displaced surface. Use the same explicit footprint
+// for all candidates, including in non-uniform loops and at chart boundaries.
+bool spomCovered(bool masked, vec2 uv, vec2 dx, vec2 dy)
+{
+    if (!masked) return true;
+    float alpha = textureGrad(materialBaseColorTexture, uv, dx, dy).a * inBaseColor.a;
+    return materialKeepsAlpha(pushConstants.padding, alpha);
+}
+
 SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
 #ifdef NANE_SPOM_RESOLVE
                   , float resolvedDepth
@@ -48,12 +57,20 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
     hit.visible = true;
 #ifdef NANE_SPOM_RESOLVE
     hit.uvPerDepth = vec2(0);
+    // The visibility pass has already chosen the first covered intersection.
+    const bool masked = false;
+#else
+    bool masked = materialUsesAlpha(pushConstants.padding, shell, frame.cameraPosition.xyz,
+                                    frame.foliageAlphaDistanceSquared);
 #endif
     vec3 px = dFdx(shell), py = dFdy(shell);
     vec3 nx = dFdx(normal), ny = dFdy(normal);
     vec3 area = cross(px, py);
     float area2 = dot(area, area);
-    if (area2 < 1e-24 || dot(inLayer.xyz, inLayer.xyz) < 1e-16) return hit;
+    if (area2 < 1e-24 || dot(inLayer.xyz, inLayer.xyz) < 1e-16) {
+        hit.visible = spomCovered(masked, uv, dx, dy);
+        return hit;
+    }
     // Solve the view ray in the actual surface parameterization. The Jacobian
     // preserves mirrored/tiled UVs and nonuniform instance scaling.
     vec3 face = area * inversesqrt(area2);
@@ -65,7 +82,10 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
     // Its perimeter must cover the same samples as the undisplaced mesh even
     // where a bevel has a separate normal or a separate UV island.
     bool inset = pushConstants.relief.y == 1.0 && inLayer.w > 0.0;
-    if (cosine <= 0.0 || thickness < 1e-8) { hit.visible = inset; return hit; }
+    if (cosine <= 0.0 || thickness < 1e-8) {
+        hit.visible = inset && spomCovered(masked, uv, dx, dy);
+        return hit;
+    }
     vec3 ray = -view * (thickness / max(cosine, 1e-5));
     vec3 travel = ray + inLayer.xyz;
     vec2 pixels = vec2(dot(cross(travel, py), area), dot(cross(px, travel), area)) / area2;
@@ -96,7 +116,10 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
     // the relief continuously as the ray approaches this limit. Store the
     // effective depth so visibility reuse, reprojection and shadows agree.
     float support = inset ? min(1.0, boundary) * smoothstep(0.015, 0.23, cosine) : 1.0;
-    if (support <= 1e-6) return hit;
+    if (support <= 1e-6) {
+        hit.visible = spomCovered(masked, uv, dx, dy);
+        return hit;
+    }
     if (inset) curvature = 0.0;
     float end = inset ? support : min(bottomOrHorizon, boundary);
     vec2 texels = vec2(textureSize(heightMap, 0));
@@ -131,12 +154,14 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
         hit.uv += uvTravel * hit.depth;
         hit.world += ray * hit.depth;
         hit.pixelOffset = pixels * hit.depth;
+        hit.visible = spomCovered(masked, hit.uv, dx, dy);
         return hit;
     }
     float previous = 0.0;
     float previousGap = -support * surfaceDepthFast(uv, mip, inLayer.w,
                                                     hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
-    if (previousGap >= 0.0) return hit;
+    bool throughHole = previousGap >= 0.0;
+    if (throughHole && spomCovered(masked, uv, dx, dy)) return hit;
     const float depthStep = end / float(steps);
     for (int i = 1; i <= steps; ++i) {
         // A zero-height texel at the bottom of a joint needs the exact endpoint.
@@ -144,25 +169,32 @@ SpomHit traceSpom(vec3 shell, vec3 normal, vec2 uv, vec3 toEye, vec2 dx, vec2 dy
         float depth = i == steps ? end : float(i) * depthStep;
         float gap = depth * (1.0 - curvature * depth) - support * surfaceDepthFast(
             uv + uvTravel * depth, mip, inLayer.w, hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
-        if (gap >= 0.0) {
-            // Refine the first crossing, never a later brick behind it.
+        if (gap >= 0.0 && previousGap < 0.0) {
+            // Refine an entry only. A rejected crossing may reveal a second
+            // ridge, but texels inside the first ridge are not new surfaces.
+            float entryGap = gap;
             float lo = previous, hi = depth;
             for (int j = 0; j < 3 && steps > 1; ++j) {
                 float mid = (lo + hi) * 0.5;
                 float g = mid * (1.0 - curvature * mid) - support * surfaceDepthFast(
                     uv + uvTravel * mid, mip, inLayer.w, hasBorderFade, uvMin, uvMax, invUvSize, topAnchor);
-                if (g >= 0.0) { hi = mid; gap = g; } else { lo = mid; previousGap = g; }
+                if (g >= 0.0) { hi = mid; entryGap = g; } else { lo = mid; previousGap = g; }
             }
-            hit.depth = mix(lo, hi, clamp(-previousGap / max(gap - previousGap, 1e-8), 0.0, 1.0));
-            hit.uv += uvTravel * hit.depth;
-            hit.world += ray * hit.depth;
-            hit.pixelOffset = pixels * hit.depth;
-            return hit;
+            float candidate = mix(lo, hi, clamp(-previousGap / max(entryGap - previousGap, 1e-8), 0.0, 1.0));
+            vec2 sampleUv = uv + uvTravel * candidate;
+            if (spomCovered(masked, sampleUv, dx, dy)) {
+                hit.depth = candidate;
+                hit.uv = sampleUv;
+                hit.world += ray * hit.depth;
+                hit.pixelOffset = pixels * hit.depth;
+                return hit;
+            }
+            throughHole = true;
         }
         previous = depth;
         previousGap = gap;
     }
-    hit.visible = inset;
+    hit.visible = inset && !throughHole && spomCovered(masked, uv, dx, dy);
     return hit;
 #endif
 }

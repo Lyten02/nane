@@ -1696,6 +1696,8 @@ void Application::execute_mcp_command(const McpCommand& command) {
         return;
     }
     case McpCommandType::debug_get_state: {
+        const auto hair = renderer_.hair_render_settings();
+        const auto hair_draws = renderer_.hair_draw_stats();
         int window_width = 0;
         int window_height = 0;
         SDL_GetWindowSize(
@@ -1779,6 +1781,9 @@ void Application::execute_mcp_command(const McpCommand& command) {
                       }},
                       {"depth_prepass", to_token(renderer_.depth_prepass())},
                       {"depth_prepass_actual", to_token(renderer_.depth_prepass_actual())},
+                     {"hair", {{"mode", to_token(hair.mode)}, {"fiber_fraction", hair.fiber_fraction},
+                         {"simulated_nodes", hair_draws.simulated_nodes}, {"guides", hair_draws.guides},
+                         {"fibers", hair_draws.fibers}}},
                      {"lod_fade_requested", to_token(renderer_.lod_fade_pattern())},
                      {"lod_fade_actual", to_token(renderer_.lod_fade_actual())},
                      {"lod_fade_seconds_requested", renderer_.lod_fade_seconds()},
@@ -2268,6 +2273,14 @@ void Application::execute_mcp_command(const McpCommand& command) {
                                                      {"diameter_pixels", settings.impostor_diameter_pixels}});
         return;
     }
+    case McpCommandType::render_set_hair:
+        if (!renderer_.set_hair_render_settings(command.hair)) {
+            fail("Requested hair mode unavailable. Check NANE_TRESSFX and NANE_TRESSFX_DETAIL at startup.");
+            return;
+        }
+        succeed("Hair quality set", Json{{"mode", to_token(command.hair.mode)},
+                                        {"fiber_fraction", command.hair.fiber_fraction}});
+        return;
     case McpCommandType::render_set_lod_fade: {
         const float seconds = command.lod_fade_seconds_supplied
             ? command.lod_fade_seconds : renderer_.lod_fade_seconds();

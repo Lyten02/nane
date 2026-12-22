@@ -81,6 +81,21 @@ bool VulkanRenderer::set_runtime_lights(std::span<const RuntimePointLight> light
     return true;
 }
 
+bool VulkanRenderer::set_hair_render_settings(HairRenderSettings settings) noexcept {
+    if (to_token(settings.mode).empty() || !std::isfinite(settings.fiber_fraction) ||
+        settings.fiber_fraction < 0.F || settings.fiber_fraction > 1.F ||
+        (settings.mode != HairMode::mesh && !enable_tressfx_) ||
+        (settings.mode == HairMode::full && !enable_tressfx_detail_)) return false;
+    if (settings == hair_render_settings_) return true;
+    // The regular activation transition refreshes both skinned poses on
+    // the first frame without motion. A density edit retains all history.
+    if ((settings.mode == HairMode::mesh) != (hair_render_settings_.mode == HairMode::mesh))
+        shadow_dirty_ = true;
+    hair_render_settings_ = settings;
+    invalidate_temporal_history();
+    return true;
+}
+
 bool VulkanRenderer::set_lod_fade(LodFadePattern pattern, float seconds) noexcept {
     if ((pattern != LodFadePattern::off && pattern != LodFadePattern::bayer4 &&
          pattern != LodFadePattern::bayer8) || !std::isfinite(seconds) ||

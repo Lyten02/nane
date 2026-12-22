@@ -208,6 +208,9 @@ public:
 #endif
     }
     [[nodiscard]] bool set_lod_fade(LodFadePattern pattern, float seconds) noexcept;
+    [[nodiscard]] HairRenderSettings hair_render_settings() const noexcept { return hair_render_settings_; }
+    [[nodiscard]] bool set_hair_render_settings(HairRenderSettings settings) noexcept;
+    [[nodiscard]] HairDrawStats hair_draw_stats() const noexcept { return hair_draw_stats_; }
     [[nodiscard]] bool set_depth_prepass(
         DepthPrepass mode, bool explicit_override = true) noexcept {
         if (mode != DepthPrepass::off && mode != DepthPrepass::partial &&
@@ -723,6 +726,9 @@ private:
         std::string relative_path{};
         bool detail_aa = false;
         bool skinned_lods = false;
+        TressFxStrands tressfx{};
+        GpuBuffer fiber_index_buffer{};
+        std::uint32_t fiber_first_index = 0;
         std::vector<CookedCollisionBox> occlusion_boxes{};
         GpuBuffer vertex_buffer{};
         GpuBuffer index_buffer{};
@@ -773,6 +779,8 @@ private:
         std::uint8_t lod = 0;
     };
     void push_spom(VkCommandBuffer command, const EditorModelDraw& draw) const;
+    bool record_tressfx_fibers(VkCommandBuffer command, GraphicsPipeline& pipeline,
+                               const EditorModelDraw& draw, VkExtent2D extent, float distance_sq);
     void rebuild_editor_model_draw_orders();
     [[nodiscard]] bool use_fast_outdoor_lighting() const noexcept;
     [[nodiscard]] GraphicsPipeline* model_geometry_pipeline(
@@ -1031,6 +1039,11 @@ private:
     SubsurfaceMode subsurface_mode_ = SubsurfaceMode::off;
     MotionBlurSettings motion_blur_settings_{};
     bool profile_hair_ = false;
+    bool enable_tressfx_ = true;
+    bool enable_tressfx_detail_ = true;
+    HairRenderSettings hair_render_settings_{};
+    HairDrawStats hair_draw_stats_{};
+    bool fixed_tressfx_step_ = false;
     DepthPrepass depth_prepass_ = DepthPrepass::automatic;
     bool vegetation_aa_enabled_ = false;
     bool mesh_drawing_enabled_ = true;
@@ -1216,6 +1229,7 @@ private:
     struct TransparentModelPipelines {
         GraphicsPipeline* models{};
         GraphicsPipeline* spom_models{};
+        GraphicsPipeline* fibers{};
     };
 #if NANE_EDITOR_ENABLED
     struct TransparentDrawOrderEntry {
@@ -1294,6 +1308,7 @@ private:
     std::array<std::uint64_t, 3> point_shadow_revisions_{};
     std::array<std::uint8_t, max_runtime_point_lights> point_shadow_dynamic_{};
     GraphicsPipeline* point_shadow_pipeline_{};
+    GraphicsPipeline* point_cutout_spom_pipeline_{};
     GraphicsPipeline* point_volume_pipeline_{};
     void record_point_shadows(VkCommandBuffer command, FrameContext& frame);
     // Same depth format and light-space grid as the live atlas. Only rigid
@@ -1528,6 +1543,7 @@ private:
         glm::mat4 model;
         Bounds bounds;
         std::uint32_t draw;
+        std::uint32_t source;
         bool moving;
         float impostor_scale;
     };
@@ -1549,6 +1565,12 @@ private:
         std::uint32_t bone_count = 0U;
         std::uint32_t required_vertices = 0U;
         std::uint32_t last_skinned_vertices = 0U;
+        std::uint32_t hair_history_vertices = 0U;
+        float hair_remainder = 0.F;
+        float hair_phase = 0.F;
+        bool hair_active = false;
+        bool hair_reset = true;
+        bool hair_dispatch = false;
         std::optional<Bounds> posed_bounds{};
         bool initialized_prev_pool = false;
         std::uint8_t dirty_pools_remaining = 2U;
@@ -1562,6 +1584,7 @@ private:
     DeviceObject<VkDescriptorPool> skin_descriptor_pool_{};
     DeviceObject<VkPipelineLayout> skin_pipeline_layout_{};
     DeviceObject<VkPipeline> skin_compute_pipeline_{};
+    DeviceObject<VkPipeline> tressfx_pipeline_{};
     DeviceObject<VkPipeline> skin_range_pipeline_{};
     struct SkinRange {
         std::uint32_t group, slot;

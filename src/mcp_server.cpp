@@ -75,6 +75,7 @@ constexpr auto runtime_tool_names = std::to_array<std::string_view>({
     "render.set_vegetation_aa",
     "render.set_mesh_shaders",
     "render.set_depth_prepass",
+    "render.set_hair",
     "render.set_lod_fade",
     "render.set_impostors",
     "render.set_spherical_impostors",
@@ -697,6 +698,16 @@ void append_performance_tools(Json& tools) {
         "or all opaque batches (full). Applies on the next frame.",
         object_schema(Json{{"mode", Json{{"type", "string"},
             {"enum", Json::array({"auto", "off", "partial", "full"})}}}}, Json::array({"mode"})),
+        false, false, true));
+    tools.push_back(tool_definition(
+        "render.set_hair", "Set in-game hair quality",
+        "Switch between baked mesh, TressFX motion and motion with close-up fibers. "
+        "Optional fiber_fraction scales the authored count in full mode. Omitted means 1. "
+        "The view override applies next frame and does not edit the character asset.",
+        object_schema(Json{
+            {"mode", Json{{"type", "string"}, {"enum", Json::array({"mesh", "motion", "full"})}}},
+            {"fiber_fraction", Json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}}},
+            Json::array({"mode"})),
         false, false, true));
     tools.push_back(tool_definition(
         "render.set_lod_fade", "Set model LOD fade",
@@ -5432,6 +5443,27 @@ void append_performance_tools(Json& tools) {
         }
         command.type = McpCommandType::render_set_depth_prepass;
         command.value = static_cast<std::uint32_t>(*prepass);
+        return true;
+    }
+    if (name == "render.set_hair") {
+        const bool supplied = arguments.contains("fiber_fraction");
+        if (!arguments.contains("mode") || !arguments["mode"].is_string() ||
+            arguments.size() != (supplied ? 2U : 1U)) {
+            error = "Expected mode and optional fiber_fraction";
+            return false;
+        }
+        const auto mode = parse_hair_mode(arguments["mode"].get<std::string_view>());
+        if (!mode) {
+            error = "mode must be mesh, motion or full";
+            return false;
+        }
+        if (supplied && (!arguments["fiber_fraction"].is_number() ||
+            !(arguments["fiber_fraction"] >= 0 && arguments["fiber_fraction"] <= 1))) {
+            error = "fiber_fraction must be a number from 0 to 1";
+            return false;
+        }
+        command.type = McpCommandType::render_set_hair;
+        command.hair = {*mode, arguments.value("fiber_fraction", 1.F)};
         return true;
     }
     if (name == "render.set_lod_fade") {

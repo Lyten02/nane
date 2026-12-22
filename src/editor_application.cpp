@@ -4328,6 +4328,7 @@ void EditorApplication::execute_mcp_command(
     case McpCommandType::render_set_shadow_cache:
     case McpCommandType::render_set_tone_mapper:
     case McpCommandType::render_set_depth_prepass:
+    case McpCommandType::render_set_hair:
     case McpCommandType::render_set_lod_fade:
     case McpCommandType::test_set_roof:
     case McpCommandType::render_set_present_mode:

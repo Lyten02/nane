@@ -206,6 +206,14 @@ bool check_world(const nane::GameModuleHostContext& host) {
 }
 ```
 
+#### Character clothing
+
+The optional `add_curtain` and `cloth_vertices` functions support a rectangular grid with a pinned
+top row. Character Studio currently bakes fitted garments into skinned meshes. If a game needs
+cloth dynamics, see `docs/TAILORING_RUNTIME.md` in the `nane-character` repository for the proposed
+per-garment controls, masks and moving attachments. Keep this extension optional so a project
+can animate the same clothing with the physics provider disabled.
+
 ### Extend weather
 
 Start from [Rain](../plugins/rain) and keep its Weather dependency.

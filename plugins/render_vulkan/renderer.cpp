@@ -459,6 +459,8 @@ enum TimestampQuery : std::uint32_t {
     timestamp_motion_blur_end,
     timestamp_hair_begin,
     timestamp_hair_end,
+    timestamp_tressfx_begin,
+    timestamp_tressfx_end,
     timestamp_query_count,
 };
 
@@ -852,6 +854,108 @@ void VulkanRenderer::push_spom(VkCommandBuffer command, const EditorModelDraw& d
     vkCmdPushConstants(command, pipeline_layout_, stages, 80U, sizeof(parameters), parameters.data());
 }
 
+bool VulkanRenderer::record_tressfx_fibers(VkCommandBuffer command, GraphicsPipeline& pipeline,
+    const EditorModelDraw& draw, VkExtent2D extent, float distance_sq) {
+    const auto settings = hair_render_settings_;
+    if (settings.mode != HairMode::full || settings.fiber_fraction <= 0.F) return false;
+    const auto& asset = editor_model_assets_[draw.asset_index];
+    const auto& t = asset.tressfx;
+    const float range = t.guides?std::min(t.distance,t.fiber_distance):t.fiber_distance;
+    if ((!t.fibers && t.attached.empty()) || t.guide_submesh != draw.submesh_index || !(distance_sq < range*range) ||
+        !draw.uses_skinned_pool || draw.instance_count != 1U) return false;
+    const auto index = find_skinned_slot_index(draw.node_id);
+    if (!index) return false;
+    const auto& slot = skinned_node_slots_[*index];
+    if ((t.guides && !slot.hair_dispatch) || slot.asset_index != draw.asset_index ||
+        slot.vertex_offset != static_cast<std::uint32_t>(draw.vertex_offset)) return false;
+    const auto source = gpu_visibility_active_ ? draw.first_instance :
+        lod_visibility_source(visible_indices_[draw.first_instance]);
+    const auto count = t.fiber_count();
+    if (!count && t.attached.empty()) return false;
+    const float opacity = 1.F - glm::smoothstep(.60F,1.F,std::sqrt(distance_sq)/range);
+    struct Parameters {
+        std::uint32_t source, particles, group_size, fibers;
+        float width, height, radius, opacity;
+        std::int32_t first;
+        std::uint32_t ring_stride, salt, attached;
+    };
+    static_assert(sizeof(Parameters)==48U);
+    // Attribute 1 is the indexed vertex. The adjacent positions at 0 and
+    // 2 expose its partner without requiring a storage descriptor or BDA.
+    // A live slot has history space after the last vertex. For an external
+    // model with no prefix omit its first segment at pool address zero.
+    Parameters params{source,t.particles,t.followers+1U,count,
+        float(extent.width),float(extent.height),t.fiber_radius,opacity,0,0U,0U,0U};
+    pipeline.bind(command);
+    const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+        (mesh_shader_mode_ != MeshShaderMode::off ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : 0U);
+    if (asset.fiber_index_buffer.handle()!=VK_NULL_HANDLE)
+        vkCmdBindIndexBuffer(command,asset.fiber_index_buffer.handle(),0U,VK_INDEX_TYPE_UINT32);
+    auto cursor = asset.fiber_first_index;
+    // Round once over the actor. Rounding each strip independently makes
+    // whole layers of one child per strip switch abruptly at 50 percent.
+    // Guide prefixes cover both sides of the face in the Studio sampler.
+    std::uint32_t authored=0, allocated=0;
+    const auto issue = [&](std::uint32_t start, std::uint32_t strips, std::uint32_t trim=0U) {
+        if (!strips) return;
+        params.first = static_cast<std::int32_t>(slot.vertex_offset+start)-1;
+        const auto skip = params.first < 0 ? 6U : 0U;
+        const auto stride = 6U*(params.particles-1U);
+        const auto size = strips*stride;
+        const auto per_strip = params.fibers;
+        auto low = per_strip;
+        std::uint32_t extra = 0;
+        if (settings.fiber_fraction < 1.F) {
+            // The asset's two pair budgets bound the running total.
+            authored += strips*per_strip;
+            const auto next = static_cast<std::uint32_t>(
+                std::lround(authored * static_cast<double>(settings.fiber_fraction)));
+            low = (next-allocated)/strips;
+            extra = (next-allocated)%strips;
+            allocated = next;
+        }
+        const auto batch = [&](std::uint32_t first, std::uint32_t n, std::uint32_t children) {
+            if (!n || !children) return;
+            const auto left = first ? 0U : skip;
+            const auto right = first+n==strips ? trim : 0U;
+            if (n*stride <= left+right) return;
+            params.fibers=children;
+            vkCmdPushConstants(command,pipeline_layout_,stages,80U,sizeof(params),&params);
+            vkCmdDrawIndexed(command,n*stride-left-right,children,cursor+first*stride+left,
+                             draw.vertex_offset-1,0U);
+            const auto omitted = (left==stride ? 1U : 0U)+(right==stride ? 1U : 0U);
+            hair_draw_stats_.fibers += std::uint64_t{n-omitted}*children;
+        };
+        batch(0,extra,low+1U);
+        batch(extra,strips-extra,low);
+        params.fibers=per_strip;
+        cursor += size;
+    };
+    if (t.fibers) issue(t.first_vertex,t.guides);
+    params.group_size = 1U;
+    for (const auto& binding : t.bindings) {
+        for (const auto& band : binding.bands) {
+            if (!band.rows) continue;
+            params.ring_stride = band.stride;
+            params.particles = band.rows;
+            params.salt += 0x9e3779b9U;
+            issue(binding.first_vertex+band.offset,band.strips());
+        }
+    }
+    params.ring_stride = 0U;
+    params.attached = 1U;
+    for (const auto& g : t.attached) {
+        params.particles = g.particles;
+        params.fibers = g.fibers;
+        params.radius = g.radius;
+        params.salt += 0x9e3779b9U;
+        // Facial-only rigs have no history backing the next-position
+        // attribute. Never read one vertex past the end of the slot.
+        issue(g.first_vertex,g.guides,!slot.hair_history_vertices && g.end()==slot.vertex_count?6U:0U);
+    }
+    return true;
+}
+
 bool VulkanRenderer::use_fast_outdoor_lighting() const noexcept {
     return lighting_settings_.dynamic &&
            lighting_uniforms_.options.x > 0.5F &&
@@ -921,6 +1025,13 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     stabilize_shadow_cascades_ = enabled("NANE_STABLE_CASCADES");
     enable_skin_ranges_ = enabled("NANE_SKIN_RANGES");
     enable_spom_visibility_ = enabled("NANE_SPOM_VISIBILITY");
+    enable_tressfx_ = enabled("NANE_TRESSFX");
+    enable_tressfx_detail_ = enable_tressfx_ && enabled("NANE_TRESSFX_DETAIL");
+    hair_render_settings_ = {enable_tressfx_detail_ ? HairMode::full :
+                             enable_tressfx_ ? HairMode::motion : HairMode::mesh, 1.F};
+    hair_draw_stats_ = {};
+    const char* fixed_hair = SDL_getenv("NANE_TRESSFX_FIXED_STEP");
+    fixed_tressfx_step_ = fixed_hair && std::string_view(fixed_hair) == "1";
     const char* hair_profile = SDL_getenv("NANE_PROFILE_HAIR");
     profile_hair_ = hair_profile && std::string_view(hair_profile) == "1";
     surface_shader_directory_ = surface_shader_directory;
@@ -1907,8 +2018,53 @@ struct SkinPushConstants {
     std::uint32_t bone_count = 0U;
     std::uint32_t flags = 0U;
     std::uint32_t morph_offset_words = 0U;
+    std::uint32_t first_vertex = 0U;
 };
-static_assert(sizeof(SkinPushConstants) == 28U);
+static_assert(sizeof(SkinPushConstants) == 32U);
+
+struct TressFxPushConstants {
+    std::uint32_t first, stride, history, guides;
+    std::uint32_t followers, steps, flags, iterations;
+    float damping, stiffness, gravity, wind;
+    float phase, clearance, gravity_x, gravity_z;
+    std::uint32_t bound_first{}, bound_count{}, driver{}, particles{};
+    TransformRows previous_to_current{};
+};
+static_assert(offsetof(TressFxPushConstants, previous_to_current) == 80U);
+static_assert(sizeof(TressFxPushConstants) == 128U);
+
+// Skinning runs in model space. Rebase the last submitted positions into
+// this frame before solving, including frames with no 90 Hz simulation tick.
+// Subtract the world origins before multiplication to retain map precision.
+void tressfx_model_space(TressFxPushConstants& pc,const TransformRows& current,
+                         const TransformRows& prior) {
+    if (current == TransformRows{} && prior == current) return;
+    const auto basis=[](const TransformRows& m) {
+        return glm::transpose(glm::mat3(glm::vec3(m.x),glm::vec3(m.y),glm::vec3(m.z)));
+    };
+    const auto linear=basis(current);
+    const auto det=std::abs(glm::determinant(linear));
+    if (!(det>1.e-8F && std::isfinite(det))) {
+        pc.flags |= 2U;
+        return;
+    }
+    const auto inverse=glm::inverse(linear);
+    const auto gravity=inverse*glm::vec3(0,-pc.gravity,0);
+    const auto strength=glm::length(gravity);
+    if (!std::isfinite(strength) || strength>100.F) {
+        pc.flags |= 2U;
+        return;
+    }
+    pc.gravity=-gravity.y;
+    pc.gravity_x=gravity.x;
+    pc.gravity_z=gravity.z;
+    if (current == prior || (pc.flags & 2U)) return;
+    const auto translation=inverse*glm::vec3(prior.x.w-current.x.w,prior.y.w-current.y.w,prior.z.w-current.z.w);
+    const auto rows=glm::transpose(inverse*basis(prior));
+    pc.previous_to_current={glm::vec4(rows[0],translation.x),glm::vec4(rows[1],translation.y),
+                            glm::vec4(rows[2],translation.z)};
+    pc.flags |= 4U;
+}
 
 [[nodiscard]] VkPipelineVertexInputStateCreateInfo build_aa_editor_model_vertex_input(
     const VkPipelineVertexInputStateCreateInfo& base,
@@ -2143,7 +2299,7 @@ void VulkanRenderer::compact_skinned_node_slots() noexcept {
                 slot.bone_count,
                 skinned_bone_matrices_.data() + bone_cursor);
         }
-        vertex_cursor += slot.vertex_count;
+        vertex_cursor += slot.vertex_count + slot.hair_history_vertices;
         bone_cursor += slot.bone_count;
     }
     skinned_pool_vertex_cursor_ = vertex_cursor;
@@ -2223,8 +2379,8 @@ void VulkanRenderer::set_skinned_model_pose(
             return;
         }
         const std::uint32_t remaining_vertices =
-            skinned_pool_vertex_cursor_ >= slot.vertex_count
-                ? skinned_pool_vertex_cursor_ - slot.vertex_count
+            skinned_pool_vertex_cursor_ >= slot.vertex_count + slot.hair_history_vertices
+                ? skinned_pool_vertex_cursor_ - slot.vertex_count - slot.hair_history_vertices
                 : 0U;
         const std::size_t remaining_bones =
             skinned_bone_matrices_.size() >= slot.bone_count
@@ -2257,7 +2413,12 @@ void VulkanRenderer::set_skinned_model_pose(
     new_slot.bone_count = bone_count;
     new_slot.initialized_prev_pool = false;
     new_slot.dirty_pools_remaining = 2U;
-    skinned_pool_vertex_cursor_ += new_slot.vertex_count;
+    // Keep the rest mesh drawable if the pool has no room for extra state.
+    // Two vertex strides hold nine history words even in the packed format.
+    const auto history = asset.tressfx.history_vertices();
+    if (enable_tressfx_ && history <= max_skinned_pool_vertices_ - skinned_pool_vertex_cursor_ - asset.vertex_count)
+        new_slot.hair_history_vertices = history;
+    skinned_pool_vertex_cursor_ += new_slot.vertex_count + new_slot.hair_history_vertices;
     skinned_node_slots_.push_back(new_slot);
     assign_skinned_slot_index(node_id, skinned_node_slots_.size() - 1U);
     skinned_bone_matrices_.insert(
@@ -2462,7 +2623,7 @@ void VulkanRenderer::create_skinning_resources() {
     const VkPushConstantRange push_range{
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
         .offset = 0U,
-        .size = sizeof(SkinPushConstants),
+        .size = sizeof(TressFxPushConstants),
     };
     const VkPipelineLayoutCreateInfo pipeline_layout_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -2503,6 +2664,15 @@ void VulkanRenderer::create_skinning_resources() {
         VK_OBJECT_TYPE_PIPELINE,
         handle_value(skin_compute_pipeline_.get()),
         "model skinning compute pipeline");
+    if (enable_tressfx_) {
+        const ShaderModule shader = load_shader("tressfx.comp.spv");
+        auto info = compute_info;
+        info.stage.module = shader.get();
+        VK_CHECK(vkCreateComputePipelines(context_->device(), pipeline_cache_, 1U, &info, nullptr,
+            tressfx_pipeline_.put(context_->device(), vkDestroyPipeline)));
+        context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(tressfx_pipeline_.get()),
+            "AMD TressFX guide integration and following strips");
+    }
     if (ranges) {
         skin_ranges_.reserve(max_shadow_draw_groups);
         const ShaderModule shader = load_shader("skin_dispatch.comp.spv");
@@ -2640,7 +2810,9 @@ void VulkanRenderer::prepare_skinning_resources_for_frame(FrameContext& frame) {
             for (std::uint32_t i = 0; i < editor_model_draws_.size(); ++i) {
                 const auto& draw = editor_model_draws_[i];
                 const auto& asset = editor_model_assets_[draw.asset_index];
-                if (!draw.uses_skinned_pool || !asset.skinned_lods) continue;
+                // A guide may be hidden by the index LOD while its follower
+                // is visible. TressFX needs the complete strip rest pose.
+                if (!draw.uses_skinned_pool || !asset.skinned_lods || asset.tressfx.present()) continue;
                 const auto slot = find_skinned_slot_index(draw.node_id);
                 if (!slot || draw.instance_count != 1 || draw.vertex_offset < 0 ||
                     skinned_node_slots_[*slot].vertex_offset != static_cast<std::uint32_t>(draw.vertex_offset)) {
@@ -2692,6 +2864,7 @@ void VulkanRenderer::prepare_skinning_resources_for_frame(FrameContext& frame) {
 }
 
 void VulkanRenderer::destroy_skinning_resources() noexcept {
+    tressfx_pipeline_.reset();
     skin_range_pipeline_.reset();
     skin_compute_pipeline_.reset();
     skin_pipeline_layout_.reset();
@@ -2763,17 +2936,10 @@ void VulkanRenderer::record_model_skinning(
         }
     }
 
-    const auto slot_intersects_active_frustum =
-        [&](const SkinnedNodeSlot& target_slot,
-            const EditorModelAsset& target_asset) noexcept -> bool {
-        if (!frustum_culling_enabled) {
-            return true;
-        }
-        TransformRows transform{};
-        bool has_transform = false;
+    const auto slot_transform = [&](const SkinnedNodeSlot& target_slot, TransformRows& transform) noexcept {
         if (runtime_transforms_.contains(target_slot.node_id)) {
             transform = runtime_transforms_.current(target_slot.node_id);
-            has_transform = true;
+            return true;
         } else if (target_slot.node_id &&
                    target_slot.node_id.index < node_record_heads_.size()) {
             const std::uint32_t record =
@@ -2785,14 +2951,27 @@ void VulkanRenderer::record_model_skinning(
                     instance.model_row_0,
                     instance.model_row_1,
                     instance.model_row_2};
-                has_transform = true;
+                return true;
             }
         }
-        if (!has_transform) {
+        return false;
+    };
+    const auto slot_intersects_active_frustum =
+        [&](const SkinnedNodeSlot& target_slot, const EditorModelAsset& target_asset,
+            bool& simulate_hair) noexcept -> bool {
+        if (!frustum_culling_enabled && !simulate_hair) return true;
+        TransformRows transform{};
+        if (!slot_transform(target_slot,transform)) {
             return true;
         }
         Bounds slot_bounds = transform_bounds(
             target_slot.posed_bounds.value_or(target_asset.bounds), transform.x, transform.y, transform.z);
+        if (simulate_hair) {
+            const auto distance = glm::distance(frame.rendered_camera_position, slot_bounds.center);
+            const auto threshold = target_asset.tressfx.distance * (target_slot.hair_active ? 1.1F : 1.F);
+            simulate_hair = distance < threshold;
+        }
+        if (!frustum_culling_enabled) return true;
         if (!target_slot.posed_bounds) slot_bounds.extent += glm::vec3(1.5F);
         if (camera_frustum->intersects(slot_bounds)) {
             return true;
@@ -2820,7 +2999,8 @@ void VulkanRenderer::record_model_skinning(
             if (!slot) continue;
             auto& required = skinned_node_slots_[*slot].required_vertices;
             const auto& asset = editor_model_assets_[draw.asset_index];
-            if (!asset.skinned_lods || draw.instance_count != 1U || draw.first_instance >= instance_lods_.size()) {
+            if (!asset.skinned_lods || asset.tressfx.present() || draw.instance_count != 1U ||
+                draw.first_instance >= instance_lods_.size()) {
                 required = asset.vertex_count;
                 continue;
             }
@@ -2866,11 +3046,14 @@ void VulkanRenderer::record_model_skinning(
         vkCmdPipelineBarrier2(command_buffer, &dep);
     }
     bool dispatched_any = false;
+    bool dispatch_hair = false;
     VkDescriptorSet bound_asset_set = VK_NULL_HANDLE;
     for (SkinnedNodeSlot& slot : skinned_node_slots_) {
+        slot.hair_dispatch = false;
+        bool simulate_hair = slot.hair_history_vertices != 0U;
         const auto vertices = cpu_lods && slot.required_vertices ? slot.required_vertices : slot.vertex_count;
         const bool expanded = vertices > slot.last_skinned_vertices;
-        if ((!expanded && slot.initialized_prev_pool && slot.dirty_pools_remaining == 0U) ||
+        if ((!simulate_hair && !expanded && slot.initialized_prev_pool && slot.dirty_pools_remaining == 0U) ||
             slot.asset_index >= editor_model_assets_.size() ||
             slot.vertex_count == 0U ||
             slot.bone_count == 0U) {
@@ -2881,11 +3064,23 @@ void VulkanRenderer::record_model_skinning(
             asset.skin_asset_set == VK_NULL_HANDLE) {
             continue;
         }
-        const bool reduced = plan && asset.skinned_lods;
-        if (!reduced && !slot_intersects_active_frustum(slot, asset)) {
+        const bool reduced = plan && asset.skinned_lods && !asset.tressfx.present();
+        simulate_hair = simulate_hair && hair_render_settings_.mode != HairMode::mesh &&
+            !reduced && tressfx_pipeline_.get() != VK_NULL_HANDLE &&
+            slot.hair_history_vertices == asset.tressfx.history_vertices() &&
+            vertices >= asset.tressfx.first_vertex + slot.hair_history_vertices * (asset.tressfx.followers + 1U);
+        if (!reduced && !slot_intersects_active_frustum(slot, asset, simulate_hair)) {
             slot.initialized_prev_pool = false;
             continue;
         }
+        if (slot.hair_active != simulate_hair) {
+            slot.initialized_prev_pool = false;
+            slot.dirty_pools_remaining = 2U;
+            slot.hair_remainder = 0.F;
+            slot.hair_active = simulate_hair;
+        }
+        const bool frozen = !expanded && slot.initialized_prev_pool && slot.dirty_pools_remaining == 0U;
+        if (!simulate_hair && frozen) continue;
         if (!dispatched_any) {
             dispatched_any = true;
             skinning_pool_parity_ = 1U - skinning_pool_parity_;
@@ -2936,16 +3131,23 @@ void VulkanRenderer::record_model_skinning(
         // Newly exposed vertices need both temporal buffers before the first draw.
         const bool write_both = !reduced && (expanded || !slot.initialized_prev_pool);
         slot.last_skinned_vertices = vertices;
+        slot.hair_reset = write_both;
+        slot.hair_dispatch = simulate_hair;
+        dispatch_hair |= simulate_hair;
+        const auto first = frozen ? asset.tressfx.rest_begin() : 0U;
+        const auto count = frozen ? (asset.tressfx.first_vertex - first) +
+            slot.hair_history_vertices * (asset.tressfx.followers + 1U) : vertices;
+        const auto morph_offset=VkDeviceSize(asset.vertex_count)*sizeof(CookedSkinVertex)+asset.tressfx.contact_bytes();
         const SkinPushConstants pc{
-            .vertex_count = vertices,
+            .vertex_count = first + count,
             .words_per_vertex = words_per_vertex,
             .dst_vertex_offset = slot.vertex_offset,
             .bone_offset = slot.bone_offset,
             .bone_count = slot.bone_count,
             .flags = skinning_pool_parity_ | (write_both ? 2U : 0U),
-            .morph_offset_words = asset.skin_vertex_buffer.size() >
-                    static_cast<VkDeviceSize>(asset.vertex_count) * sizeof(CookedSkinVertex)
-                ? asset.vertex_count * 6U : 0U,
+            .morph_offset_words = asset.skin_vertex_buffer.size()>morph_offset ?
+                static_cast<std::uint32_t>(morph_offset/sizeof(std::uint32_t)):0U,
+            .first_vertex = first,
         };
         vkCmdPushConstants(
             command_buffer,
@@ -2962,11 +3164,11 @@ void VulkanRenderer::record_model_skinning(
             slot.initialized_prev_pool = false;
             continue;
         }
-        vkCmdDispatch(command_buffer, (vertices + 63U) / 64U, 1U, 1U);
+        vkCmdDispatch(command_buffer, (count + 63U) / 64U, 1U, 1U);
         if (write_both) {
             slot.initialized_prev_pool = true;
             slot.dirty_pools_remaining = 0U;
-        } else {
+        } else if (slot.dirty_pools_remaining) {
             --slot.dirty_pools_remaining;
         }
     }
@@ -2974,6 +3176,97 @@ void VulkanRenderer::record_model_skinning(
         return;
     }
 
+    if (dispatch_hair) {
+        // Skin writes the rest pose and the first-frame velocity buffer.
+        // Complete those stores before the guide pass reads and edits strips.
+        const VkMemoryBarrier2 ready{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+        const VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1, .pMemoryBarriers = &ready};
+        vkCmdPipelineBarrier2(command_buffer, &dep);
+        frame.tressfx_queries_recorded = profile_hair_ && frame.timestamp_queries != VK_NULL_HANDLE;
+        if (frame.tressfx_queries_recorded)
+            vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                frame.timestamp_queries, timestamp_tressfx_begin);
+        vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, tressfx_pipeline_.get());
+        const auto dt = fixed_tressfx_step_ ? 1.F / 60.F :
+            (std::isfinite(fsr_frame_time_ms_) ? std::max(fsr_frame_time_ms_*.001F, 0.F) : 0.F);
+        bool bindings=false;
+        for (auto& slot : skinned_node_slots_) {
+            if (!slot.hair_dispatch) continue;
+            const auto& asset=editor_model_assets_[slot.asset_index];
+            const auto& t=asset.tressfx;
+            ++hair_draw_stats_.simulated_nodes;
+            hair_draw_stats_.guides += t.guides;
+            const bool reset = slot.hair_reset || dt > .15F;
+            const float ticks = std::min(4.F, (reset ? 0.F : slot.hair_remainder) + dt*90.F);
+            const auto steps = static_cast<std::uint32_t>(ticks);
+            slot.hair_remainder = ticks - float(steps);
+            // Advance on solved ticks, including in Studio scenes without
+            // vegetation. Keep phase bounded over long preview sessions.
+            slot.hair_phase += static_cast<float>(steps) * (2.5F / 90.F);
+            if (slot.hair_phase >= 6.283185307F) slot.hair_phase -= 6.283185307F;
+            TressFxPushConstants pc{
+                slot.vertex_offset + t.first_vertex, words_per_vertex, slot.vertex_offset + slot.vertex_count, t.guides,
+                t.followers, steps, skinning_pool_parity_ | (reset ? 2U : 0U), 4U,
+                t.damping, t.stiffness, t.gravity, t.wind,
+                slot.hair_phase, t.clearance, 0.F, 0.F, 0U, 0U, 0U, t.particles};
+            if (!t.bindings.empty()) pc.flags|=8U;
+            if (!t.contacts.empty()) {
+                if (asset.skin_asset_set!=bound_asset_set) {
+                    vkCmdBindDescriptorSets(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,
+                        skin_pipeline_layout_.get(),0U,1U,&asset.skin_asset_set,0U,nullptr);
+                    bound_asset_set=asset.skin_asset_set;
+                }
+                // The binding pass uses these words for the plait span.
+                // During solving they locate skin vertices and the collider
+                // table between skin weights and optional morphs.
+                pc.bound_first=slot.vertex_offset;
+                pc.driver=asset.vertex_count*(sizeof(CookedSkinVertex)/sizeof(std::uint32_t));
+                pc.flags|=static_cast<std::uint32_t>(t.contacts.size())<<8U;
+            }
+            TransformRows current{};
+            if (slot_transform(slot,current))
+                tressfx_model_space(pc,current,runtime_transforms_.contains(slot.node_id)
+                    ? runtime_transforms_.previous(slot.node_id) : current);
+            vkCmdPushConstants(command_buffer, skin_pipeline_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT,
+                0, sizeof(pc), &pc);
+            const auto width = 64U/t.particles;
+            vkCmdDispatch(command_buffer, (t.guides+width-1U)/width, 1U, 1U);
+            bindings|=!t.bindings.empty();
+        }
+        if (bindings) {
+            // Read only the solved core guides. Destination spans are
+            // disjoint from all guide histories and from each other.
+            vkCmdPipelineBarrier2(command_buffer, &dep);
+            for (const auto& slot:skinned_node_slots_) {
+                if (!slot.hair_dispatch) continue;
+                const auto& t=editor_model_assets_[slot.asset_index].tressfx;
+                for (const auto& b:t.bindings) {
+                    TressFxPushConstants pc{};
+                    pc.first=slot.vertex_offset+t.first_vertex;
+                    pc.stride=words_per_vertex;
+                    pc.history=slot.vertex_offset+slot.vertex_count;
+                    pc.followers=t.followers;
+                    pc.flags=skinning_pool_parity_ | (t.contacts.empty()?0U:8U);
+                    pc.bound_first=slot.vertex_offset+b.first_vertex;
+                    pc.bound_count=b.vertex_count;
+                    pc.driver=b.guide;
+                    pc.particles=t.particles;
+                    vkCmdPushConstants(command_buffer,skin_pipeline_layout_.get(),VK_SHADER_STAGE_COMPUTE_BIT,
+                        0,sizeof(pc),&pc);
+                    vkCmdDispatch(command_buffer,(pc.bound_count+63U)/64U,1U,1U);
+                }
+            }
+        }
+        if (frame.tressfx_queries_recorded)
+            vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                frame.timestamp_queries, timestamp_tressfx_end);
+    }
     const VkMemoryBarrier2 post_skin_barrier{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -3041,16 +3334,25 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     const VkDeviceSize skin_base_bytes = model.is_skinned()
         ? static_cast<VkDeviceSize>(model.skin_vertices.size()) * sizeof(CookedSkinVertex) : 0;
     const VkDeviceSize storage_limit = context_->properties().limits.maxStorageBufferRange;
-    if (skin_base_bytes > storage_limit || prepared.morphs.size() > storage_limit - skin_base_bytes) {
-        error = "Skin and morph data exceed maxStorageBufferRange.";
+    const auto contact_bytes=model.tressfx.contact_bytes();
+    if (skin_base_bytes>storage_limit || contact_bytes>storage_limit-skin_base_bytes ||
+        prepared.morphs.size()>storage_limit-skin_base_bytes-contact_bytes) {
+        error = "Skin, hair contacts and morph data exceed maxStorageBufferRange.";
         return std::nullopt;
     }
-    const VkDeviceSize skin_bytes = skin_base_bytes + prepared.morphs.size();
+    const VkDeviceSize skin_bytes = skin_base_bytes + contact_bytes + prepared.morphs.size();
     if (vertex_bytes + index_bytes > std::numeric_limits<VkDeviceSize>::max() - skin_bytes) {
         error = "Combined model buffer size overflow.";
         return std::nullopt;
     }
-    const VkDeviceSize gpu_bytes = vertex_bytes + index_bytes + skin_bytes;
+    const auto fiber_indices=enable_tressfx_detail_?std::span<const std::uint32_t>(prepared.fiber_indices):
+        std::span<const std::uint32_t>{};
+    const VkDeviceSize fiber_bytes = fiber_indices.size()*sizeof(std::uint32_t);
+    if (vertex_bytes+index_bytes+skin_bytes>std::numeric_limits<VkDeviceSize>::max()-fiber_bytes) {
+        error = "Combined strand buffer size overflow.";
+        return std::nullopt;
+    }
+    const VkDeviceSize gpu_bytes = vertex_bytes + index_bytes + skin_bytes + fiber_bytes;
     if (gpu_bytes > maximum_single_editor_model_gpu_bytes ||
         editor_model_gpu_bytes_ >
             maximum_editor_model_gpu_bytes - gpu_bytes) {
@@ -3100,6 +3402,8 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         !model.impostors.empty() ? model.impostors.back().type :
         model.spherical_impostor ? ImpostorType::spherical : ImpostorType::off);
     gpu_asset.skinned_lods = model.skinned_lods && model.lods.empty();
+    gpu_asset.tressfx = model.tressfx;
+    gpu_asset.fiber_first_index = prepared.fiber_first_index;
     const glm::vec3 dimensions = maximum - minimum;
     const float largest_dimension = std::max(
         dimensions.x, std::max(dimensions.y, dimensions.z));
@@ -3602,12 +3906,15 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             0,
             "editor imported model skin vertex buffer");
         const auto base = std::as_bytes(std::span{model.skin_vertices});
-        if (prepared.morphs.empty()) {
+        if (prepared.morphs.empty() && !contact_bytes) {
             upload_to_device_buffer(gpu_asset.skin_vertex_buffer, base);
         } else {
             std::vector<std::byte> combined(static_cast<std::size_t>(skin_bytes));
             std::memcpy(combined.data(), base.data(), base.size());
-            std::memcpy(combined.data() + base.size(), prepared.morphs.data(), prepared.morphs.size());
+            if (contact_bytes)
+                std::memcpy(combined.data()+base.size(),model.tressfx.contacts.data(),contact_bytes);
+            if (!prepared.morphs.empty())
+                std::memcpy(combined.data()+base.size()+contact_bytes,prepared.morphs.data(),prepared.morphs.size());
             upload_to_device_buffer(gpu_asset.skin_vertex_buffer, combined);
         }
         gpu_asset.skeleton = model.skeleton;
@@ -3617,6 +3924,12 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     upload_to_device_buffer(
         gpu_asset.index_buffer,
         std::as_bytes(std::span{model.indices}));
+    if (fiber_bytes) {
+        gpu_asset.fiber_index_buffer.create(*context_,fiber_bytes,
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,0,"TressFX guide strip indices");
+        upload_to_device_buffer(gpu_asset.fiber_index_buffer,std::as_bytes(std::span(fiber_indices)));
+    }
 
     const auto asset_index =
         static_cast<std::uint32_t>(editor_model_assets_.size());
@@ -6781,7 +7094,9 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
         for (const auto index : shadow_model_draw_order_) {
             const auto& draw = editor_model_draws_[index];
             const auto& mesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
-            if (mesh.material.model == MaterialModel::gpu_grass || mesh.material.model == MaterialModel::strand_hair)
+            if (mesh.material.model == MaterialModel::gpu_grass ||
+                (mesh.material.model == MaterialModel::strand_hair &&
+                 !(draw.tessellation.enabled() && (draw.coverage & material_coverage_alpha_mask_bit))))
                 continue;
             for (auto src = draw.first_instance; src < draw.first_instance + draw.instance_count; ++src) {
                 const auto& instance = editor_scene_instances_[src];
@@ -6796,7 +7111,7 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
                 const auto model = glm::transpose(glm::mat4(rows.x, rows.y, rows.z, glm::vec4(0, 0, 0, 1)));
                 // Every authored node has a transform slot. A rigid draw is
                 // promoted by set_runtime_transform only on actual motion.
-                point_casters_.push_back({model, world, index, !draw.static_caster, scene_metadata_[src].lod.impostor_scale});
+                point_casters_.push_back({model, world, index, src, !draw.static_caster, scene_metadata_[src].lod.impostor_scale});
             }
         }
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -6877,7 +7192,10 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
                     const auto& asset = editor_model_assets_[draw.asset_index];
                     const auto& part = asset.submeshes[draw.submesh_index];
                     const bool card = is_card(part.impostor_type);
-                    auto* desired = card ? point_shadow_pipeline_->card : point_shadow_pipeline_;
+                    const bool relief = !card && draw.tessellation.enabled() &&
+                        (draw.coverage & material_coverage_alpha_mask_bit);
+                    auto* desired = card ? point_shadow_pipeline_->card :
+                        relief ? point_cutout_spom_pipeline_ : point_shadow_pipeline_;
                     if (desired != bound_point) { desired->bind(command); bound_point = desired; }
                     if (card) {
                         const auto& m = caster.model;
@@ -6892,7 +7210,12 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
                                               glm::dot(delta, glm::cross(a, b)), r*tile/std::max(near_depth, 1.e-6F)};
                         vkCmdPushConstants(command,pipeline_layout_,stages,80,sizeof(local),&local);
                     }
-                    const auto mvp = p * caster.model;
+                    if (relief) {
+                        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_,
+                            0, 1, &frame.scene_descriptor_set, 0, nullptr);
+                        push_spom(command, draw);
+                    }
+                    const auto mvp = relief ? p : p * caster.model;
                     vkCmdPushConstants(command, pipeline_layout_, stages, 16, sizeof(mvp), &mvp);
                     const auto coverage = card ? draw.coverage |
                         (static_cast<unsigned>(visibility_settings_.impostor_quality) << 19U) : draw.coverage;
@@ -6905,7 +7228,8 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
                     constexpr VkDeviceSize offset = 0;
                     vkCmdBindVertexBuffers(command, 0, 1, &vertices, &offset);
                     vkCmdBindIndexBuffer(command, asset.index_buffer.handle(), 0, VK_INDEX_TYPE_UINT32);
-                    vkCmdDrawIndexed(command, draw.index_count, 1, draw.first_index, draw.vertex_offset, 0);
+                    vkCmdDrawIndexed(command, draw.index_count, 1, draw.first_index, draw.vertex_offset,
+                                     relief ? caster.source : 0U);
                 }
             }
             point_shadow_dynamic_[i] = moving_faces;
@@ -10273,6 +10597,28 @@ void VulkanRenderer::create_pipeline() {
                 editor_model_vertex_input,
                 transparent_aa_bindings,
                 transparent_aa_attributes);
+        // Indexed knots share both vertex shader invocations at each join.
+        std::array<VkVertexInputAttributeDescription,10> fiber_attributes{};
+        const auto fiber_attribute = [&](unsigned location, unsigned vertex, unsigned attribute) {
+            auto desc = editor_model_vertex_attributes[attribute];
+            desc.location = location;
+            desc.offset += vertex * model_vertex_stride_;
+            fiber_attributes[location] = desc;
+        };
+        for (unsigned i=0; i<3; ++i) {
+            fiber_attribute(i,i,0);
+            fiber_attribute(7+i,i,2);
+        }
+        for (unsigned i=0; i<2; ++i) {
+            fiber_attribute(3+i,i,1);
+            fiber_attribute(5+i,i,3);
+        }
+        const VkPipelineVertexInputStateCreateInfo fiber_input{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &editor_model_vertex_binding,
+            .vertexAttributeDescriptionCount = static_cast<std::uint32_t>(fiber_attributes.size()),
+            .pVertexAttributeDescriptions = fiber_attributes.data()};
         const auto create_transparent =
             [&](const VkGraphicsPipelineCreateInfo& base_info,
                 const char* const fragment_shader,
@@ -10280,9 +10626,12 @@ void VulkanRenderer::create_pipeline() {
                 const bool temporal,
                 const bool subsurface,
                 const bool spom_model,
-                const VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
+                const VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                const bool fibers = false) {
+                const auto vertex = fibers ? (temporal ? "tressfx_aa.vert.spv" : "tressfx.vert.spv")
+                                           : (temporal ? "editor_model_aa.vert.spv" : "editor_model.vert.spv");
                 const auto stages = model_stages_for(
-                    spom_model, temporal, (temporal ? "editor_model_aa.vert.spv" : "editor_model.vert.spv"), std::string(fragment_shader),
+                    spom_model, temporal, vertex, std::string(fragment_shader),
                     &gi_specialization);
                 VkPipelineDepthStencilStateCreateInfo depth = depth_stencil;
                 depth.depthTestEnable = VK_TRUE;
@@ -10353,7 +10702,7 @@ void VulkanRenderer::create_pipeline() {
                 VkGraphicsPipelineCreateInfo info = base_info;
                 info.stageCount = 2U;
                 info.pStages = stages.data();
-                info.pVertexInputState = temporal
+                info.pVertexInputState = fibers ? &fiber_input : temporal
                     ? &transparent_aa_vertex_input
                     : &editor_model_vertex_input;
                 info.pInputAssemblyState = &input_assembly;
@@ -10383,6 +10732,12 @@ void VulkanRenderer::create_pipeline() {
                     target.spom_models = create_transparent(
                         base_info, fragment_shader, spom_name.c_str(),
                         temporal, subsurface, true, samples);
+                    if (enable_tressfx_detail_) {
+                        const std::string name = std::string(debug_prefix) + " TressFX fiber pipeline";
+                        target.fibers = create_transparent(
+                            base_info, fragment_shader, name.c_str(),
+                            temporal, subsurface, false, samples, true);
+                    }
                 }
             };
         VkFormatProperties reveal_features{};
@@ -10531,6 +10886,9 @@ void VulkanRenderer::create_pipeline() {
         model_shadow_info.pVertexInputState = &relief_input;
         model_shadow_info.pStages = relief_stages.data();
         spom_model_shadow_pipeline_ = define_pipeline(model_shadow_info, "SPOM model shadow pipeline");
+        relief_stages[0].module = cached_shader("spom_point.vert.spv");
+        relief_stages[1].module = cached_shader("spom_point.frag.spv");
+        point_cutout_spom_pipeline_ = define_pipeline(model_shadow_info, "Cutout SPOM point light faces");
     }
 #endif
 
@@ -11070,6 +11428,7 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     rain_pipeline_ = nullptr;
     snow_pipeline_ = nullptr;
     point_shadow_pipeline_ = nullptr;
+    point_cutout_spom_pipeline_ = nullptr;
     point_volume_pipeline_ = nullptr;
     fog_pipeline_ = nullptr;
     fog_trace_pipeline_ = nullptr;
@@ -11531,6 +11890,15 @@ void VulkanRenderer::read_gpu_timestamps(
         else if (hair != VK_NOT_READY)
             VK_CHECK(hair);
     }
+    if (frame.tressfx_queries_recorded) {
+        const VkResult hair = vkGetQueryPoolResults(context_->device(), frame.timestamp_queries,
+            timestamp_tressfx_begin, 2U, 2U * sizeof(std::uint64_t), timestamps.data() + timestamp_tressfx_begin,
+            sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (hair == VK_SUCCESS)
+            timings.gpu_tressfx_ms = elapsed(timestamp_tressfx_begin, timestamp_tressfx_end);
+        else if (hair != VK_NOT_READY)
+            VK_CHECK(hair);
+    }
     timings.gpu_geometry_ms =
         elapsed(timestamp_geometry_begin, timestamp_geometry_end);
     timings.gpu_light_culling_ms = 0.0;
@@ -11804,6 +12172,8 @@ void VulkanRenderer::record_commands(
     frame.subsurface_was_enabled = false;
     frame.motion_blur_was_enabled = false;
     frame.hair_queries_recorded = false;
+    frame.tressfx_queries_recorded = false;
+    hair_draw_stats_ = {};
     frame.depth_prepass_was_enabled = active_depth_prepass != DepthPrepass::off;
     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 2, 1,
                             &frame.lighting_descriptor_set, 0, nullptr);
@@ -12807,6 +13177,13 @@ void VulkanRenderer::record_commands(
                                 0U,
                                 false,
                                 transparent_state);
+                            if (!spom_draw && transparent_pipelines->fibers &&
+                                record_tressfx_fibers(command_buffer,*transparent_pipelines->fibers,
+                                                      draw,extent,entry.distance_sq)) {
+                                // The child draw changes indices and reuses the
+                                // SPOM push range. Rebind both on the next draw.
+                                transparent_state = {};
+                            }
                         } else if ((draw.coverage & material_coverage_two_sided_bit) != 0U) {
                             record_model_draw(
                                 draw,

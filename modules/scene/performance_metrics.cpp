@@ -151,6 +151,7 @@ void PerformanceMetrics::record_frame(const FrameTimings& timings) noexcept {
     accumulate(TimingIndex::present, timings.present_ms);
     accumulate(TimingIndex::gpu_frame, timings.gpu_frame_ms);
     accumulate(TimingIndex::gpu_hair_color, timings.gpu_hair_color_ms);
+    accumulate(TimingIndex::gpu_tressfx, timings.gpu_tressfx_ms);
     accumulate(TimingIndex::gpu_geometry, timings.gpu_geometry_ms);
     accumulate(TimingIndex::gpu_light_culling, timings.gpu_light_culling_ms);
     accumulate(TimingIndex::gpu_workload, timings.gpu_workload_ms);
@@ -191,6 +192,7 @@ PerformanceSnapshot PerformanceMetrics::snapshot(const bool include_percentile) 
     result.average.present_ms = average(TimingIndex::present);
     result.average.gpu_frame_ms = average(TimingIndex::gpu_frame);
     result.average.gpu_hair_color_ms = average(TimingIndex::gpu_hair_color);
+    result.average.gpu_tressfx_ms = average(TimingIndex::gpu_tressfx);
     result.average.gpu_geometry_ms = average(TimingIndex::gpu_geometry);
     result.average.gpu_light_culling_ms = average(TimingIndex::gpu_light_culling);
     result.average.gpu_workload_ms = average(TimingIndex::gpu_workload);
@@ -443,6 +445,7 @@ BenchmarkResult make_benchmark_result(
     result.average_queue_submit_ms = snapshot.average.queue_submit_ms;
     result.average_present_ms = snapshot.average.present_ms;
     result.average_gpu_hair_color_ms = snapshot.average.gpu_hair_color_ms;
+    result.average_gpu_tressfx_ms = snapshot.average.gpu_tressfx_ms;
     result.average_gpu_geometry_ms = snapshot.average.gpu_geometry_ms;
     result.average_gpu_light_culling_ms = snapshot.average.gpu_light_culling_ms;
     result.average_gpu_workload_ms = snapshot.average.gpu_workload_ms;
@@ -505,6 +508,7 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     timing("average_queue_submit_ms", result.average_queue_submit_ms);
     timing("average_present_ms", result.average_present_ms);
     timing("average_gpu_hair_color_ms", result.average_gpu_hair_color_ms);
+    timing("average_gpu_tressfx_ms", result.average_gpu_tressfx_ms);
     timing("average_gpu_geometry_ms", result.average_gpu_geometry_ms);
     timing("average_gpu_light_culling_ms", result.average_gpu_light_culling_ms);
     timing("average_gpu_workload_ms", result.average_gpu_workload_ms);

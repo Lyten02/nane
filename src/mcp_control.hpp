@@ -2,6 +2,7 @@
 
 #include "cli_options.hpp"
 #include "cooked_model_asset.hpp"
+#include "hair_rendering.hpp"
 #include "navigation.hpp"
 #include "scene_document.hpp"
 
@@ -42,6 +43,7 @@ enum class McpCommandType : std::uint8_t {
     render_set_vegetation_aa,
     render_set_mesh_shaders,
     render_set_depth_prepass,
+    render_set_hair,
     render_set_lod_fade,
     render_set_impostors,
     render_set_spherical_impostors,
@@ -323,6 +325,7 @@ struct McpCommand {
     float mouse_delta_y = 0.0F;
     float lod_fade_seconds = 0.25F;
     bool lod_fade_seconds_supplied = false;
+    HairRenderSettings hair{};
     std::optional<ImpostorType> impostor_type{};
     std::optional<ImpostorQuality> impostor_quality{};
     std::optional<ImpostorDebug> impostor_debug{};

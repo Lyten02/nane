@@ -139,6 +139,54 @@ void append_card(CookedModelAsset& model, ClusterLodForest& clusters, const Impo
     model.submeshes.push_back(std::move(part));
 }
 
+// Derive the draw stream before sizing either the background upload or the
+// synchronous staging batch. Animation and facial detail share this buffer.
+// The validated model contract bounds every product below.
+void prepare_fiber_indices(PreparedModel& out, const CookedModelAsset& model) {
+    const auto& fx=model.tressfx;
+    if (!fx.fibers && fx.attached.empty()) return;
+    std::size_t count=fx.fibers?std::size_t(fx.guides)*6U*(fx.particles-1U):0U;
+    for (const auto& binding : fx.bindings)
+        for (const auto& band : binding.bands)
+            if (band.rows) count+=std::size_t{band.strips()}*6U*(band.rows-1U);
+    for (const auto& g : fx.attached) count+=std::size_t{g.guides}*6U*(g.particles-1U);
+    std::vector<std::uint32_t> fiber_indices;
+    fiber_indices.reserve(count);
+    const auto strips=[&](std::uint32_t base,std::uint32_t guides,std::uint32_t knots,std::uint32_t group) {
+        for (std::uint32_t guide=0;guide<guides;++guide) {
+            const auto start = base + guide*2U*knots*group;
+            for (std::uint32_t j=1;j<knots;++j) {
+                const auto i = start+2U*(j-1U);
+                fiber_indices.insert(fiber_indices.end(),{i,i+1,i+2,i+2,i+1,i+3});
+            }
+        }
+    };
+    if (fx.fibers) strips(fx.first_vertex,fx.guides,fx.particles,1U+fx.followers);
+    for (const auto& binding : fx.bindings) {
+        for (const auto& band : binding.bands) {
+            for (std::uint32_t col=0;col<band.strips();++col) {
+                auto a=binding.first_vertex+band.offset+2U*col;
+                for (std::uint32_t row=1; row<band.rows; ++row) {
+                    const auto b=a+band.stride;
+                    fiber_indices.insert(fiber_indices.end(),{a,a+1,b,b,a+1,b+1});
+                    a=b;
+                }
+            }
+        }
+    }
+    for (const auto& g:fx.attached) strips(g.first_vertex,g.guides,g.particles,1U);
+    assert(!fiber_indices.empty() && fiber_indices.size()==count);
+    // Reuse a contiguous LOD0 run without uploading a second copy.
+    const auto& part=model.submeshes.at(fx.guide_submesh);
+    const auto indices=std::span(model.indices).subspan(part.first_index,part.index_count);
+    const auto at=std::ranges::find(indices,fiber_indices.front());
+    const auto offset=static_cast<std::size_t>(at-indices.begin());
+    if (count<=indices.size()-offset && part.first_index+offset<=UINT32_MAX-count &&
+        std::equal(fiber_indices.begin(),fiber_indices.end(),at))
+        out.fiber_first_index=static_cast<std::uint32_t>(part.first_index+offset);
+    else out.fiber_indices=std::move(fiber_indices);
+}
+
 [[nodiscard]] bool prepare_model_geometry(PreparedModel &result, CookedModelAsset &out_model, bool clustered) {
     CookedModelLoadOptions options;
     options.maximum_mesh_file_bytes = maximum_prepared_asset_bytes;
@@ -225,7 +273,19 @@ void append_card(CookedModelAsset& model, ClusterLodForest& clusters, const Impo
         return false;
     }
     upload_bytes += result.morphs.size();
-    const std::size_t overhead = (model.skin_vertices.empty() ? 0U : 256U) + 512U;
+    if (model.tressfx.contact_bytes()>max_bytes-upload_bytes) {
+        result.error = "Hair colliders exceed the prepared model upload budget";
+        return false;
+    }
+    upload_bytes+=model.tressfx.contact_bytes();
+    prepare_fiber_indices(result,model);
+    if (result.fiber_indices.size() > (max_bytes - upload_bytes) / sizeof(std::uint32_t)) {
+        result.error = "Hair indices exceed the prepared model upload budget";
+        return false;
+    }
+    upload_bytes += result.fiber_indices.size()*sizeof(std::uint32_t);
+    const std::size_t overhead = (model.skin_vertices.empty() ? 0ULL : 256ULL) +
+                                 (result.fiber_indices.empty() ? 0ULL : 256ULL) + 512ULL;
     if (overhead > max_bytes - upload_bytes) {
         result.error = "Prepared mesh exceeds the 512 MiB upload budget";
         return false;
