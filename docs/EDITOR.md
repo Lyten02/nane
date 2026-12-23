@@ -36,6 +36,7 @@ For a renderer comparison, set one of these environment variables to `0` before 
 | Show or hide scene rendering statistics | F9 toggles FPS, CPU and GPU frame times, triangle and node counts, and render resolution in either view. |
 | Select and frame an object | Click the object or its Hierarchy entry, then press F to frame the active object. Click empty space to clear. |
 | Select a group | Shift-click in Scene View or Hierarchy to add or remove an object. Ctrl-click also works. The last added object is active. |
+| Hide or show an object | In Edit mode, click the eye on the right of its Scene Hierarchy row. This toggles **Visible** in the Inspector and keeps your current selection. Ctrl+Z undoes the change. |
 | Pick a scatter placement | With a layer or preset selected, Alt-click one of its instances in Scene View. |
 | Move, rotate or scale | W, E or R. Choose World or Local space. Hold Ctrl for temporary snapping. |
 | Duplicate | Ctrl+D in Scene View duplicates the selection and its descendants. |

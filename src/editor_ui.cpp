@@ -3,6 +3,7 @@
 #include "drop.hpp"
 #endif
 #include "editor_thumbnails.hpp"
+#include "editor_hierarchy.hpp"
 #include "material_spom_json.hpp"
 #include "editor_agents.hpp"
 
@@ -1747,9 +1748,8 @@ bool EditorUi::agent_selection_valid(const SceneDocument& document) const noexce
     return group_anchor_ != selected_node_ || std::ranges::all_of(additional_selection_,
         [&](SceneNodeId id) { return document.valid(id); });
 }
-void EditorUi::checkpoint_agent_transaction(const SceneDocument& scene) {
-    // Finish the pre-commit portion of a drag on a different object. A
-    // subsequent drag delta must start from the document containing this commit.
+void EditorUi::checkpoint_discrete_edit(const SceneDocument& scene) {
+    // Finish pending continuous edits so undo can revert this action separately.
     for (auto* snapshot : {&inspector_edit_snapshot_, &gizmo_edit_snapshot_}) {
         if (*snapshot) {
             push_undo_snapshot(std::move(**snapshot));
@@ -3594,7 +3594,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
                     row_label = participant_label.data();
                 }
             }
-            const EditorTreeRowResult row_result =
+            const auto row_result = hierarchy_row_input(
                 ui_kit_.hierarchy_row(
                     "Node",
                     node_icon(node.kind),
@@ -3604,7 +3604,22 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
                         hierarchy_filter_[0] == '\0',
                     node.expanded,
                     selected,
-                    node.visible);
+                    node.visible));
+            if (row_result.eye_hovered) {
+                if (play_state_ != EditorPlayState::edit || sequencer_preview_active()) {
+                    ImGui::SetTooltip("Visibility can only be changed in Edit mode outside Sequencer preview.");
+                } else if (const char* owner = agents_ ? agents_->owner(scene, row.id, true) : nullptr) {
+                    ImGui::SetTooltip("Branch reserved by %s", owner);
+                } else {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    if (row_result.visibility_toggled) {
+                        checkpoint_discrete_edit(scene);
+                        node.visible = !node.visible;
+                        scene.mark_content_changed();
+                    }
+                    ImGui::SetTooltip("%s %s", node.visible ? "Hide" : "Show", node.name.c_str());
+                }
+            }
             if (row_result.selected) {
                 pick_node(scene, row.id, ImGui::GetIO().KeyShift || ImGui::GetIO().KeyCtrl);
                 focus_inspector_ = true;
@@ -3612,7 +3627,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
             if (row_result.expansion_toggled) {
                 scene.set_expanded(row.id, !node.expanded);
             }
-            if (ImGui::BeginDragDropSource()) {
+            if (row_result.allow_drag && ImGui::BeginDragDropSource()) {
                 ImGui::SetDragDropPayload(
                     "NANE_SCENE_NODE",
                     &row.id,

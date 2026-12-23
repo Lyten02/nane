@@ -1,9 +1,53 @@
+#include "editor_hierarchy.hpp"
 #include "editor_thumbnails.hpp"
 #include <nane/ui_kit.hpp>
 #include <algorithm>
 #include <cstdio>
 
 namespace {
+bool hierarchy_clicks(const nane::EditorUiKit& kit) {
+    auto& io = ImGui::GetIO();
+    ImVec2 eye{}, label{}, arrow{};
+    bool visible = true;
+    const auto frame = [&](ImVec2 mouse, bool down) {
+        io.AddMousePosEvent(mouse.x, mouse.y);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, down);
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({450, 40});
+        ImGui::SetNextWindowSize({280, 120});
+        ImGui::Begin("Hierarchy input");
+        const auto input = nane::hierarchy_row_input(kit.hierarchy_row(
+            "node", nane::EditorIcon::folder, "Folder", 0, true, true, false, visible));
+        const auto left = ImGui::GetItemRectMin();
+        const float y = left.y + ImGui::GetItemRectSize().y * 0.5F;
+        eye = {ImGui::GetItemRectMax().x - 10.F, y};
+        label = {left.x + 55.F, y};
+        arrow = {left.x + 12.F, y};
+        if (input.visibility_toggled) visible = !visible;
+        ImGui::End();
+        ImGui::Render();
+        return input;
+    };
+
+    frame({}, false);
+    for (const bool expected : {false, true}) {
+        const auto press = frame(eye, true);
+        const auto release = frame(eye, false);
+        if (!press.eye_hovered || press.allow_drag || press.visibility_toggled ||
+            !release.visibility_toggled || release.selected || release.expansion_toggled ||
+            visible != expected) return false;
+    }
+    frame(eye, true);
+    if (frame(label, true).allow_drag || frame(label, false).selected) return false;
+    if (!frame(label, true).allow_drag || frame(eye, false).visibility_toggled) return false;
+    frame(label, true);
+    const auto select = frame(label, false);
+    frame(arrow, true);
+    const auto expand = frame(arrow, false);
+    return select.selected && !select.expansion_toggled && !expand.selected &&
+           expand.expansion_toggled && !select.visibility_toggled && !expand.visibility_toggled;
+}
+
 bool widgets() {
     ImGui::CreateContext();
     auto& io = ImGui::GetIO();
@@ -35,6 +79,7 @@ bool widgets() {
         ImGui::End();
         ImGui::Render();
         valid &= ImGui::GetDrawData()->TotalVtxCount > 0;
+        valid &= hierarchy_clicks(kit);
     }
 #ifdef NANE_UI_KIT_DESKTOP
     kit.use_desktop_style();

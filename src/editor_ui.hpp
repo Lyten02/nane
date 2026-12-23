@@ -273,7 +273,7 @@ public:
     [[nodiscard]] bool agent_edit_in_progress() const noexcept;
     [[nodiscard]] bool agent_scope_busy(const SceneDocument& scene, SceneNodeId root, bool subtree) const;
     [[nodiscard]] bool agent_selection_valid(const SceneDocument& document) const noexcept;
-    void checkpoint_agent_transaction(const SceneDocument& scene);
+    void checkpoint_discrete_edit(const SceneDocument& scene);
     void agent_scene_committed() noexcept {
         name_buffer_node_ = {};
         hierarchy_revision_ = 0;

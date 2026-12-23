@@ -286,7 +286,7 @@ Json EditorAgents::dispatch(const Json& r, SceneDocument& scene, EditorUi& ui) {
         if (action == "create_branch") {
             require(!scene.find_by_uuid(root) && scene.size() < max_scene_nodes, "UUID already exists or scene is full");
             const auto label = name(r);
-            ui.checkpoint_agent_transaction(scene);
+            ui.checkpoint_discrete_edit(scene);
             require(static_cast<bool>(scene.create_node_with_uuid(label, SceneNodeKind::folder, root)),
                     "Cannot create root folder");
             event("created_branch", s.name, root);
@@ -341,7 +341,7 @@ Json EditorAgents::dispatch(const Json& r, SceneDocument& scene, EditorUi& ui) {
     else {
         undo_.emplace(Undo{s.key, ticket, SceneHistoryDelta(scene, candidate), candidate.content_revision(), candidate.structure_revision()});
     }
-    ui.checkpoint_agent_transaction(scene);
+    ui.checkpoint_discrete_edit(scene);
     scene = std::move(candidate);
     ui.agent_scene_committed();
     document_ = scene.instance_id();
