@@ -1,6 +1,7 @@
 #include "vulkan_renderer.hpp"
 #include "coarse_depth_order.hpp"
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -12,6 +13,31 @@
 #include <glm/gtc/bitfield.hpp>
 
 namespace nane {
+namespace {
+using std::exp;
+using std::max;
+using std::min;
+using std::sqrt;
+#include "../../shaders/fog_density.glsl"
+#include "../../shaders/weather_visibility.glsl"
+
+bool snow_hides_footprint(std::uint64_t cells, const Bounds& local, const glm::vec4& x,
+                          const glm::vec4& y, const glm::vec4& z, glm::vec3 camera, float snow) noexcept {
+    const glm::vec3 extent = local.extent * glm::vec3(.125F, 1.F, .125F);
+    while (cells) {
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(cells));
+        cells &= cells - 1;
+        const glm::vec3 offset{2.F * float(bit % 8) - 7.F, 0.F, 2.F * float(bit / 8) - 7.F};
+        const Bounds b = transform_bounds({local.center + extent * offset, extent + .01F}, x, y, z);
+        const auto delta = b.center - camera;
+        const auto gap = glm::max(glm::abs(delta) - b.extent, glm::vec3(0));
+        if (!distantSnowHidden(glm::length(gap), std::abs(delta.y) + b.extent.y,
+                               gap.x * gap.x + gap.z * gap.z, snow)) return false;
+    }
+    return true;
+}
+} // namespace
+
 bool VulkanRenderer::set_snow_tile(SnowTile tile) noexcept {
     const auto previous = snow_surface_.revision();
     if (!snow_surface_.set_tile(tile)) return false;
@@ -402,7 +428,27 @@ ViewFrustum VulkanRenderer::camera_visibility_frustum(const glm::mat4& padded_vp
     return frustum;
 }
 
+bool VulkanRenderer::weather_eligible(const EditorModelDraw& draw, const EditorModelSubmesh& mesh) noexcept {
+    return !draw.uses_skinned_pool && !draw.tessellation.enabled() && !mesh.emissive &&
+           mesh.impostor_sphere.w == 0.F && mesh.material.model == MaterialModel::standard &&
+           (draw.coverage & (material_coverage_transparent_mask | material_grass_wind_bit)) == 0;
+}
+
 void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera, VkExtent2D extent) {
+    WeatherVisibility weather{};
+    if (fog_active()) {
+        const auto& f = displayed_weather_.fog;
+        weather.fog = {f.density, f.base_height, f.height_falloff, f.start_distance};
+        weather.limits = {f.maximum_distance, 1.F - f.maximum_opacity, 0.F, 0.F};
+        if (rain_active() || (lighting_settings_.dynamic && f.sun_scattering > 0.F))
+            weather.limits.w = -1.F;
+    }
+    if (snow_active() && weather.limits.w >= 0.F) {
+        weather.limits.z = snowMinimumExtinction(displayed_weather_.snowfall, displayed_weather_.blizzard);
+        weather.limits.w = lighting_uniforms_.rain_velocity.w;
+    }
+    const bool weather_changed = packet_weather_ != weather;
+    packet_weather_ = weather;
     const auto forward = glm::normalize(glm::vec3(glm::row(vp, 3)));
     // Large discontinuities and long pauses snap instead of fading stale LODs.
     // Normal continuous motion advances in seconds, independent of frame rate.
@@ -425,7 +471,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             reset_lod_history_ = true;
         }
         gpu_visibility_active_ = true;
-        prepare_gpu_scene_packet(vp, camera, extent);
+        prepare_gpu_scene_packet(vp, camera, extent, weather_changed);
         return;
     }
     if (gpu_visibility_active_) {
@@ -447,13 +493,14 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
     // to reuse the packet when that row remains bit-for-bit unchanged.
     const bool depth_order_unchanged = !visibility_settings_.coarse_front_to_back ||
         glm::row(vp, 3) == glm::row(packet_view_projection_, 3);
-    if (!data_changed && !skin_draws_changed && !pose_changed && !lod_fades_active_ && !reset_fade && depth_order_unchanged && !visibility_settings_.frustum &&
+    if (weather == WeatherVisibility{} && !weather_changed && !data_changed && !skin_draws_changed &&
+        !pose_changed && !lod_fades_active_ && !reset_fade && depth_order_unchanged && !visibility_settings_.frustum &&
         (!visibility_settings_.occlusion ||
          scene_metadata_.size() < visibility_settings_.occlusion_threshold) &&
         (!visibility_settings_.lod || (editor_model_draws_.empty() && !editor_terrain_visible_))) {
         return;
     }
-    if (!data_changed && !skin_draws_changed && !pose_changed && !lod_fades_active_ && !reset_fade && extent.width == packet_extent_.width &&
+    if (!weather_changed && !data_changed && !skin_draws_changed && !pose_changed && !lod_fades_active_ && !reset_fade && extent.width == packet_extent_.width &&
         extent.height == packet_extent_.height && vp == packet_view_projection_) {
         return;
     }
@@ -550,6 +597,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
     }
     const bool test_occlusion = use_occlusion && occlusion.has_coverage();
     visibility_statistics_ = {};
+    weather_rejected_ = 0;
     visibility_statistics_.impostor_atlas_bytes = impostor_atlas_bytes_;
     visibility_statistics_.submitted = count;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -607,12 +655,31 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
     for (const auto &draw : editor_model_draws_) {
         const auto &asset = editor_model_assets_[draw.asset_index];
         const auto &submesh = asset.submeshes[draw.submesh_index];
+        const bool check_weather = weather != WeatherVisibility{} && weather_eligible(draw, submesh);
         for (auto i = draw.first_instance; i < draw.first_instance + draw.instance_count; ++i) {
             const auto &instance = editor_scene_instances_[i];
             const float scale = lod_transform_scale(instance.model_row_0,
                 instance.model_row_1, instance.model_row_2);
             const auto &b = world_bounds_[i];
             const auto& policy = scene_metadata_[i].lod;
+            float weather_scale = 1.F;
+            if (check_weather && instance_visibility_[i]) {
+                const glm::vec3 delta = b.center - camera;
+                const glm::vec3 gap = glm::max(glm::abs(delta) - b.extent, glm::vec3(0));
+                const auto& f = weather.fog;
+                const auto& w = weather.limits;
+                weather_scale = weatherLodScale(glm::length(gap), std::abs(delta.y) + b.extent.y,
+                    gap.x * gap.x + gap.z * gap.z, camera.y, f.x, f.y, f.z, f.w, w.x, w.y, w.z, w.w);
+                if (weather_scale < 0.F ||
+                    (snowCanHideDistance(w.z) && w.w >= 0.F && submesh.weather_cells != ~std::uint64_t{} &&
+                     snow_hides_footprint(submesh.weather_cells, scene_metadata_[i].local_bounds,
+                        instance.model_row_0, instance.model_row_1, instance.model_row_2, camera, w.z))) {
+                    instance_visibility_[i] = 0;
+                    ++visibility_statistics_.occlusion_rejected;
+                    ++weather_rejected_;
+                    weather_scale = 1.F;
+                }
+            }
             if (instance_visibility_[i] && submesh.impostor_sphere.w != 0.F) {
                 const glm::vec4 p(glm::vec3(submesh.impostor_sphere), 1.F);
                 const glm::vec3 anchor(glm::dot(instance.model_row_0, p), glm::dot(instance.model_row_1, p),
@@ -650,22 +717,32 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             } else {
                 lod_view = lod_projection(b, vp, {extent.width, extent.height});
             }
-            const unsigned lod =
-                (visibility_settings_.lod && (!draw.uses_skinned_pool || asset.skinned_lods))
-                    ? select_lod(std::span{submesh.lod_error}.first(policy.max_level + 1U),
-                                 scale * policy.effective_detail(), lod_view.nearest_depth, lod_view.pixels,
-                                 instance_lods_[i], visibility_settings_.lod_pixel_error)
-                    : 0;
+            const auto choose_lod = [&](float multiplier) {
+                return select_lod(std::span{submesh.lod_error}.first(policy.max_level + 1U),
+                    scale * policy.effective_detail(), lod_view.nearest_depth, lod_view.pixels,
+                    instance_lods_[i], visibility_settings_.lod_pixel_error * multiplier);
+            };
+            // Keep nominal hysteresis independent of the temporary fog
+            // budget so a stationary camera recovers the same clear LOD.
+            const unsigned nominal = visibility_settings_.lod && (!draw.uses_skinned_pool || asset.skinned_lods)
+                ? choose_lod(1.F) : 0;
+            unsigned lod = nominal;
+            if (weather_scale > 1.F && visibility_settings_.lod && submesh.lod_count[nominal]) {
+                const unsigned reduced = choose_lod(weather_scale);
+                if (submesh.lod_count[reduced]) lod = reduced;
+            }
             // Finite error also represents intentional removal in authored LODs.
             const auto usable = std::isfinite(submesh.lod_error[lod]) ? lod : 0;
-            lod_changed |= instance_lods_[i] != usable;
-            instance_lods_[i] = static_cast<std::uint8_t>(usable);
+            auto &fade = instance_lod_fades_[i];
+            lod_changed |= fade.current != usable;
+            instance_lods_[i] = static_cast<std::uint8_t>(nominal);
             if (fade_enabled) {
-                auto &fade = instance_lod_fades_[i];
                 advance_lod_fade(fade, usable, fsr_frame_time_ms_ * 0.001F,
                                  lod_fade_seconds_, true,
                                  reset_fade || instance_visibility_[i] == 0);
                 lod_fades_active_ |= fade.previous != fade.current && fade.progress < 1.0F;
+            } else {
+                fade.current = usable;
             }
         }
         for (unsigned lod = 0; lod < model_lod_count; ++lod) {
@@ -680,7 +757,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
                 const auto &fade = instance_lod_fades_[i];
                 const bool blending_impostor = instance_visibility_[i] > 1U;
                 const bool transitioning = !blending_impostor && fade_enabled && fade.previous != fade.current && fade.progress < 1.0F;
-                const auto current_lod = fade_enabled ? fade.current : instance_lods_[i];
+                const auto current_lod = fade.current;
                 if (instance_visibility_[i] && (current_lod == lod ||
                     (transitioning && fade.previous == lod))) {
                     std::optional<std::uint32_t> token{i};

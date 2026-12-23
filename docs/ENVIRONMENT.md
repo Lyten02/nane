@@ -54,6 +54,8 @@ Each level retains its own geometry and directional probes. The renderer shares 
 
 In **Renderer → Atmospheric fog**, set **Fog start distance** closer than the objects casting the shafts and increase **Sun scattering**. The light follows the shadow maps of the active directional light. **Sun directionality** (`sun_directionality`, integer 0–90) sets the Henyey–Greenstein asymmetry in percent. At zero, light scatters equally in every direction. Higher values concentrate light toward the sun and keep off-axis views clear. The default is 62. **Filter light shafts** (`filter_light_shafts`, off by default) blends nearby low-resolution traces at similar depths, trading some sharpness in thin beams for less grain and fewer full-resolution shadow lookups. Use `--fog-sun-directionality` and `--fog-filter-shafts on|off` for launch overrides. The extinction controls are `density`, `height_falloff`, `base_height`, `start_distance`, `maximum_distance` and `maximum_opacity`.
 
+Blowing snow uses local wind, streaks and shelter intersections in the first 180 m. In a blizzard a second, distance-dependent layer carries the haze to the horizon. It fades on steep rays and in light snowfall. The renderer smooths abrupt changes to snow or fog over 0.35 s of presentation time. Distant surfaces rejoin the camera draw list before they can show through. A bounded fog opacity can still leave distant objects visible. Directional fog shafts and rain can require scene depth and prevent rejection. See [Weather visibility](GEOMETRY_LOD.md#weather-visibility).
+
 Use fixed exposure for repeatable screenshots. Emissive materials accept linear HDR RGB factors and an optional sRGB texture. [Emission and scene exposure](MATERIAL_EMISSION.md)
 
 ## Anti-aliasing and motion blur

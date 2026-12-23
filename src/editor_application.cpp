@@ -1928,6 +1928,7 @@ void EditorApplication::execute_mcp_command(
                 {"geometry_lod", renderer_.cluster_lod_enabled() ? "cluster" : "mesh"},
                 {"assets_pending", renderer_.assets_pending()},
                 {"triangles", renderer_.triangle_count()},
+                {"weather_rejected", renderer_.weather_rejected()},
                 {"window_title", SDL_GetWindowTitle(window_.get())},
                 {"cluster_groups", renderer_.visibility_statistics().cluster_groups},
                 {"mesh_shaders", to_token(renderer_.mesh_shader_stats().mode)},

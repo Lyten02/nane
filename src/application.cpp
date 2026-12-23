@@ -997,6 +997,7 @@ void Application::service_assets() {
 }
 
 void Application::main_loop(FramePlugins& plugins) {
+    auto previous_fog = scene_.fog;
     using Clock = std::chrono::steady_clock;
     FrameTimings pending_timings{};
     Clock::time_point pending_begin{};
@@ -1104,6 +1105,11 @@ void Application::main_loop(FramePlugins& plugins) {
             FrameTimings timings{};
             const glm::mat4 view = camera_.view_matrix();
             renderer_.set_weather(scene_.weather);
+            if (scene_.fog != previous_fog) {
+                if (!renderer_.set_fog_settings(resolve_scene_fog(options_, scene_.fog)))
+                    fatal("Invalid runtime fog settings or unsupported sampled depth/HDR blending");
+                previous_fog = scene_.fog;
+            }
             renderer_.update_baked_probe_volume(scene_);
             renderer_.update_rain_shelters(scene_, camera_.position());
             ImDrawData* overlay{};
@@ -1868,6 +1874,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
                           {"submitted", renderer_.visibility_statistics().submitted},
                           {"visible", renderer_.visibility_statistics().visible},
                           {"frustum_rejected", renderer_.visibility_statistics().frustum_rejected},
+                          {"weather_rejected", renderer_.weather_rejected()},
                           {"occlusion_rejected",
                            renderer_.visibility_statistics().occlusion_rejected},
                           {"triangles", renderer_.visibility_statistics().triangles},

@@ -1,4 +1,4 @@
-param([switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly)
+param([switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly)
 $ErrorActionPreference = "Stop"
 
 $rendererRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -37,7 +37,7 @@ $spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
-if (!$SpomOnly -and !$ModelOnly) {
+if (!$SpomOnly -and !$ModelOnly -and !$WeatherOnly) {
     $dxc = Resolve-VulkanTool "dxc.exe"
     $tressfx = Join-Path $outputRoot 'tressfx.comp.spv'
     # DXC's Vulkan 1.2 target emits SPIR-V 1.5 as required by the engine.
@@ -58,6 +58,8 @@ function Compile-Shader {
 
     if ($TressFxOnly -and $Source -notin @('model_skinning.comp','tressfx.vert')) { return }
     if ($SpomOnly -and $Output -notlike '*spom*') { return }
+    if ($WeatherOnly -and $Source -notin @('clouds.frag','fog.frag','scene_visibility.comp',
+            'cloud_density_bake.comp','cloud_shadow_bake.comp','snowfall.vert','snowfall.frag','rain.vert','rain.frag')) { return }
     if ($ModelOnly -and $Source -notlike 'editor_model*.frag' -and $Source -notin @('editor_model.vert','editor_model_aa.vert')) { return }
     # Inline the spectral evaluation so height-only breaker searches can omit the analytic normal.
     if ($Source -eq 'ocean.frag') { $ExtraArguments += '-Os' }

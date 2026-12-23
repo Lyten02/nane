@@ -316,6 +316,8 @@ public:
     [[nodiscard]] bool coarse_depth_order_active() const noexcept;
     [[nodiscard]] unsigned terrain_lod() const noexcept;
     [[nodiscard]] const VisibilityStatistics &visibility_statistics() const noexcept;
+    // Subset of occlusion_rejected hidden by atmospheric fog or blowing snow.
+    [[nodiscard]] std::uint32_t weather_rejected() const noexcept;
     [[nodiscard]] bool apply_editor_material(
         std::string_view material_relative_path,
         PbrMaterial material,

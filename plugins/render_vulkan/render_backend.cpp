@@ -739,6 +739,10 @@ const VisibilityStatistics &Renderer::visibility_statistics() const noexcept {
     return state_->renderer.visibility_statistics();
 }
 
+std::uint32_t Renderer::weather_rejected() const noexcept {
+    return state_->renderer.weather_rejected();
+}
+
 bool Renderer::apply_editor_material(
         std::string_view material_relative_path,
         PbrMaterial material,

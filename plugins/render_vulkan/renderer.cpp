@@ -2,6 +2,7 @@
 #include "job_system.hpp"
 #include "water_acoustics.hpp"
 #include "vulkan_renderer.hpp"
+#include "weather_footprint.hpp"
 #include "gpu_grass.hpp"
 #include "ocean_shader.hpp"
 #include "surface_shader.hpp"
@@ -3744,6 +3745,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             }
         }
         std::optional<Bounds> geometry_bounds;
+        std::uint64_t weather_cells = ~std::uint64_t{};
         std::vector<JointBounds> joint_bounds;
         if (!model.vegetation && material.model != MaterialModel::gpu_grass && !tessellation.enabled() &&
             !(coverage & material_grass_wind_bit)) {
@@ -3770,6 +3772,32 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 }
             }
             if (part.lo.x <= part.hi.x) geometry_bounds = part.bounds();
+            // A mountain range can surround an empty valley. Build a sparse
+            // footprint once, without splitting the mesh or adding draws.
+            if (geometry_bounds && !model.is_skinned() && !shell &&
+                std::max(geometry_bounds->extent.x, geometry_bounds->extent.z) > 64.F) {
+                const auto& b = *geometry_bounds;
+                const glm::vec2 origin{b.center.x, b.center.z};
+                const glm::vec2 scale = 4.F / glm::vec2(b.extent.x, b.extent.z);
+                const auto cell = [&](std::uint32_t index) {
+                    const auto& p = model.vertices[index].position;
+                    return (glm::vec2(p[0], p[2]) - origin) * scale + 4.F;
+                };
+                std::uint64_t occupied = 0;
+                for (std::size_t lod = 0; lod < model_lod_count && occupied != ~std::uint64_t{}; ++lod) {
+                    if (lod && source.lod_first[lod] == source.lod_first[lod - 1] &&
+                        source.lod_count[lod] == source.lod_count[lod - 1]) continue;
+                    const auto indices = std::span{model.indices}.subspan(source.lod_first[lod], source.lod_count[lod]);
+                    for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+                        const auto a = cell(indices[i]), v = cell(indices[i + 1]), c = cell(indices[i + 2]);
+                        const auto lower = glm::min(a, glm::min(v, c));
+                        const auto upper = glm::max(a, glm::max(v, c));
+                        occupied |= weather_triangle_cells(lower.x, lower.y, upper.x, upper.y);
+                        if (occupied == ~std::uint64_t{}) break;
+                    }
+                }
+                if (occupied) weather_cells = occupied;
+            }
             for (std::size_t j = 0; j < influences.size(); ++j)
                 if (influences[j].lo.x <= influences[j].hi.x)
                     joint_bounds.push_back({static_cast<std::uint32_t>(j), influences[j].bounds()});
@@ -3780,6 +3808,10 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         }
         gpu_asset.submeshes.push_back(EditorModelSubmesh{
             .coverage = coverage,
+            .emissive = source.material_index < model.materials.size() &&
+                (model.materials[source.material_index].emissive_texture.has_value() ||
+                 glm::vec3(model.materials[source.material_index].emissive_factor) != glm::vec3(0)),
+            .weather_cells = weather_cells,
             .material_relative_path = std::move(material_relative_path),
             .material = sanitize_pbr_material(material),
             .material_descriptor_set = material_descriptor,
@@ -4766,6 +4798,7 @@ bool VulkanRenderer::apply_editor_material(
                         displacement_bound(submesh.tessellation));
                 if (tessellation.enabled()) {
                     submesh.geometry_bounds.reset();
+                    submesh.weather_cells = ~std::uint64_t{};
                     submesh.joint_bounds.clear();
                 }
                 if (!asset.occlusion_boxes.empty() && (tessellation.enabled() ||
@@ -8673,6 +8706,16 @@ void VulkanRenderer::update_frame_uniform(
     unjittered_projection[1][1] *= -1.0F;
     const glm::mat4 unjittered_view_projection =
         unjittered_projection * view_matrix;
+    // Visibility and the depth effects must see exactly the same weather tick.
+    const double previous_water_time = weather_.water_clock();
+    if (!lighting_paused_) {
+        const double dt = std::max(0.0, static_cast<double>(fsr_frame_time_ms_) * 0.001);
+        if (lighting_settings_.dynamic && lighting_settings_.cycle)
+            lighting_settings_.hour = weather_.advance_hour(lighting_settings_.hour, dt, lighting_settings_.day_seconds);
+        weather_.advance(dt);
+    }
+    displayed_weather_.advance(fog_settings_, weather_.snowfall(), weather_.snow().blizzard,
+                               fsr_frame_time_ms_ * .001F);
 #if NANE_EDITOR_ENABLED
     if (authored_scene_enabled_ && mode_ != RunMode::instancing) {
         const auto rotation = glm::transpose(glm::mat3(view_matrix));
@@ -8696,7 +8739,6 @@ void VulkanRenderer::update_frame_uniform(
         invalidate_temporal_history();
     }
     gpu_grass_wind_seconds_ = wind;
-    const double previous_water_time = weather_.water_clock();
 #if NANE_EDITOR_ENABLED
     if (authored_scene_enabled_ && !sky_occluder_tree_.empty()) {
         const auto eye = -(glm::transpose(glm::mat3(view_matrix)) * glm::vec3(view_matrix[3]));
@@ -14213,10 +14255,11 @@ void VulkanRenderer::record_commands(
         if (scene_effects_active) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, VK_NULL_HANDLE, {}, false, 3, 1, true);
         }
-        const VkExtent2D weather_extent{(current_render_extent_.width + 1U) / 2U,
-                                        (current_render_extent_.height + 1U) / 2U};
-        const bool can_filter_weather = weather_extent.width >= 2U && weather_extent.height >= 2U;
         if (clouds_active()) {
+            const unsigned divisor = lighting_uniforms_.cloud_storm.w > 0.F ? 4U : 2U;
+            const VkExtent2D weather_extent{(current_render_extent_.width + divisor - 1U) / divisor,
+                                            (current_render_extent_.height + divisor - 1U) / divisor};
+            const bool can_filter_weather = weather_extent.width >= 2U && weather_extent.height >= 2U;
             const auto& layer = lighting_uniforms_.cloud_variation;
             const float eye_y = frame.rendered_camera_position.y;
             const bool distant = can_filter_weather && (eye_y < layer.z || eye_y > layer.w);
@@ -14227,20 +14270,20 @@ void VulkanRenderer::record_commands(
                 distant ? cloud_resolve_pipeline_ : cloud_pipeline_, {}, false, 3, 1, true);
         }
         if (fog_active()) {
-            const auto& [red, green, blue] = fog_settings_.color;
+            const auto& fog = displayed_weather_.fog;
+            const auto& [red, green, blue] = fog.color;
             const glm::vec3 illumination = fog_illumination(lighting_uniforms_);
-            const float g = static_cast<float>(fog_settings_.sun_directionality) / 100.0F;
+            const float g = static_cast<float>(fog.sun_directionality) / 100.0F;
             const FogPushConstants push{
-                .color_density = glm::vec4(glm::vec3(red, green, blue) * illumination, fog_settings_.density),
+                .color_density = glm::vec4(glm::vec3(red, green, blue) * illumination, fog.density),
                 .height_distance = glm::vec4(
-                    fog_settings_.base_height, fog_settings_.height_falloff,
-                    fog_settings_.start_distance, fog_settings_.maximum_distance),
+                    fog.base_height, fog.height_falloff, fog.start_distance, fog.maximum_distance),
                 .viewport_opacity = glm::vec4(
                     1.0F / static_cast<float>(current_render_extent_.width),
-                    1.0F / static_cast<float>(current_render_extent_.height), fog_settings_.maximum_opacity,
-                    lighting_settings_.dynamic ? fog_settings_.sun_scattering : 0.0F),
+                    1.0F / static_cast<float>(current_render_extent_.height), fog.maximum_opacity,
+                    lighting_settings_.dynamic ? fog.sun_scattering : 0.0F),
                 .sun_phase = glm::vec4(1.0F - g * g, 1.0F + g * g, 2.0F * g,
-                    fog_settings_.filter_light_shafts ? 1.0F : 0.0F),
+                    fog.filter_light_shafts ? 1.0F : 0.0F),
             };
             const auto constants = std::as_bytes(std::span{&push, 1U});
             const VkExtent2D shadow_extent{(current_render_extent_.width + 3U) / 4U,
@@ -14258,7 +14301,7 @@ void VulkanRenderer::record_commands(
                 point_volume_pipeline_, {}, false, 6, volume_count, true);
         }
         if (snow_active()) {
-            const auto flakes = static_cast<std::uint32_t>(52'000.0F * weather_.snowfall());
+            const auto flakes = static_cast<std::uint32_t>(52'000.0F * displayed_weather_.snowfall);
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 3, flakes + 1, true);
         }
         if (rain_active()) {
@@ -15141,9 +15184,12 @@ bool VulkanRenderer::set_subsurface_mode(const SubsurfaceMode mode) noexcept {
 bool VulkanRenderer::set_fog_settings(const FogSettings& settings) noexcept {
     if (!valid_fog_settings(settings) || (settings.enabled && !fog_supported_)) return false;
     if (settings == fog_settings_) return true;
+    // Interpolating density every tick must not restart exposure adaptation.
+    if (settings.enabled != fog_settings_.enabled) {
+        invalidate_temporal_history();
+        exposure_reset_pending_ = true;
+    }
     fog_settings_ = settings;
-    invalidate_temporal_history();
-    exposure_reset_pending_ = true;
     return true;
 }
 

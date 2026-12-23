@@ -4,8 +4,10 @@
 #define LIGHTING_BINDING 19
 #define CLOUD_NOISE_BINDING 20
 #define CLOUD_VIEW
+#define NANE_SNOWFALL
 #include "lighting_common.glsl"
 #include "cloud_density.glsl"
+#include "snow_distance.glsl"
 
 layout(location=0) out vec4 outColor;
 layout(set=0, binding=18) uniform sampler2D sceneDepth;
@@ -142,6 +144,17 @@ void main() {
     vec3 ray = normalize(toSurface);
     const float skyLimit = 150000.0;
     float limit = depth <= 0.0 ? skyLimit : length(toSurface) / max(world.w, 1e-8);
+    // The snow pass fully replaces these rays. Flag skipped low-resolution
+    // samples as unavailable so they cannot bleed into a visible neighbor.
+    float snow = snowMinimumExtinction(lighting.snowfall.x, lighting.snowfall.y);
+    if (distantSnowHidden(limit, abs(ray.y), dot(ray.xz,ray.xz), snow)) {
+#ifdef NANE_CLOUD_TRACE
+        outColor = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+#else
+        discard;
+#endif
+    }
 #ifdef NANE_CLOUD_TRACE
     vec2 interval = cloudInterval(frame.cameraPosition.xyz, ray, skyLimit);
     if (interval.y <= interval.x) outColor = vec4(0.0);
@@ -155,7 +168,8 @@ void main() {
     // neighbors at native resolution to keep foreground geometry out of the filter.
     if (depth <= 0.0 || (limit <= skyLimit && limit >= cloudInterval(frame.cameraPosition.xyz, ray, skyLimit).y)) {
         vec2 weight;
-        vec2 lookup = weatherGatherUv(screenUv, textureSize(cloudBuffer, 0), 0.5, weight);
+        float scale = lighting.cloudStorm.w > 0.0 ? 0.25 : 0.5;
+        vec2 lookup = weatherGatherUv(screenUv, textureSize(cloudBuffer, 0), scale, weight);
         vec4 opacity = textureGather(cloudBuffer, lookup, 3);
         if (all(greaterThanEqual(opacity, vec4(0.0)))) {
             outColor = vec4(weatherBilinear(textureGather(cloudBuffer, lookup, 0), weight),

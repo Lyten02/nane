@@ -729,9 +729,10 @@ void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 
     rain_sheltered_ = false;
     if ((!(weather_.channels().rain && scene.weather.rain.enabled) &&
          !(weather_.channels().snow && scene.weather.snow.enabled) && !scene.snow_cover.enabled &&
-         weather_.snowfall() == 0 && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
+         !snow_active() && weather_.snowfall() == 0 && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
         scene.colliders().owners().empty()) {
         u.rain_motion.w = 0;
+        u.rain_velocity.w = 0;
         shelter_refresh_ = 0;
         return;
     }
@@ -742,6 +743,7 @@ void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 
         shelter_origin_ = camera;
         shelter_scene_ = scene.instance_id();
         std::array<float, 8> distances;
+        std::array<float, 8> shelter_widths{};
         distances.fill(std::numeric_limits<float>::max());
         std::size_t count = 0;
         for (auto id : scene.colliders().owners()) {
@@ -768,9 +770,23 @@ void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 
             distances[slot] = score;
             const auto rows = glm::transpose(glm::inverse(unit_box));
             u.rain_shelters[slot] = {rows[0], rows[1], rows[2]};
+            // snowTrim feathers each upright slab by at most 0.6 m in
+            // world space. Enclose its expanded footprint in an XZ box.
+            // A tilted roof needs a projected hull, so assume full shelter.
+            if (rows[0].y == 0.F && rows[2].y == 0.F) {
+                const auto expanded = [&](int axis) {
+                    return glm::abs(glm::vec2(unit_box[axis].x, unit_box[axis].z)) *
+                        (1.F + .6F * glm::length(glm::vec3(rows[axis])));
+                };
+                shelter_widths[slot] = 2.F * glm::length(expanded(0) + expanded(2));
+            } else {
+                shelter_widths[slot] = 180.F;
+            }
             count = std::min(count + 1, distances.size());
         }
         u.rain_motion.w = static_cast<float>(count);
+        u.rain_velocity.w = 0;
+        for (float width : shelter_widths) u.rain_velocity.w += width;
     }
     for (std::size_t i = 0; i < static_cast<std::size_t>(u.rain_motion.w); ++i) {
         const auto& r = u.rain_shelters[i];
@@ -814,9 +830,6 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     lighting_statistics_.processed_triangles = 0;
     lighting_statistics_.oldest_geometry_ms = 0;
     const double dt = std::max(0.0, static_cast<double>(fsr_frame_time_ms_) * 0.001);
-    if (!lighting_paused_ && lighting_settings_.dynamic && lighting_settings_.cycle)
-        lighting_settings_.hour = weather_.advance_hour(lighting_settings_.hour, dt, lighting_settings_.day_seconds);
-    if (!lighting_paused_) weather_.advance(dt);
     const auto& clouds = weather_.clouds();
     const auto& storm = weather_.storm();
     const float heading = glm::radians(clouds.wind_direction);
@@ -826,12 +839,13 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
               weather_.rain().splashes, static_cast<float>(weather_.rain_clock())};
     u.rain_motion = {static_cast<float>(weather_.rain_x()), static_cast<float>(weather_.rain_fall()),
                      static_cast<float>(weather_.rain_z()), u.rain_motion.w};
-    u.rain_velocity = {std::cos(heading)*drift, -weather_.rain().fall_speed, std::sin(heading)*drift, 0};
+    u.rain_velocity = {std::cos(heading)*drift, -weather_.rain().fall_speed,
+                       std::sin(heading)*drift, u.rain_velocity.w};
     const auto& snow_offset = weather_.snow_offset();
     u.snow_motion = glm::vec4(static_cast<float>(snow_offset[0]), static_cast<float>(snow_offset[1]),
                              static_cast<float>(snow_offset[2]), static_cast<float>(weather_.snow_phase()));
     const auto& snow = weather_.snow();
-    u.snowfall = {weather_.snowfall(), snow.blizzard, std::cos(heading), std::sin(heading)};
+    u.snowfall = {displayed_weather_.snowfall, displayed_weather_.blizzard, std::cos(heading), std::sin(heading)};
     u.snow_flakes = {snow.flake_size_percent * .01F, snow.size_spread_percent * .01F,
                      snow.turbulence_percent * .01F, 0.F};
     const float wet = storm.rain_buildup;
@@ -851,8 +865,15 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         thunderstorm_.stop();
     }
     const float glow_radius = 330.0F + thickness * 0.82F;
+    // cloudDeckIntegral: triangular area 0.30 * 1.50, extinction 12*density.
+    // Use a coarser irradiance image only for a continuous, distant, opaque
+    // deck. Keep the same scattering model when entering or leaving it.
+    const float deck_depth = 5.4F * u.cloud_layer.w * glm::smoothstep(.92F, 1.F, u.cloud_layer.z);
+    const bool overcast = deck_depth > 10.F && u.cloud_layer.z >= .97F &&
+        clouds.gradient_strength == 0.F && margin == 0.F && base - eye.y > 800.F &&
+        !thunderstorm_.running();
     u.cloud_storm = {wet, 1.0F / (glow_radius * glow_radius),
-        clouds.gradient_strength > 0.0F ? clouds.gradient_blend : 0.0F, 0};
+        clouds.gradient_strength > 0.0F ? clouds.gradient_blend : 0.0F, overcast ? 1.F : 0.F};
     u.cloud_flash = glm::vec4(thunderstorm_.center(), thunderstorm_.light());
     u.cloud_wind_shadow = glm::vec4(static_cast<float>(weather_.offset_x()),
         static_cast<float>(weather_.offset_z()), clouds.shadow_strength,
@@ -1277,9 +1298,16 @@ void VulkanRenderer::record_cloud_cache(VkCommandBuffer command, FrameContext& f
     if (u.cloud_wind_shadow.z > 0 && sun.y > 0.001F) {
         const glm::vec2 slope{sun.x / sun.y, sun.z / sun.y};
         const float height = std::max(u.cloud_layer.y, std::abs(u.cloud_variation.w - u.cloud_cache.w));
-        shadow_dirty = !cloud_shadow_valid_ || density_dirty || layer != baked_shadow_layer_ ||
-            glm::length(slope - glm::vec2(baked_shadow_sun_)) * height > 0.25F * u.cloud_cache.z / cloud_shadow_size;
-        if (shadow_dirty) baked_shadow_sun_ = {slope, 0, 0};
+        // All four receivers see the entire deck. The analytic lower bound
+        // exceeds the shader's 6.22 cutoff, hence every cached channel is zero
+        // regardless of solar motion. Re-bake immediately on leaving this case.
+        const float step = std::clamp(.025F * u.cloud_layer.y, 12.F, 160.F);
+        const bool black = u.cloud_storm.w > 0.F && u.cloud_cache.w + step < u.cloud_variation.z &&
+                           sun.y * 150000.F > u.cloud_layer.y + 1.F;
+        shadow_dirty = !cloud_shadow_valid_ || density_dirty || black != (baked_shadow_sun_.z > 0.F) ||
+            (!black && (layer != baked_shadow_layer_ ||
+             glm::length(slope - glm::vec2(baked_shadow_sun_)) * height > 0.25F * u.cloud_cache.z / cloud_shadow_size));
+        if (shadow_dirty) baked_shadow_sun_ = {slope, black ? 1.F : 0.F, 0};
     }
     if (!density_dirty && !shadow_dirty) return;
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, lighting_compute_layout_.get(),

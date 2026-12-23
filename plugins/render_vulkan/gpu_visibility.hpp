@@ -25,8 +25,13 @@ struct alignas(16) VisibilityGroup {
     std::array<std::uint32_t, model_lod_count> counts{};
     std::array<std::uint32_t, model_lod_count> firsts{};
     std::array<float, model_lod_count> errors{};
-    std::array<std::uint32_t, 2> std430_padding{};
+    std::uint64_t weather_cells{};
     glm::vec4 lod_sphere{}, impostor_sphere{};
+};
+struct alignas(16) WeatherVisibility {
+    glm::vec4 fog{};    // density, base elevation, height falloff, clear start
+    glm::vec4 limits{}; // max range, min fog transmission, snow extinction, shelter width (-1 disables rejection)
+    friend bool operator==(const WeatherVisibility&, const WeatherVisibility&) = default;
 };
 struct alignas(16) VisibilityUniforms {
     glm::mat4 view_projection{1};
@@ -38,6 +43,7 @@ struct alignas(16) VisibilityUniforms {
     glm::uvec4 flags{};
     std::array<float, OcclusionGrid::width * OcclusionGrid::height> grid{};
     glm::vec4 cover_center{}, cover_extent{};
+    WeatherVisibility weather{};
 };
 struct alignas(16) ShadowVisibilityUniforms {
     std::array<glm::vec4, 24> cascade_planes{};
@@ -47,6 +53,7 @@ struct alignas(16) ShadowVisibilityUniforms {
 };
 static_assert(sizeof(VisibilitySource) == 32 && offsetof(VisibilityGroup, lod_sphere) == 96 && offsetof(VisibilityGroup, impostor_sphere) == 112 && sizeof(VisibilityGroup) == 128);
 static_assert(offsetof(VisibilityUniforms, grid) == 288);
+static_assert(offsetof(VisibilityGroup, weather_cells) == 88 && sizeof(WeatherVisibility) == 32);
 static_assert(sizeof(ShadowVisibilityUniforms) == 432);
 struct GpuVisibilityFrame {
     VkDeviceAddress mesh_view_address = 0;

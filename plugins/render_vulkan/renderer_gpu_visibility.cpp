@@ -998,6 +998,7 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
               model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned), mesh.lod_sphere, mesh.impostor_sphere,
               // Negative scales route spherical shadows through the original mesh.
               editor_model_assets_[draw.asset_index].active_card ? mesh.impostor_diameter_scale : -mesh.impostor_diameter_scale);
+        visibility_groups_.back().weather_cells = weather_eligible(draw, mesh) ? mesh.weather_cells : 0;
     }
     mesh_commands_.clear();
     if (mesh_commands_pipeline_.get() && !cluster_lod_enabled_) {
@@ -1071,6 +1072,7 @@ void VulkanRenderer::sync_gpu_visibility_skinned_draws() noexcept {
         const bool skinned = draw.uses_skinned_pool && !editor_model_assets_[draw.asset_index].skinned_lods;
         VisibilityGroup &grp = visibility_groups_[2U + d];
         grp = model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned);
+        grp.weather_cells = weather_eligible(draw, mesh) ? mesh.weather_cells : 0;
         grp.lod_sphere = mesh.lod_sphere;
         grp.impostor_sphere = mesh.impostor_sphere;
         grp.range = {draw.first_instance, draw.instance_count,
@@ -1090,7 +1092,8 @@ void VulkanRenderer::sync_gpu_visibility_skinned_draws() noexcept {
     packet_used_hiz_ = false;
 }
 
-void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 camera, VkExtent2D extent) {
+void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 camera, VkExtent2D extent,
+                                               bool weather_changed) {
     const bool fade_enabled = lod_fade_actual() != LodFadePattern::off &&
                               !editor_model_draws_.empty();
     const float camera_step = hiz_valid_ ? glm::length(camera - hiz_camera_) : 0.0F;
@@ -1163,7 +1166,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         }
         packet_skin_palette_revision_ = skin_palette_revision_;
     }
-    const bool changed = skin_changed || fade_enabled || reset_lod_history_ ||
+    const bool changed = weather_changed || skin_changed || fade_enabled || reset_lod_history_ ||
                          (hiz_ready != packet_used_hiz_) ||
                          gpu_packet_revision_ != gpu_scene_revision_ ||
                          packet_document_revision_ != editor_scene_revision_ ||
@@ -1289,6 +1292,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
     if (automatic_cubes && gpu_visibility_bypassed_) {
         auto &stats = visibility_statistics_;
         stats = {};
+        weather_rejected_ = 0;
         stats.submitted = static_cast<std::uint32_t>(scene_metadata_.size());
         stats.visible = stats.submitted;
         stats.lod_instances[0] = stats.submitted;
@@ -1336,7 +1340,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         {frustum.covered_region() ? frustum.covered_region()->extent : glm::vec3(0),
          scene_impostors_fit_ && visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod
              ? (lod_fade_pattern_ == LodFadePattern::off ? -visibility_settings_.impostor_diameter_pixels : visibility_settings_.impostor_diameter_pixels)
-             : 0.F}};
+             : 0.F}, packet_weather_};
     if (!gpu_visibility_bypassed_) {
         frames_[frame_index_].visibility.uniform.write(std::as_bytes(std::span{&uniform, 1}));
     }
@@ -1604,8 +1608,10 @@ void VulkanRenderer::read_gpu_visibility(FrameContext &frame) {
     stats.impostor_triangles = counters[6 + model_lod_count];
     stats.impostor_atlas_bytes = impostor_atlas_bytes_;
     stats.visible = counters[0];
-    stats.frustum_rejected = counters[1];
-    stats.occlusion_rejected = counters[2];
+    weather_rejected_ = counters[1];
+    stats.occlusion_rejected = counters[2] + weather_rejected_;
+    assert(stats.visible + stats.occlusion_rejected <= stats.submitted);
+    stats.frustum_rejected = stats.submitted - stats.visible - stats.occlusion_rejected;
     std::copy_n(counters.begin() + 4, model_lod_count, stats.lod_instances.begin());
     stats.triangles = counters[3];
     stats.model_groups = f.statistics_groups - 2;

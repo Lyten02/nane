@@ -13,6 +13,9 @@ struct Group {
     uint counts[kModelLods];
     uint firsts[kModelLods];
     float errors[kModelLods];
+#ifdef NANE_CAMERA_WEATHER
+    uvec2 weatherCells; // 8x8 occupied XZ cells, zero disables weather rejection.
+#endif
     vec4 lodSphere, impostorSphere;
 };
 #endif

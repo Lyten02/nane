@@ -22,6 +22,7 @@
 #include "fsr3_upscaler.hpp"
 #include "exposure.hpp"
 #include "fog.hpp"
+#include "weather_presentation.hpp"
 #include "ocean_spectrum.hpp"
 #include "thunderstorm.hpp"
 #include "color_grading.hpp"
@@ -353,7 +354,13 @@ public:
         thunderstorm_ = Thunderstorm(services);
         vegetation_ = nane_service<NaneVegetationV1>(services, "nane.vegetation");
     }
-    void reset_weather(const WeatherSettings& weather) noexcept { weather_.reset(weather); ocean_time_seconds_ = ocean_phase_seconds_ = 0; ocean_spectra_ = {}; thunderstorm_.reset(); }
+    void reset_weather(const WeatherSettings& weather) noexcept {
+        weather_.reset(weather);
+        displayed_weather_ = {};
+        ocean_time_seconds_ = ocean_phase_seconds_ = 0;
+        ocean_spectra_ = {};
+        thunderstorm_.reset();
+    }
     void set_weather_paused(bool paused) noexcept {
         if (paused && !weather_.paused()) thunderstorm_.reset();
         weather_.set_paused(paused);
@@ -364,7 +371,7 @@ public:
     void set_ocean_surface(const OceanSettings& ocean) noexcept;
     [[nodiscard]] WaterSoundMix water_sound(glm::vec3 listener) const noexcept;
     const WeatherSystem& weather() const noexcept { return weather_; }
-    bool snow_active() const noexcept { return fog_supported_ && mode_ != RunMode::instancing && weather_.snowfall() > 0; }
+    bool snow_active() const noexcept { return fog_supported_ && mode_ != RunMode::instancing && displayed_weather_.snowfall > 0; }
     bool rain_active() const noexcept { return fog_supported_ && mode_ != RunMode::instancing && weather_.rainfall() > 0; }
     bool rain_sheltered() const noexcept { return rain_sheltered_; }
     void update_baked_probe_volume(const SceneDocument& scene);
@@ -378,8 +385,8 @@ public:
     }
     [[nodiscard]] bool fog_supported() const noexcept { return fog_supported_; }
     [[nodiscard]] bool fog_active() const noexcept {
-        return fog_supported_ && fog_settings_.enabled &&
-            fog_settings_.density > 0.0F && fog_settings_.maximum_opacity > 0.0F &&
+        const auto& fog = displayed_weather_.fog;
+        return fog_supported_ && fog.enabled && fog.density > 0.F && fog.maximum_opacity > 0.F &&
             mode_ != RunMode::instancing;
     }
     [[nodiscard]] MotionBlurSettings motion_blur_settings() const noexcept {
@@ -558,6 +565,7 @@ public:
     [[nodiscard]] const VisibilityStatistics &visibility_statistics() const noexcept {
         return visibility_statistics_;
     }
+    [[nodiscard]] std::uint32_t weather_rejected() const noexcept { return weather_rejected_; }
     [[nodiscard]] bool apply_editor_material(
         std::string_view material_relative_path,
         PbrMaterial material,
@@ -694,6 +702,8 @@ private:
     };
     struct EditorModelSubmesh {
         std::uint32_t coverage = 0U;
+        bool emissive = false;
+        std::uint64_t weather_cells = ~std::uint64_t{};
         std::string material_relative_path{};
         PbrMaterial material{};
         VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
@@ -778,6 +788,8 @@ private:
         OpaqueSurface opaque_surface = OpaqueSurface::generic;
         std::uint8_t lod = 0;
     };
+    [[nodiscard]] static bool weather_eligible(const EditorModelDraw& draw,
+                                               const EditorModelSubmesh& mesh) noexcept;
     void push_spom(VkCommandBuffer command, const EditorModelDraw& draw) const;
     bool record_tressfx_fibers(VkCommandBuffer command, GraphicsPipeline& pipeline,
                                const EditorModelDraw& draw, VkExtent2D extent, float distance_sq);
@@ -837,7 +849,7 @@ private:
     void destroy_gpu_visibility() noexcept;
     void build_gpu_visibility_scene(std::uint32_t plane_count, std::uint32_t plane_first,
                                     std::int32_t plane_vertex, std::uint32_t cube_count);
-    void prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 camera, VkExtent2D extent);
+    void prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 camera, VkExtent2D extent, bool weather_changed);
     void record_gpu_visibility(VkCommandBuffer command, FrameContext &frame);
     void record_shadow_visibility(VkCommandBuffer command, FrameContext &frame,
                                   std::uint32_t update_mask, std::uint32_t cascades,
@@ -1034,6 +1046,7 @@ private:
     CameraFocusState camera_focus_state_{};
     ExposureGpuReadback exposure_readback_{};
     FogSettings fog_settings_{};
+    WeatherPresentation displayed_weather_{};
     ColorGrading color_grading_ = ColorGrading::off;
     ColorGradingLutSize color_grading_lut_size_ = ColorGradingLutSize::size_32;
     SubsurfaceMode subsurface_mode_ = SubsurfaceMode::off;
@@ -1446,6 +1459,8 @@ private:
     bool bounds_hierarchy_active_ = false;
     VisibilitySettings visibility_settings_{};
     VisibilityStatistics visibility_statistics_{};
+    std::uint32_t weather_rejected_{};
+    WeatherVisibility packet_weather_{};
     glm::mat4 packet_view_projection_{0.0F};
     VkExtent2D packet_extent_{};
     std::uint64_t packet_runtime_revision_ = 0, packet_document_revision_ = 0;

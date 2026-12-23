@@ -5,6 +5,7 @@
 #define NANE_SNOWFALL 1
 #include "lighting_common.glsl"
 #include "snowfall_shelter.glsl"
+#include "snow_distance.glsl"
 layout(set=0,binding=13,std140) uniform Frame {
     mat4 vp; mat4 inverseVP; vec4 rotation; vec4 camera;
 } frame;
@@ -44,7 +45,8 @@ void main() {
         return;
     }
     vec3 ray = w.xyz - frame.camera.xyz*w.w;
-    float dist = depth <= 0.0 ? 180.0 : min(180.0,length(ray)/max(w.w,1e-8));
+    float rayLength = depth <= 0.0 ? 1.e8 : length(ray)/max(w.w,1e-8);
+    float dist = min(180.0, rayLength);
     vec3 dir = normalize(ray);
     float storm = lighting.snowfall.y;
     vec3 probe = frame.camera.xyz + dir*min(12.0,dist);
@@ -64,8 +66,18 @@ void main() {
             band+=ground*(1.-smoothstep(12.,24.,dist))*smoothstep(.38,.72,streak);
         }
     }
-    float extinction = lighting.snowfall.x*(0.0018 + storm*(0.023 + 0.034*band));
+    float minimumExtinction = snowMinimumExtinction(lighting.snowfall.x, storm);
+    float extinction = minimumExtinction + lighting.snowfall.x*storm*0.034*band;
     float openDistance = dist * snowExposure(frame.camera.xyz, dir*dist);
     float haze = (1.0-exp(-openDistance*extinction))*(1.0-0.23*smoothstep(0.15,0.8,dir.y));
-    outColor = vec4(sky*0.83 + sun*0.15, haze);
+    // The distant layer receives less light from the overcast sky than
+    // the nearby flakes. Compose it behind the local veil to retain the
+    // sky gradient and the variation in the wind-blown snow, even at alpha 1.
+    vec3 scatter = sky*0.83 + sun*0.15;
+    float regional = distantSnowOpacity(rayLength, abs(dir.y), minimumExtinction);
+    float alpha = mix(haze, 1.0, regional);
+    vec3 underside = sky*0.30 + sun*0.07;
+    float fill = smoothstep(-0.25, 0.59, dir.y) * lighting.cloudLayer.z;
+    float weight = (1.0-haze) * regional / max(alpha, 1.e-6);
+    outColor = vec4(mix(scatter, underside, fill * weight), alpha);
 }

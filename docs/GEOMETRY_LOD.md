@@ -117,6 +117,12 @@ Shadow maps use the light's texel size. With cascade caching enabled, wind alone
 
 The editor and game window titles show the current triangle count as `tris`. Press **F4** or enable **Wireframe (F4)** in Scene View to overlay the selected geometry. The overlay shares the visibility and depth of the color draw. Use `--wireframe` to start with it enabled on a device supporting non-solid fill.
 
+### Weather visibility
+
+The camera can use a coarser populated mesh LOD as contrast falls. It keeps the clear-weather LOD history separately. Both CPU and GPU visibility omit eligible static draws only when the entire bounds lie in the opaque part of the atmospheric fog or blowing snow. Large static meshes can use an 8 × 8 footprint of occupied columns built from all LODs. One potentially visible column keeps the whole draw. This requires no mesh edits. Shadows have their own visibility tests.
+
+The **Rejected** line in the editor reports weather separately. MCP exposes the instance count in `editor.get_state.weather_rejected` and `debug.get_state.render.visibility.weather_rejected`. The latter is included in the existing `occlusion_rejected` total. To check a distant group, hold the camera and weather fixed and toggle the group. Compare `tris` once LOD transitions have settled and the frame counters have updated. Repeat in clear weather to check that the group returns.
+
 ## Planting presets
 
 A `vegetation_preset` node groups a planting region, deterministic layer patches and reusable stands. The inspector exposes density, the seed, the center and size of the region, mask offsets and elliptical clearings. Stand definitions retain per-tree variation in scale and rotation. Editing or moving a preset updates instances from the stored seeds and takes part in scene undo and redo. A project can increase `scene_draw_capacity` from 100001 to 262144 when it needs extra visible material sections and impostor draw records.

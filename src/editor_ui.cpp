@@ -14110,8 +14110,8 @@ void EditorUi::build_performance(
     const auto &visible = renderer.visibility_statistics();
     ImGui::Text("Visible: %u / %u (%s)", visible.visible, visible.submitted,
                 renderer.visibility_backend());
-    ImGui::Text("Rejected: %u frustum, %u occlusion", visible.frustum_rejected,
-                visible.occlusion_rejected);
+    ImGui::Text("Rejected: %u frustum, %u occlusion, %u weather", visible.frustum_rejected,
+                visible.occlusion_rejected - renderer.weather_rejected(), renderer.weather_rejected());
     ImGui::Text("LOD instances: %u / %u / %u / %u / %u / %u", visible.lod_instances[0],
                 visible.lod_instances[1], visible.lod_instances[2], visible.lod_instances[3],
                 visible.lod_instances[4], visible.lod_instances[5]);

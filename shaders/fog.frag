@@ -1,6 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "fog_density.glsl"
+#include "weather_visibility.glsl"
+#define NANE_SNOWFALL
 #define LIGHTING_SET 0
 #define LIGHTING_BINDING 19
 #include "lighting_common.glsl"
@@ -192,6 +194,13 @@ void main()
         fogMeanDensity(startHeight, endHeight, fog.heightDistance.x, fog.heightDistance.y);
     float opacity = 1.0 - exp(-opticalDepth);
     outColor.a = min(opacity, fog.viewportOpacity.z);
+    // Depth-dependent shafts and rain must keep their original scene depth.
+    if (fog.viewportOpacity.w == 0.0 && lighting.rain.x == 0.0 && rayLength > 150.0) {
+        float snow = snowMinimumExtinction(lighting.snowfall.x, lighting.snowfall.y);
+        float residual = 1.0 - outColor.a;
+        float transmission = residual * snowTransmissionBound(snow, rayLength, direction.y, lighting.rainVelocity.w);
+        outColor.a = 1.0 - residual * weatherSurfaceWeight(rayLength, transmission);
+    }
     if (fog.viewportOpacity.w > 0.0 && lighting.sunDirectionIntensity.w > 0.0 && opacity > 0.0001) {
         // Henyey-Greenstein, normalized to unit mean. The CPU limits g to
         // 0.90 so the denominator is positive even looking into the sun.
