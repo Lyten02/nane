@@ -1,4 +1,5 @@
 #include "images.hpp"
+#include "editor_panels.hpp"
 #include "drop.hpp"
 #include <misc/cpp/imgui_stdlib.h>
 #include <SDL3/SDL.h>
@@ -871,7 +872,8 @@ void Panel::render(Frame& frame) {
                                  ImGuiCond_FirstUseEver);
         if (frame.action != Action::none) ImGui::SetNextWindowFocus();
     }
-    if (ImGui::Begin("Team", frame.mode == Mode::editor ? &frame.open : nullptr, flags)) {
+    if (frame.mode == Mode::editor ? editor_panels::begin("Team", &frame.open, flags)
+                                   : ImGui::Begin("Team", nullptr, flags)) {
         const bool now_focused =
             ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::GetIO().AppFocusLost;
         if (now_focused && !focused && loaded && !dirty && frame.action == Action::none && !game && refresh() &&

@@ -1395,6 +1395,24 @@ void run() {
             const auto view=cutout.build_render_view(cubes_glass,models_glass,lights_glass);
             require(renderer.update_editor_scene(view,temp_assets.path(),sync_err),"load cutout relief: "+sync_err);
             const std::array point{nane::RuntimePointLight{.position={.45F,.45F,-1.8F},.range=10.F}};
+            const auto authored_count=renderer.local_light_count();
+            auto plain=point.front();
+            plain.source_radius=nane::RuntimePointLight::unshadowed;
+            plain.position.x=150.F;
+            std::vector<nane::RuntimePointLight> mixed(2*nane::max_shadowed_runtime_lights,plain);
+            mixed.back()=point.front();
+            require(renderer.set_runtime_lights(mixed,1.F) && renderer.local_light_count()==authored_count+mixed.size(),
+                    "surface lights share the scene buffer without consuming shadow slots");
+            render_frames(3U);
+            mixed.front().scattering=.1F;
+            require(!renderer.set_runtime_lights(mixed,1.F),"surface lights reject volumetric scattering");
+            std::fill(mixed.begin(),mixed.end(),point.front());
+            require(!renderer.set_runtime_lights(mixed,1.F) && renderer.local_light_count()==authored_count+mixed.size(),
+                    "shadow overflow preserves mixed batch");
+            mixed.assign(nane::maximum_local_lights+1,plain);
+            require(!renderer.set_runtime_lights(mixed,1.F),"surface lights respect the total scene budget");
+            require(renderer.set_runtime_lights(std::span{&plain,1U},1.F),"remove all cached cube lights");
+            render_frames(3U);
             require(renderer.set_runtime_lights(point,1.F),"enable point shadow atlas");
             const auto initial=renderer.depth_prepass();
             for (const auto mode:{nane::DepthPrepass::off,nane::DepthPrepass::full}) {

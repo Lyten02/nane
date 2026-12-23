@@ -2,7 +2,7 @@ include(dependencies.cmake)
 include(configure.cmake)
 
 add_library(nane_render_vulkan STATIC
-    render_backend.cpp renderer.cpp renderer_scene.cpp renderer_lighting.cpp
+    render_backend.cpp renderer.cpp renderer_scene.cpp renderer_lighting.cpp spot_shadow.cpp
     renderer_gpu_visibility.cpp renderer_cluster_lod.cpp renderer_wireframe.cpp renderer_assets.cpp
     graphics_pipeline.cpp pipeline_cache.cpp fsr3_upscaler.cpp
     gpu_buffer.cpp

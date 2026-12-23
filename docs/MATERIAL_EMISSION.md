@@ -41,15 +41,22 @@ sets the scale in [0, 1] for both the point lights and all opted-in
 materials. An empty list allows surface emission alone. Zero scale and
 stopping play remove the runtime lights. Authored scene lights are separate.
 
-The renderer accepts up to 96 runtime lights within the scene light budget.
-Each uses a world-space position, range and source radius in metres, linear
-RGB tint, intensity in candela and a scattering coefficient. A positive
-scattering coefficient enables the depth-clipped volume on devices with
-sampleable scene depth. Each source uses six 96 by 96 shadow faces for
-opaque and alpha-tested model geometry, including skinned meshes. Keep the
-source radius large enough to clear the luminous shell and below half
-the light range. A failed call returns `false` and preserves the last
-accepted state.
+Runtime and authored lights share the 4,096 local light slots. Positions and
+ranges use metres, RGB uses linear space and intensity uses candela. Use the
+clustered backend or automatic selection for large batches.
+
+- Set `source_radius = RuntimePointLight::unshadowed` and `scattering = 0` for
+  direct surface lighting without an individual depth cube or fog integration.
+  These points can light moving models and do not test intervening geometry.
+- The default positive radius requests shadows. Up to 96 such lights can be
+  active in the same batch. Each uses six 96 by 96 shadow faces for opaque
+  and alpha-tested models, including skinned meshes. Keep this near plane
+  at least 0.02 m, clear of the emitter and below half the light range.
+  Positive scattering enables a depth-clipped volume when supported.
+
+Both modes can be mixed in any order. Keep the relative order of shadowed
+points stable to reuse cached depths. Invalid values or excess counts reject
+the entire update without replacing the last accepted batch.
 
 ### Edit mode
 
@@ -72,6 +79,16 @@ retain either span. The editor calls `light_scale(double hour)` with the
 live clock. Reuse the same placement and scale functions during gameplay.
 The preview is unloaded before Play and refreshed on return to Edit. The
 lights are transient and do not become scene nodes.
+
+For camera-dependent lights, export `nane_get_lighting_preview_v2` returning
+a `const nane::GameLightingPreviewV2*`. The editor prefers v2 and falls back
+to v1 when v2 is absent. It calls `create` once, then `sync` with the asset
+root, scene and visible models on each new snapshot. Copy any required data
+during the call. In Edit mode `frame` receives the live clock, world camera
+position, forward vector and snowfall. The supplied light span fits the remaining scene capacity.
+Fill it and return its used count.
+The scale defaults to 1 and must be in [0, 1]. An invalid batch clears the
+preview until the next snapshot. The editor calls `destroy` before DLL unload.
 
 ## Scene exposure
 

@@ -2332,6 +2332,7 @@ int main(int argc, char** argv) {
                 .color = {1.0F, 0.4F, 0.1F},
                 .intensity_candela = 320.0F,
                 .range = 14.0F,
+                .voxel_gi = false,
             };
             point->get().transform.translation = {2.0F, 4.0F, -6.0F};
             source_scene.mark_content_changed();
@@ -2343,6 +2344,7 @@ int main(int argc, char** argv) {
                 .range = 22.0F,
                 .inner_cone_degrees = 12.0F,
                 .outer_cone_degrees = 27.0F,
+                .cast_shadows = true, .voxel_gi = false,
             };
             source_scene.mark_content_changed();
         }
@@ -2431,6 +2433,8 @@ int main(int argc, char** argv) {
                 loaded_records[4].value.kind == nane::SceneNodeKind::spot_light &&
                 loaded_records[4].value.light.inner_cone_degrees == 12.0F &&
                 loaded_records[4].value.light.outer_cone_degrees == 27.0F &&
+                !loaded_records[3].value.light.voxel_gi && !loaded_records[4].value.light.voxel_gi &&
+                loaded_records[4].value.light.cast_shadows && !loaded_records[3].value.light.cast_shadows &&
                 loaded_scene.tone_mapper == nane::ToneMapper::gt7 &&
                 loaded_scene.exposure == source_scene.exposure &&
                 loaded_scene.weather == source_scene.weather && loaded_scene.snow_surface == source_scene.snow_surface &&

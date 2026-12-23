@@ -1,4 +1,5 @@
 #include "editor_hierarchy.hpp"
+#include "editor_panels.hpp"
 #include "editor_thumbnails.hpp"
 #include <nane/ui_kit.hpp>
 #include <algorithm>
@@ -48,6 +49,40 @@ bool hierarchy_clicks(const nane::EditorUiKit& kit) {
            expand.expansion_toggled && !select.visibility_toggled && !expand.visibility_toggled;
 }
 
+bool extensions() {
+    int count = 0;
+    const auto draw = [](void* user,const NaneEditorUiV1* ui) {
+        ++*static_cast<int*>(user);
+        ui->heading("Plugin settings");
+        int value = 0;
+        ui->toggle("Enabled",&value);
+    };
+    const NaneEditorPanelV1 a{"Weather",nullptr,&count,draw}, b{"Inspector","Physics",&count,draw};
+    const NaneService services[]{
+        {NANE_EDITOR_PANEL_PREFIX "test.a",1,sizeof(a),&a},
+        {NANE_EDITOR_PANEL_PREFIX "test.b",1,sizeof(b),&b},
+        {NANE_EDITOR_PANEL_PREFIX "bad",2,sizeof(a),&a},
+        {NANE_EDITOR_PANEL_PREFIX "short",1,1,&a}};
+    const NaneServices plugin{services,nullptr,[](const void* tables,uint32_t i) {
+        return i < 4 ? static_cast<const NaneService*>(tables)+i : nullptr;
+    }};
+    ImGui::NewFrame();
+    {
+        nane::editor_panels::Scope scope(plugin,plugin);
+        nane::editor_panels::begin("Weather");
+        ImGui::End();
+        if (nane::editor_panels::begin("Inspector") && ImGui::BeginTabBar("Components")) {
+            if (nane::editor_panels::begin_tab("Inspector","Physics")) ImGui::EndTabItem();
+            ImGui::EndTabBar();
+        }
+        ImGui::End();
+        nane::editor_panels::begin("Unrelated");
+        ImGui::End();
+    }
+    ImGui::Render();
+    return count == 4 && !ImGui::GetIO().UserData;
+}
+
 bool widgets() {
     ImGui::CreateContext();
     auto& io = ImGui::GetIO();
@@ -57,7 +92,7 @@ bool widgets() {
     nane::EditorUiKit kit;
     kit.initialize();
     const float regular = ImGui::GetStyle().FramePadding.y;
-    bool valid = true;
+    bool valid = extensions();
     for (const bool compact : {false, true, false}) {
         kit.set_compact(compact);
         valid &= kit.compact() == compact;

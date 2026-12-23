@@ -1,4 +1,5 @@
 #include "white_box.hpp"
+#include "editor_panels.hpp"
 
 #include <glm/trigonometric.hpp>
 
@@ -52,7 +53,7 @@ void WhiteBoxTool::draw_panel(bool editable) {
     if (!open) return;
     if (!editable || (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape))) cancel();
     ImGui::SetNextWindowSize({320, 310}, ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("White Box", &open)) {
+    if (editor_panels::begin("White Box", &open)) {
         ImGui::BeginDisabled(!editable);
         if (ImGui::Combo("Shape", &shape_, shapes.data(), static_cast<int>(shapes.size())))
             dimensions_ = presets.at(shape_);

@@ -105,7 +105,7 @@ public:
     }
     [[nodiscard]] bool draw_frame(
         FrameTimings& timings,
-        const glm::mat4& view_matrix
+        const glm::mat4& view_matrix, SpotShadowSelector spot_selector = {}
 #if NANE_EDITOR_ENABLED
         ,
         ImDrawData* editor_draw_data = nullptr
@@ -711,6 +711,7 @@ private:
         glm::vec4 spom_uv_bounds{0, 0, 1, 1};
         std::uint32_t first_index = 0U;
         std::uint32_t index_count = 0U;
+        std::uint32_t spot_first = 0U, spot_count = 0U;
         // Rest-pose center and radius for distance LOD, independent of animated culling bounds.
         glm::vec4 lod_sphere{};
         // Positive radius for source parts, negative for the single far shell.
@@ -730,6 +731,9 @@ private:
         std::vector<ClusterLodNode> clusters{};
     };
 
+    [[nodiscard]] static std::size_t spot_index_budget(const CookedModelAsset& model) noexcept {
+        return std::min<std::size_t>(65536,model.indices.size()/5);
+    }
     struct EditorModelAsset {
         ImpostorType preferred_impostor = ImpostorType::off;
         bool active_card = false;
@@ -818,7 +822,13 @@ private:
     void create_lighting_descriptor_layout();
     void create_lighting_pipelines();
     void destroy_lighting() noexcept;
-    void prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent);
+    void create_spot_shadows();
+    void create_spot_depth_pipeline();
+    bool has_shadow_spots_ = false;
+    void record_spot_shadow(VkCommandBuffer command, FrameContext& frame, unsigned timestamp);
+    std::unique_ptr<SpotShadowPipeline> spot_shadow_;
+    void prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent,
+                          SpotShadowSelector spot_selector);
     void record_voxel_geometry(VkCommandBuffer command, FrameContext &frame);
     void record_voxel_light(VkCommandBuffer command, FrameContext &frame);
     void start_voxel_job(unsigned cascade);
@@ -890,7 +900,8 @@ private:
     void destroy_display_mapping_resources() noexcept;
     void record_depth_effect(VkCommandBuffer command_buffer, AntiAliasingFrameResources& resources,
         VkExtent2D extent, GraphicsPipeline* pipeline, std::span<const std::byte> constants, bool sample_color,
-        std::uint32_t vertices = 3, std::uint32_t instances = 1, bool keep_color_attachment = false);
+        std::uint32_t vertices = 3, std::uint32_t instances = 1, bool keep_color_attachment = false,
+        std::uint32_t first_instance = 0);
     void record_auto_exposure(
         VkCommandBuffer command_buffer,
         FrameContext& frame,
@@ -928,7 +939,7 @@ private:
         std::span<const std::size_t> precomputed_mip_offsets = {});
     void update_frame_uniform(
         FrameContext& frame,
-        const glm::mat4& view_matrix);
+        const glm::mat4& view_matrix, SpotShadowSelector spot_selector);
     void record_commands(
         VkCommandBuffer command_buffer,
         std::uint32_t image_index
@@ -1098,6 +1109,7 @@ private:
     DeviceObject<VkPipeline> voxel_geometry_pipeline_{}, voxel_light_pipeline_{}, voxel_probe_pipeline_{};
     DeviceObject<VkPipeline> local_light_cluster_pipeline_{};
     DeviceObject<VkImageView> voxel_storage_view_{};
+    DeviceObject<VkImageView> spot_fallback_view_{};
     GraphicsPipeline* tonemap_pipeline_{};
     GraphicsPipeline* fog_pipeline_{};
     GraphicsPipeline* fog_trace_pipeline_{};
@@ -1140,6 +1152,10 @@ private:
     std::vector<GpuPunctualLight> local_lights_{};
     std::vector<GpuPunctualLight> local_lights_upload_{};
     std::uint32_t runtime_light_count_ = 0;
+    std::uint64_t gi_local_revision_ = 0;
+    std::uint32_t gi_local_light_count_ = 0;
+    bool gi_local_night_ = false;
+    std::uint32_t runtime_shadow_count_ = 0;
     float runtime_emission_ = 0.F;
     std::vector<std::byte> surface_data_;
     std::size_t surface_header_size_ = 0;
@@ -1323,6 +1339,7 @@ private:
     GraphicsPipeline* point_shadow_pipeline_{};
     GraphicsPipeline* point_cutout_spom_pipeline_{};
     GraphicsPipeline* point_volume_pipeline_{};
+    bool spot_impostors_active_ = false;
     void record_point_shadows(VkCommandBuffer command, FrameContext& frame);
     // Same depth format and light-space grid as the live atlas. Only rigid
     // model draws without runtime transforms may contribute to these tiles.

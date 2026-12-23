@@ -1,4 +1,5 @@
 #include "editor_ui.hpp"
+#include "editor_panels.hpp"
 #ifdef NANE_TEAM_UI
 #include "drop.hpp"
 #endif
@@ -2620,7 +2621,7 @@ void EditorUi::begin_frame(
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0F);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0F);
-        const bool visible = ImGui::Begin("##FullscreenScene", nullptr, ImGuiWindowFlags_NoDecoration |
+        const bool visible = editor_panels::begin("##FullscreenScene", nullptr, ImGuiWindowFlags_NoDecoration |
             ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoScrollWithMouse);
         ImGui::PopStyleVar(3);
@@ -2725,7 +2726,7 @@ void EditorUi::build_workspace(
     plugin_panel.draw();
 #endif
     if (workspace_.panels.participants) {
-        if (ImGui::Begin("Participants", &workspace_.panels.participants, panel_flags())) {
+        if (editor_panels::begin("Participants", &workspace_.panels.participants, panel_flags())) {
             if (agents_) {
                 agents_->panel(scene);
                 if (ImGui::Button("Stop sharing")) agents_.reset();
@@ -2746,7 +2747,7 @@ void EditorUi::build_workspace(
 #endif
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.F, 0.F});
     ImGui::SetNextWindowSize(ImVec2(900.0F, 620.0F), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Scene View", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+    if (editor_panels::begin("Scene View", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
         draw_viewport_content(scene, renderer, camera, performance, now, false);
     ImGui::End();
     ImGui::PopStyleVar();
@@ -3519,7 +3520,7 @@ void EditorUi::handle_scene_delete_shortcut(const SceneDocument& scene) {
 void EditorUi::build_hierarchy(SceneDocument& scene) {
     ImGui::SetNextWindowSize(
         ImVec2(310.0F, 570.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Scene Hierarchy", nullptr, panel_flags())) {
+    if (!editor_panels::begin("Scene Hierarchy", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -3813,7 +3814,7 @@ void EditorUi::build_inspector(
     ImGui::SetNextWindowSize(
         ImVec2(340.0F, 570.0F), ImGuiCond_FirstUseEver);
     if (std::exchange(focus_inspector_, false)) ImGui::SetNextWindowFocus();
-    if (!ImGui::Begin("Inspector", nullptr, panel_flags())) {
+    if (!editor_panels::begin("Inspector", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -3878,7 +3879,7 @@ void EditorUi::build_inspector(
     Page page = Page::object;
     if (ImGui::BeginTabBar("##Components", ImGuiTabBarFlags_FittingPolicyScroll)) {
         const auto tab = [&](const char* name, Page value) {
-            if (ImGui::BeginTabItem(name)) {
+            if (editor_panels::begin_tab("Inspector",name)) {
                 page = value;
                 ImGui::EndTabItem();
             }
@@ -4236,9 +4237,18 @@ void EditorUi::build_inspector(
             changed |= ImGui::DragFloat(
                 "##LightRange", &node.light.range, 0.05F,
                 0.05F, 1'000.0F, "%.3g", ImGuiSliderFlags_AlwaysClamp);
+            ui_kit_.property_row("Affect GI");
+            changed |= ImGui::Checkbox("##LightAffectGI", &node.light.voxel_gi);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Direct light stays on. SVOGI adds reflected light when Voxel indirect lighting is enabled in Renderer.");
             ui_kit_.property_row("Night only");
             changed |= ImGui::Checkbox("##LightNightOnly", &node.light.night_only);
             if (node.kind == SceneNodeKind::spot_light) {
+                ui_kit_.property_row("Cast shadows");
+                changed |= ImGui::Checkbox("##SpotCastShadows", &node.light.cast_shadows);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                    ImGui::SetTooltip("Dynamic shadows for vertical downlights (outer cone 0.82 to 69.5 degrees). "
+                                      "A project selector can override which lights are active.");
                 ui_kit_.property_row("Inner cone");
                 changed |= ImGui::DragFloat(
                     "##SpotInner", &node.light.inner_cone_degrees, 0.1F,
@@ -8060,7 +8070,7 @@ void EditorUi::build_external_game_window(
         ImGuiCond_Appearing);
     ImGui::SetNextWindowSize(
         ImVec2(1280.0F, 720.0F), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin(
+    if (editor_panels::begin(
             "Game##External",
             &external_game_window_open_,
             ImGuiWindowFlags_NoDocking |
@@ -8112,7 +8122,7 @@ void EditorUi::build_assets(
     }
     ImGui::SetNextWindowSize(
         ImVec2(720.0F, 270.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Assets", nullptr, panel_flags())) {
+    if (!editor_panels::begin("Assets", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -8950,7 +8960,7 @@ void EditorUi::build_landscape(
     FlyCamera& camera) {
     ImGui::SetNextWindowSize(
         ImVec2(360.0F, 470.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Landscape", nullptr, panel_flags())) {
+    if (!editor_panels::begin("Landscape", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -9857,7 +9867,7 @@ void EditorUi::build_import_results() {
     }
     ImGui::SetNextWindowSize(
         ImVec2(680.0F, 420.0F), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin(
+    if (editor_panels::begin(
             "Import Results",
             &import_ui_->results_window_open)) {
         ui_kit_.panel_header(
@@ -10049,7 +10059,7 @@ void EditorUi::build_material_editor() {
     ImGui::SetNextWindowSize(
         ImVec2(430.0F, 520.0F), ImGuiCond_FirstUseEver);
     bool keep_open = workspace_.panels.material;
-    if (ImGui::Begin("Material Editor", &keep_open, panel_flags())) {
+    if (editor_panels::begin("Material Editor", &keep_open, panel_flags())) {
         ui_kit_.panel_header(
             EditorIcon::material,
             "MATERIAL EDITOR",
@@ -10467,7 +10477,7 @@ void EditorUi::build_audio_input_panel() {
     }
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 560.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Audio & Input", &workspace_.panels.audio_input, panel_flags())) {
+    if (!editor_panels::begin("Audio & Input", &workspace_.panels.audio_input, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -10845,7 +10855,7 @@ void EditorUi::build_animation_gameplay_panel(
     }
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 560.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin(
+    if (!editor_panels::begin(
             "Animation & Gameplay", &workspace_.panels.animation_gameplay, panel_flags())) {
         ImGui::End();
         return;
@@ -11021,7 +11031,7 @@ void EditorUi::build_ui_localization_panel(
     }
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 520.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("UI & Localization", &workspace_.panels.ui_localization, panel_flags())) {
+    if (!editor_panels::begin("UI & Localization", &workspace_.panels.ui_localization, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -11727,7 +11737,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
     // A saved dock or panel preference must never resurrect an unloaded tool.
     if (!weather_panel_visible()) return;
     ImGui::SetNextWindowSize(ImVec2(410, 720), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Weather", &workspace_.panels.weather, panel_flags())) {
+    if (editor_panels::begin("Weather", &workspace_.panels.weather, panel_flags())) {
         auto lighting = renderer.lighting_settings();
         auto field = scene.snow_surface;
         auto cover = scene.snow_cover;
@@ -11964,6 +11974,12 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             if (ImGui::Button("Blizzard")) preset(1.F, 1.F);
             changed |= ImGui::SliderFloat("Snowfall intensity", &snow.intensity, 0, 1, "%.2f", clamp);
             changed |= ImGui::SliderFloat("Blowing snow", &snow.blizzard, 0, 1, "%.2f", clamp);
+            int fall_speed = weather.rain.snow_fall_speed_percent;
+            if (ImGui::SliderInt("Fall speed", &fall_speed, 0, max_snow_fall_speed_percent, "%d%%", clamp)) {
+                weather.rain.snow_fall_speed_percent = static_cast<std::uint8_t>(fall_speed);
+                changed = true;
+            }
+            ImGui::SetItemTooltip("%s", snow_speed_hint);
             for (const auto& flake : snow_flake_fields) {
                 int value = snow.*flake.member;
                 if (ImGui::SliderInt(flake.label, &value, flake.minimum, flake.maximum, "%d%%", clamp)) {
@@ -11973,6 +11989,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
                 ImGui::SetItemTooltip("%s", flake.description);
             }
             if (ImGui::Button("Reset flakes")) {
+                weather.rain.snow_fall_speed_percent = 100;
                 for (const auto& flake : snow_flake_fields) snow.*flake.member = SnowSettings{}.*flake.member;
                 changed = true;
             }
@@ -12080,7 +12097,7 @@ void EditorUi::build_sequencer_panel(
 
     ImGui::SetNextWindowSize(
         ImVec2(840.0F, 300.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Sequencer", &workspace_.panels.sequencer, panel_flags())) {
+    if (!editor_panels::begin("Sequencer", &workspace_.panels.sequencer, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -13377,7 +13394,7 @@ void EditorUi::build_navigation_ai_panel(
 
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 520.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Navigation & AI", &workspace_.panels.navigation_ai, panel_flags())) {
+    if (!editor_panels::begin("Navigation & AI", &workspace_.panels.navigation_ai, panel_flags())) {
         ImGui::End();
         return;
     }
@@ -13585,14 +13602,12 @@ void EditorUi::build_performance(
     const PerformanceSnapshot& performance) {
     ImGui::SetNextWindowSize(
         ImVec2(380.0F, 360.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Renderer", nullptr, panel_flags())) {
+    if (!editor_panels::begin("Renderer", nullptr, panel_flags(), [this] {
+            ui_kit_.panel_header(EditorIcon::renderer, "RENDERER", "Live frame health and output settings");
+        })) {
         ImGui::End();
         return;
     }
-    ui_kit_.panel_header(
-        EditorIcon::renderer,
-        "RENDERER",
-        "Live frame health and output settings");
 
     char average_fps[32]{};
     char low_fps[32]{};

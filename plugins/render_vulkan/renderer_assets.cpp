@@ -250,7 +250,8 @@ void VulkanRenderer::preload_editor_models_batch(
                 }
             };
             add_aligned_stage(static_cast<std::size_t>(vertex_bytes));
-            add_aligned_stage(static_cast<std::size_t>(index_bytes));
+            add_aligned_stage(static_cast<std::size_t>(index_bytes) +
+                (has_shadow_spots_ ? sizeof(std::uint32_t)*spot_index_budget(model) : 0));
             add_aligned_stage(fiber_bytes);
             add_aligned_stage(entry.meshlets.words.size() * sizeof(std::uint32_t));
             if (model.is_skinned()) {

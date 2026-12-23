@@ -156,6 +156,11 @@ LoadedGameModule::~LoadedGameModule() noexcept {
 
 LoadedGameModule::LoadedGameModule(LoadedGameModule&& other) noexcept
     : preview_(std::exchange(other.preview_, nullptr)),
+      dynamic_preview_(std::exchange(other.dynamic_preview_, nullptr)),
+      lighting_id_(std::exchange(other.lighting_id_, 0U)),
+      editor_service_(std::exchange(other.editor_service_, nullptr)),
+      select_spots_(std::exchange(other.select_spots_, nullptr)),
+      spot_visibility_(std::exchange(other.spot_visibility_, nullptr)),
       snow_(std::exchange(other.snow_, nullptr)),
       snow_id_(std::exchange(other.snow_id_, 0U)),
       library_handle_(std::exchange(other.library_handle_, nullptr)),
@@ -171,6 +176,11 @@ LoadedGameModule& LoadedGameModule::operator=(
     if (this != &other) {
         unload(nullptr);
         preview_ = std::exchange(other.preview_, nullptr);
+        dynamic_preview_ = std::exchange(other.dynamic_preview_, nullptr);
+        lighting_id_ = std::exchange(other.lighting_id_, 0U);
+        editor_service_ = std::exchange(other.editor_service_, nullptr);
+        select_spots_ = std::exchange(other.select_spots_, nullptr);
+        spot_visibility_ = std::exchange(other.spot_visibility_, nullptr);
         snow_ = std::exchange(other.snow_, nullptr);
         snow_id_ = std::exchange(other.snow_id_, 0U);
         library_handle_ = std::exchange(other.library_handle_, nullptr);
@@ -242,9 +252,15 @@ bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path
 #endif
     };
     if (lights) {
-        const auto proc = find(game_lighting_preview_symbol);
-        preview_ = proc ? reinterpret_cast<GetGameLightingPreviewFn>(proc)() : nullptr;
-        if (!preview_ || !preview_->collect || !preview_->scale) {
+        if (const auto v2 = find(game_lighting_preview_v2_symbol)) {
+            dynamic_preview_ = reinterpret_cast<GetGameLightingPreviewV2Fn>(v2)();
+            if (dynamic_preview_ && dynamic_preview_->create && dynamic_preview_->destroy &&
+                dynamic_preview_->sync && dynamic_preview_->frame)
+                lighting_id_ = dynamic_preview_->create();
+        } else if (const auto v1 = find(game_lighting_preview_symbol)) {
+            preview_ = reinterpret_cast<GetGameLightingPreviewFn>(v1)();
+        }
+        if (!lighting_id_ && (!preview_ || !preview_->collect || !preview_->scale)) {
             unload();
             error = "Project game module has no compatible lighting preview export.";
             return false;
@@ -259,7 +275,7 @@ bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path
         if (!snow_id_) {
             snow_ = nullptr;
             error = "Project game module has no compatible snow preview export.";
-            if (!preview_) unload();
+            if (!preview_ && !lighting_id_) unload();
             return false;
         }
     }
@@ -422,6 +438,15 @@ bool LoadedGameModule::open(
         return false;
     }
 
+#if defined(_WIN32)
+    editor_service_ = reinterpret_cast<NaneEditorServiceAtV1>(GetProcAddress(lib.get(), NANE_EDITOR_SERVICE_SYMBOL));
+    select_spots_ = reinterpret_cast<SelectSpotShadowsFn>(GetProcAddress(lib.get(), game_spot_shadow_symbol));
+    spot_visibility_ = reinterpret_cast<SpotVisibilityFn>(GetProcAddress(lib.get(), game_spot_visibility_symbol));
+#else
+    editor_service_ = reinterpret_cast<NaneEditorServiceAtV1>(::dlsym(lib.get(), NANE_EDITOR_SERVICE_SYMBOL));
+    select_spots_ = reinterpret_cast<SelectSpotShadowsFn>(::dlsym(lib.get(), game_spot_shadow_symbol));
+    spot_visibility_ = reinterpret_cast<SpotVisibilityFn>(::dlsym(lib.get(), game_spot_visibility_symbol));
+#endif
     library_handle_ = lib.release();
     api_ = api;
     module_name_ = api->module_name != nullptr ? api->module_name : "";
@@ -437,12 +462,18 @@ void LoadedGameModule::unload(GameplaySession* const session) noexcept {
         target_session->set_extension_callbacks({});
     }
     bound_session_ = nullptr;
+    editor_service_ = nullptr;
+    select_spots_ = nullptr;
+    spot_visibility_ = nullptr;
     if (api_ != nullptr && instance_id_ != 0U && api_->destroy_instance != nullptr) {
         api_->destroy_instance(instance_id_);
     }
     instance_id_ = 0U;
     api_ = nullptr;
     preview_ = nullptr;
+    if (dynamic_preview_ && lighting_id_) dynamic_preview_->destroy(lighting_id_);
+    dynamic_preview_ = nullptr;
+    lighting_id_ = 0;
     if (snow_ && snow_id_) snow_->destroy(snow_id_);
     snow_ = nullptr;
     snow_id_ = 0;

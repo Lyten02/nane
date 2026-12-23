@@ -2,6 +2,8 @@
 
 #include "vulkan_common.hpp"
 #include "gpu_buffer.hpp"
+#include "spot_shadow.hpp"
+#include <memory>
 #include "gpu_visibility.hpp"
 
 #include <cstdint>
@@ -28,6 +30,7 @@ struct FrameContext {
     std::array<std::uint64_t,2> snow_batch_revisions{};
     GpuBuffer lighting_uniform_buffer{}, voxel_job_buffer{}, voxel_dirty_buffer{};
     GpuBuffer local_light_buffer{};
+    std::unique_ptr<SpotShadowFrame> spot_shadow;
     GpuBuffer surface_buffer{};
     std::uint64_t surface_revision = 0, surface_tail_revision = 0;
     GpuBuffer local_light_cluster_buffer{};

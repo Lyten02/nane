@@ -437,6 +437,8 @@ void append_weather_tools(Json& tools) {
     Json snow{{"enabled", {{"type","boolean"}}}};
     for (const auto& f : snow_fields)
         snow[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
+    snow["fall_speed_percent"] = {{"type","integer"}, {"minimum",0}, {"maximum",max_snow_fall_speed_percent},
+                                   {"default",100}, {"description",snow_speed_hint}};
     for (const auto& f : snow_flake_fields)
         snow[f.key] = {{"type","integer"}, {"minimum",f.minimum}, {"maximum",f.maximum},
                        {"default",100}, {"description",f.description}};
@@ -1224,6 +1226,8 @@ void append_performance_tools(Json& tools) {
                 {"subsurface_strength", Json{{"type", "number"},
                     {"minimum", 0.0}, {"maximum", 1.0}}},
                 {"light_color", light_color_schema},
+                {"affect_gi", Json{{"type","boolean"}}},
+                {"cast_shadows", Json{{"type","boolean"}}},
                 {"intensity_candela", Json{{"type", "number"}, {"minimum", 0.0},
                                               {"maximum", 1'000'000.0}}},
                 {"light_range", Json{{"type", "number"}, {"minimum", 0.05},
@@ -1266,6 +1270,8 @@ void append_performance_tools(Json& tools) {
             {"subsurface_strength", Json{{"type", "number"},
                 {"minimum", 0.0}, {"maximum", 1.0}}},
             {"light_color", light_color_schema},
+            {"affect_gi", Json{{"type","boolean"}}},
+            {"cast_shadows", Json{{"type","boolean"}}},
             {"intensity_candela", Json{{"type", "number"}, {"minimum", 0.0},
                                           {"maximum", 1'000'000.0}}},
             {"light_range", Json{{"type", "number"}, {"minimum", 0.05},
@@ -2128,6 +2134,18 @@ void append_performance_tools(Json& tools) {
     const Json& arguments,
     McpCommand& command,
     std::string& error) {
+    const auto flag = [&](const char* name, bool& target, std::uint32_t bit) {
+        if (!arguments.contains(name)) return true;
+        if (!arguments[name].is_boolean()) {
+            error = std::string(name) + " must be boolean";
+            return false;
+        }
+        target = arguments[name].get<bool>();
+        command.edit_mask |= bit;
+        return true;
+    };
+    if (!flag("affect_gi",command.light.voxel_gi,McpCommand::edit_light_gi) ||
+        !flag("cast_shadows",command.light.cast_shadows,McpCommand::edit_spot_shadow)) return false;
     if (arguments.contains("light_color")) {
         glm::vec3 color{};
         if (!parse_vec3(arguments, "light_color", color) ||
@@ -4774,7 +4792,7 @@ void append_performance_tools(Json& tools) {
                 "translation", "rotation_degrees", "scale", "base_color",
                 "metallic", "roughness", "ambient_occlusion", "ior", "model",
                 "subsurface_profile", "subsurface_strength",
-                "light_color", "intensity_candela", "light_range",
+                "light_color", "intensity_candela", "light_range", "affect_gi", "cast_shadows",
                 "inner_cone_degrees", "outer_cone_degrees"})) {
             error = "create_node contains an unknown argument";
             return false;
@@ -4834,7 +4852,7 @@ void append_performance_tools(Json& tools) {
                 "rotation_degrees", "scale", "base_color", "metallic",
                 "roughness", "ambient_occlusion", "ior", "model",
                 "subsurface_profile", "subsurface_strength",
-                "light_color", "intensity_candela", "light_range",
+                "light_color", "intensity_candela", "light_range", "affect_gi", "cast_shadows",
                 "inner_cone_degrees", "outer_cone_degrees"}) ||
             !arguments.contains("id") ||
             !parse_node_handle(arguments["id"], command.node_id)) {

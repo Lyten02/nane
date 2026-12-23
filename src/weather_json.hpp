@@ -73,8 +73,8 @@ inline constexpr std::array snow_fields{
     SnowField{"intensity", &SnowSettings::intensity, 0, 1},
     SnowField{"blizzard", &SnowSettings::blizzard, 0, 1}
 };
-inline nlohmann::json snow_json(const SnowSettings& snow) {
-    nlohmann::json result{{"enabled", snow.enabled}};
+inline nlohmann::json snow_json(const SnowSettings& snow, std::uint8_t speed) {
+    nlohmann::json result{{"enabled", snow.enabled}, {"fall_speed_percent", speed}};
     for (const auto& f : snow_fields) result[f.key] = snow.*f.member;
     for (const auto& f : snow_flake_fields) result[f.key] = snow.*f.member;
     return result;
@@ -100,7 +100,7 @@ inline nlohmann::json weather_json(const WeatherSettings& settings) {
     nlohmann::json clouds{{"enabled", settings.clouds.enabled}};
     for (const auto& f : cloud_fields) clouds[f.key] = settings.clouds.*f.member;
     return {{"clouds", std::move(clouds)}, {"transition_seconds", settings.transition_seconds}, {"sea_state", settings.sea_state},
-            {"storm", storm_json(settings.storm)}, {"rain", rain_json(settings.rain)}, {"snow", snow_json(settings.snow)},
+            {"storm", storm_json(settings.storm)}, {"rain", rain_json(settings.rain)}, {"snow", snow_json(settings.snow, settings.rain.snow_fall_speed_percent)},
             {"moon", moon_json(settings.moon)}, {"starlight", settings.starlight},
             {"starlight_percent", settings.stars.fill}, {"star_brightness_percent", settings.stars.brightness},
             {"milky_way_percent", settings.stars.milky_way}};
@@ -117,7 +117,7 @@ inline nlohmann::json snow_cover_json(const SnowCoverSettings& cover) {
 }
 
 template<class Settings, class Fields>
-bool read_weather_fields(const nlohmann::json& object, Settings& settings, const Fields& fields) {
+bool read_weather_fields(const nlohmann::json& object, Settings& settings, const Fields& fields, std::uint8_t* snow_speed = nullptr) {
     for (const auto& [key, value] : object.items()) {
         if (key == "enabled") {
             if (!value.is_boolean()) return false;
@@ -147,6 +147,11 @@ bool read_weather_fields(const nlohmann::json& object, Settings& settings, const
         if (!value.is_number()) return false;
         if (field == fields.end()) {
             if constexpr (std::is_same_v<Settings, SnowSettings>) {
+                if (key == "fall_speed_percent" && snow_speed) {
+                    if (!value.is_number_integer() || value < 0 || value > max_snow_fall_speed_percent) return false;
+                    *snow_speed = value.template get<std::uint8_t>();
+                    continue;
+                }
                 const auto it = std::ranges::find_if(snow_flake_fields, [&](const auto& f) { return key == f.key; });
                 if (it == snow_flake_fields.end() || !value.is_number_integer() ||
                     value < it->minimum || value > it->maximum) return false;
@@ -195,7 +200,7 @@ inline bool read_weather(const nlohmann::json& source, WeatherSettings& target, 
         } else if (key == "snow_cover" && cover && value.is_object()) {
             if (!read_weather_fields(value, next_cover, snow_cover_fields)) return false;
         } else if (key == "snow" && value.is_object()) {
-            if (!read_weather_fields(value, next.snow, snow_fields)) return false;
+            if (!read_weather_fields(value, next.snow, snow_fields, &next.rain.snow_fall_speed_percent)) return false;
         } else if (key == "rain" && value.is_object()) {
             if (!read_weather_fields(value, next.rain, rain_fields)) return false;
         } else return false;

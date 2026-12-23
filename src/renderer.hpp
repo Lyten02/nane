@@ -134,7 +134,8 @@ public:
     [[nodiscard]] bool draw_frame(
         FrameTimings& timings,
         const glm::mat4& view_matrix,
-        ImDrawData* editor_draw_data = nullptr
+        ImDrawData* editor_draw_data = nullptr,
+        SpotShadowSelector spot_selector = {}
     );
     void record_metrics(const FrameTimings& timings) noexcept;
     [[nodiscard]] const LightingSettings &lighting_settings() const noexcept;

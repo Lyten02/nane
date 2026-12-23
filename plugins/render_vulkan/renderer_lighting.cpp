@@ -308,6 +308,7 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
         VkDescriptorSetLayoutBinding{8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
                                      VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
                                      nullptr},
+        VkDescriptorSetLayoutBinding{9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                      VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         VkDescriptorSetLayoutBinding{13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -334,7 +335,7 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
 void VulkanRenderer::create_lighting_pipelines() {
     const std::array sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, surface_data_.empty() ? 10U : 16U},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, surface_data_.empty() ? 12U : 18U},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, surface_data_.empty() ? 12U : 14U},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
     };
@@ -347,6 +348,16 @@ void VulkanRenderer::create_lighting_pipelines() {
     context_->set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_POOL, handle_value(lighting_pool_.get()),
                              "lighting descriptor pool");
     const auto layout = lighting_layout_.get();
+    // The lamp shader requires a 2D array even when the scene has no active lights.
+    VkImageViewCreateInfo fallback_view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    fallback_view.image = cloud_shadow_cache_.image();
+    fallback_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    fallback_view.format = cloud_shadow_cache_.format();
+    fallback_view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VK_CHECK(vkCreateImageView(context_->device(), &fallback_view, nullptr,
+                               spot_fallback_view_.put(context_->device(), vkDestroyImageView)));
+    const VkDescriptorImageInfo placeholder{cloud_shadow_cache_.sampler(), spot_fallback_view_.get(),
+                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     for (auto &frame : frames_) {
         const VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                                      nullptr, lighting_pool_.get(), 1, &layout};
@@ -439,6 +450,11 @@ void VulkanRenderer::create_lighting_pipelines() {
         vkUpdateDescriptorSets(
             context_->device(), static_cast<std::uint32_t>(writes.size()) - (surface_data_.empty() ? 2U : 0U),
             writes.data(), 0, nullptr);
+        // A valid descriptor even in scenes with no downlights. It is never sampled
+        // unless a marked light has a real per-flight depth image.
+        const VkWriteDescriptorSet fallback{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            frame.lighting_descriptor_set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &placeholder};
+        vkUpdateDescriptorSets(context_->device(), 1, &fallback, 0, nullptr);
     }
     const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VoxelPush)};
     const VkPipelineLayoutCreateInfo info{
@@ -479,6 +495,7 @@ void VulkanRenderer::create_lighting_pipelines() {
             destination.put(context_->device(), vkDestroyPipeline)));
         context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(destination.get()), name);
     };
+    if (authored_scene_enabled_) create_spot_shadows();
     make_compute("cluster_lights.comp.spv", local_light_cluster_pipeline_, "cluster local lights");
     make_compute("cloud_density_bake.comp.spv", cloud_density_bake_, "Bake cloud volume");
     make_compute("cloud_shadow_bake.comp.spv", cloud_shadow_bake_, "Bake cloud shadows");
@@ -804,7 +821,8 @@ void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 
     }
 }
 
-void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent) {
+void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent,
+                                      SpotShadowSelector spot_selector) {
     // The frame fence has retired all reads of this copy. A new snapshot
     // reaches each in-flight slot independently, even when the clock stops.
     if (!surface_data_.empty() && frame.surface_revision != surface_revision_) {
@@ -900,17 +918,48 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     const double hour = wrap_day_hour(lighting_settings_.hour);
     const auto daylight = lighting_settings_.dynamic ? evaluate_sun(hour, solar_orbit_, u, eye) : SunState{};
     const bool night = lighting_settings_.dynamic ? daylight.direction_intensity.y < 0 : hour < 6.0 || hour >= 18.0;
-    const bool local_lights_changed =
+    bool spot_changed = false;
+    if (frame.spot_shadow) {
+        auto& shadows = *frame.spot_shadow;
+        auto& requests = spot_shadow_->requests;
+        requests.selected.count = 0;
+        const auto size = lighting_settings_.shadow_resolution;
+        const auto format = spot_shadow_->depth_format;
+        if (has_shadow_spots_ && format != VK_FORMAT_UNDEFINED &&
+            local_light_backend_actual() != LocalLightBackend::off && mode_ != RunMode::instancing) {
+            const auto& limits = context_->properties().limits;
+            const auto bytes = VkDeviceSize(size) * size * (format == VK_FORMAT_D16_UNORM ? 2U : 4U);
+            const auto layers = std::min<VkDeviceSize>({limits.maxImageArrayLayers,
+                spot_shadow_->max_allocation / bytes});
+            requests.collect(spot_selector, std::span(local_lights_).first(local_lights_.size() - runtime_light_count_),
+                             eye, -rotation[2], night, static_cast<unsigned>(layers));
+        }
+        requests.retain_layers(shadows.spots);
+        spot_changed = !shadows.spots.same_layers(requests.selected);
+        shadows.spots.assign(requests.selected);
+        if (shadows.spots.count)
+            shadows.prepare_depth(*context_, frame.lighting_descriptor_set, size, format);
+    }
+    const bool local_lights_changed = spot_changed ||
         frame.local_light_revision != local_light_revision_ ||
         frame.local_lights_night != night;
     if (local_lights_changed) {
         if (!local_lights_.empty()) {
             local_lights_upload_.assign(local_lights_.begin(), local_lights_.end());
-            if (!night) {
-                for (auto &light : local_lights_upload_) {
-                    if (light.spot_scale_offset.z > 0.5F) {
-                        light.color_intensity.w = 0.0F;
-                    }
+            for (auto &light : local_lights_upload_) {
+                if (!night && light.spot_scale_offset.z > 0.5F) light.color_intensity.w = 0.0F;
+                if (light.spot_scale_offset.w == -2.F) {
+                    light.spot_scale_offset.w = 0.F;
+                    light.spot_scale_offset.z = 2.F; // Keep the same scattering profile with or without a shadow.
+                }
+            }
+            if (frame.spot_shadow) {
+                const auto& spots = frame.spot_shadow->spots;
+                for (unsigned layer = 0; layer < spots.count; ++layer) {
+                    const auto& light = spots.lights[layer];
+                    auto& params = local_lights_upload_[light.index].spot_scale_offset;
+                    params.z = 2.F + static_cast<float>(layer); // Preserve the downlight profile (z >= 2).
+                    params.w = -1.F - light.slope;
                 }
             }
             frame.local_light_buffer.write(
@@ -1204,6 +1253,15 @@ void VulkanRenderer::prepare_voxel_cascades(FrameContext &frame, glm::vec3 camer
                                    gi_last_cloud_gradient_ != u.cloud_gradient ||
                                    gi_last_gradient_blend_ != u.cloud_storm.z ||
                                    gi_last_cloud_variation_ != u.cloud_variation));
+    // Local emitters can change without a geometry edit or a clock tick.
+    // Coalesce moving lights at the existing per-cascade GI update rate.
+    if (gi_local_revision_ != frame.local_light_revision || gi_local_night_ != frame.local_lights_night ||
+        gi_local_light_count_ != u.local_light_counts.x || structural_change) {
+        gi_local_revision_ = frame.local_light_revision;
+        gi_local_night_ = frame.local_lights_night;
+        gi_local_light_count_ = u.local_light_counts.x;
+        for (auto &cascade : voxel_cascades_) cascade.relight = true;
+    }
     if (sun_changed || sky_changed || clouds_changed) {
         for (auto &cascade : voxel_cascades_) cascade.relight = true;
         gi_last_cloud_layer_ = u.cloud_layer;
@@ -1510,6 +1568,8 @@ void VulkanRenderer::record_voxel_light(VkCommandBuffer command, FrameContext &f
     ++lighting_statistics_.radiance_updates;
 }
 void VulkanRenderer::destroy_lighting() noexcept {
+    spot_shadow_.reset();
+    for (auto& frame : frames_) frame.spot_shadow.reset();
     cloud_density_bake_.reset();
     cloud_shadow_bake_.reset();
     local_light_cluster_pipeline_.reset();
@@ -1520,6 +1580,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
     lighting_pool_.reset();
     lighting_layout_.reset();
     voxel_storage_view_.reset();
+    spot_fallback_view_.reset();
     for (auto& map : snow_maps_) map.destroy();
     cloud_noise_.destroy();
     cloud_density_cache_.destroy();
@@ -1561,6 +1622,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
     local_light_bindings_.clear();
     local_lights_.clear();
     runtime_light_count_ = 0;
+    runtime_shadow_count_ = 0;
     runtime_emission_ = 0.F;
     (void)set_surface_data({});
     local_lights_upload_.clear();

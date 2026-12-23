@@ -1,4 +1,5 @@
 #include "editor_application.hpp"
+#include "editor_panels.hpp"
 #include "weather_control.hpp"
 #include "frame_plugins.hpp"
 #include "mcp_performance_json.hpp"
@@ -126,6 +127,8 @@ using Json = nlohmann::json;
             {"color", vec3_json(value.light.color)},
             {"intensity_candela", value.light.intensity_candela},
             {"range", value.light.range},
+            {"affect_gi", value.light.voxel_gi},
+            {"cast_shadows", value.light.cast_shadows},
             {"inner_cone_degrees", value.light.inner_cone_degrees},
             {"outer_cone_degrees", value.light.outer_cone_degrees},
         }},
@@ -453,6 +456,10 @@ using Json = nlohmann::json;
 void apply_light_patch(
     PunctualLight& light,
     const McpCommand& command) noexcept {
+    if ((command.edit_mask & McpCommand::edit_light_gi) != 0U)
+        light.voxel_gi = command.light.voxel_gi;
+    if ((command.edit_mask & McpCommand::edit_spot_shadow) != 0U)
+        light.cast_shadows = command.light.cast_shadows;
     if ((command.edit_mask & McpCommand::edit_light_color) != 0U)
         light.color = command.light.color;
     if ((command.edit_mask & McpCommand::edit_light_intensity) != 0U)
@@ -1028,6 +1035,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         if (ui_updated) {
             next_ui = frame_begin + ui_interval;
             ui_.synchronize_renderer(renderer_);
+            const editor_panels::Scope extensions(ui_.project_services, loaded_game_module_.editor_services());
             ui_.begin_frame(scene_, renderer_, camera_, ui_metrics_, frame_begin);
             draw_data = ui_.end_frame();
             draw_swapchain = renderer_.swapchain_generation();
@@ -1183,7 +1191,8 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         }
         const bool rendered = renderer_.draw_frame(
             timings, camera_.view_matrix(),
-            (ui_updated || ui_.main_has_scene() || renderer_.screenshot_pending()) ? draw_data : nullptr);
+            (ui_updated || ui_.main_has_scene() || renderer_.screenshot_pending()) ? draw_data : nullptr,
+            loaded_game_module_.spot_shadow_selector());
         plugins.after_render({.editor_preview = ui_.play_state() == EditorPlayState::edit, .submitted = rendered});
         if (const auto pick = renderer_.take_viewport_pick()) {
             if (!pick->result || !ui_.apply_viewport_pick(scene_, *pick)) {
@@ -1428,7 +1437,8 @@ void EditorApplication::synchronize_gameplay_state() {
             options_.camera_z_explicit
                 ? std::optional<double>(options_.camera_z)
                 : std::nullopt);
-        if (loaded_game_module_.lighting_preview()) {
+        if (loaded_game_module_.lighting_preview() || loaded_game_module_.dynamic_lighting_preview()) {
+            dynamic_lights_ready_ = false;
             static_cast<void>(renderer_.set_runtime_lights({}, 0.F));
             preview_light_scale_.reset();
             preview_light_count_ = 0;
@@ -1875,12 +1885,15 @@ void EditorApplication::execute_mcp_command(
         McpCommand::edit_subsurface_profile |
         McpCommand::edit_subsurface_strength;
     constexpr std::uint32_t light_edit_mask =
+        McpCommand::edit_light_gi |
         McpCommand::edit_light_color |
         McpCommand::edit_light_intensity |
         McpCommand::edit_light_range |
+        McpCommand::edit_spot_shadow |
         McpCommand::edit_spot_inner |
         McpCommand::edit_spot_outer;
     constexpr std::uint32_t spot_edit_mask =
+        McpCommand::edit_spot_shadow |
         McpCommand::edit_spot_inner |
         McpCommand::edit_spot_outer;
 
@@ -1995,6 +2008,8 @@ void EditorApplication::execute_mcp_command(
                  to_token(renderer_.local_light_backend_actual())},
                 {"local_light_assignments",
                  renderer_.local_light_statistics().assignments},
+                {"local_light_maximum_list",
+                 renderer_.local_light_statistics().maximum_list_length},
                 {"local_light_overflow_clusters",
                  renderer_.local_light_statistics().overflow_clusters},
                 {"local_light_dropped",
@@ -4438,7 +4453,22 @@ void EditorApplication::update_scene_snapshot() {
                                     view.models, scene_.instance_id());
         if (!snow_ready_) ui_.report_asset_error("Cannot prepare snow preview for the visible scene geometry.");
     }
-    if (const auto* preview = loaded_game_module_.lighting_preview()) {
+    dynamic_lights_ready_ = false;
+    // Size on snapshot changes only. The preview shares the local light
+    // buffer with authored nodes, including lights currently off by day.
+    if (loaded_game_module_.dynamic_lighting_preview() || loaded_game_module_.lighting_preview()) {
+        const auto used = std::min<std::size_t>(view.local_lights.size(), maximum_local_lights);
+        preview_lights_.resize(maximum_local_lights - used);
+    }
+    if (const auto* dynamic = loaded_game_module_.dynamic_lighting_preview()) {
+        preview_light_scale_.reset();
+        preview_light_count_ = 0;
+        dynamic_lights_ready_ = dynamic->sync(loaded_game_module_.lighting_instance(), ui_.asset_root(), scene_, view.models);
+        if (!dynamic_lights_ready_) {
+            static_cast<void>(renderer_.set_runtime_lights({}, 0.F));
+            ui_.report_asset_error("Cannot prepare project lighting preview for this scene.");
+        }
+    } else if (const auto* preview = loaded_game_module_.lighting_preview()) {
         preview_light_scale_.reset();
         preview_light_count_ = preview->collect(view.models, preview_lights_);
         if (preview_light_count_ > preview_lights_.size()) {
@@ -4477,12 +4507,24 @@ void EditorApplication::update_snow_preview(float delta_seconds) {
 }
 
 void EditorApplication::update_light_preview() {
-    const auto* preview = loaded_game_module_.lighting_preview();
-    if (!preview) return;
-    const float scale = preview_light_count_ ? preview->scale(renderer_.lighting_settings().hour) : 0.F;
-    if (preview_light_scale_ == scale) return;
-    const auto lights = std::span{preview_lights_}.first(preview_light_count_);
-    if (!renderer_.set_runtime_lights(lights, scale)) {
+    const double hour = renderer_.lighting_settings().hour;
+    float scale = 1.F;
+    if (const auto* dynamic = loaded_game_module_.dynamic_lighting_preview()) {
+        if (!dynamic_lights_ready_) return;
+        const auto pos = camera_.position();
+        const auto forward = camera_.forward();
+        const LightingPreviewFrame frame{hour, static_cast<float>(pos.x), static_cast<float>(pos.y),
+            static_cast<float>(pos.z), forward.x, forward.y, forward.z, renderer_.weather().snowfall()};
+        preview_light_count_ = dynamic->frame(loaded_game_module_.lighting_instance(), frame, preview_lights_, scale);
+    } else {
+        const auto* preview = loaded_game_module_.lighting_preview();
+        if (!preview) return;
+        scale = preview_light_count_ ? preview->scale(hour) : 0.F;
+        if (preview_light_scale_ == scale) return;
+    }
+    if (preview_light_count_ > preview_lights_.size() ||
+        !renderer_.set_runtime_lights(std::span{preview_lights_}.first(preview_light_count_), scale)) {
+        dynamic_lights_ready_ = false;
         static_cast<void>(renderer_.set_runtime_lights({}, 0.F));
         preview_light_count_ = 0;
         preview_light_scale_ = 0.F;

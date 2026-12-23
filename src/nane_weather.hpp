@@ -45,12 +45,20 @@ struct StormSettings {
 
 struct RainSettings {
     bool enabled = false;
+    // Shared precipitation storage: use a spare byte to keep WeatherV1 offsets.
+    // Only the snow channel edits this value, even when rain is unavailable.
+    std::uint8_t snow_fall_speed_percent = 100;
     float intensity = 0.65F;
     float fall_speed = 9.0F;
     float splashes = 1.0F;
     float volume = 0.8F;
     friend bool operator==(const RainSettings&, const RainSettings&) = default;
 };
+
+static_assert(sizeof(RainSettings) == 20 && offsetof(RainSettings, intensity) == 4);
+inline constexpr int max_snow_fall_speed_percent = 250;
+inline constexpr char snow_speed_hint[] =
+    "Vertical fall rate relative to the current weather. Wind and turbulence remain active at 0%.";
 
 struct SnowSettings {
     bool enabled = false;
@@ -127,6 +135,7 @@ inline bool valid_weather(const WeatherSettings& weather) noexcept {
         within(m.phase, 0, 1) && within(m.diameter_degrees, 0.1F, 45) &&
         within(m.intensity, 0, 16) &&
         std::ranges::all_of(m.color, [&](float v) { return within(v, 0, 1); }) &&
+        r.snow_fall_speed_percent <= max_snow_fall_speed_percent &&
         within(weather.snow.intensity, 0, 1) && within(weather.snow.blizzard, 0, 1) &&
         std::ranges::all_of(snow_flake_fields, [&](const auto& f) {
             const int value = weather.snow.*f.member;

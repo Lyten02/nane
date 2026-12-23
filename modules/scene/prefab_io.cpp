@@ -919,7 +919,9 @@ bool save_prefab_file(
                 if (node.light.night_only) {
                     encoded["light"]["night_only"] = true;
                 }
+                if (!node.light.voxel_gi) encoded["light"]["voxel_gi"] = false;
                 if (node.kind == SceneNodeKind::spot_light) {
+                    if (node.light.cast_shadows) encoded["light"]["cast_shadows"] = true;
                     encoded["light"]["inner_cone_degrees"] =
                         node.light.inner_cone_degrees;
                     encoded["light"]["outer_cone_degrees"] =
@@ -1329,6 +1331,23 @@ bool instantiate_prefab_file(
                     return false;
                 }
                 light.color = {lc[0], lc[1], lc[2]};
+                if (lj.contains("voxel_gi")) {
+                    if (!lj["voxel_gi"].is_boolean()) {
+                        error = "Light voxel_gi must be boolean.";
+                        return false;
+                    }
+                    light.voxel_gi = lj["voxel_gi"].get<bool>();
+                }
+                // Read the old experimental name, always write the method-independent property.
+                const char* shadow_key = lj.contains("cast_shadows") ? "cast_shadows" : "ray_shadow";
+                if (lj.contains(shadow_key)) {
+                    if (!is_spot || !lj[shadow_key].is_boolean() ||
+                        (lj.contains("cast_shadows") && lj.contains("ray_shadow"))) {
+                        error = "Expected a single boolean cast_shadows property on a spot light.";
+                        return false;
+                    }
+                    light.cast_shadows = lj[shadow_key].get<bool>();
+                }
                 if (lj.contains("night_only")) {
                     if (!lj["night_only"].is_boolean()) {
                         error = "Prefab light night_only must be boolean.";

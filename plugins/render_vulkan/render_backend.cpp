@@ -78,9 +78,10 @@ ModelVertexFormat Renderer::model_vertex_format_actual() const noexcept {
 bool Renderer::draw_frame(
         FrameTimings& timings,
         const glm::mat4& view_matrix,
-        ImDrawData* editor_draw_data
+        ImDrawData* editor_draw_data,
+        SpotShadowSelector spot_selector
     ) {
-    return state_->renderer.draw_frame(timings, view_matrix, editor_draw_data);
+    return state_->renderer.draw_frame(timings, view_matrix, spot_selector, editor_draw_data);
 }
 
 void Renderer::record_metrics(const FrameTimings& timings) noexcept {

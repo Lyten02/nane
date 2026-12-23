@@ -1128,7 +1128,9 @@ bool save_scene_file(
             if (node.light.night_only) {
                 encoded["light"]["night_only"] = true;
             }
+            if (!node.light.voxel_gi) encoded["light"]["voxel_gi"] = false;
             if (node.kind == SceneNodeKind::spot_light) {
+                if (node.light.cast_shadows) encoded["light"]["cast_shadows"] = true;
                 encoded["light"]["inner_cone_degrees"] =
                     node.light.inner_cone_degrees;
                 encoded["light"]["outer_cone_degrees"] =
@@ -1464,7 +1466,8 @@ bool load_scene_file(
                 const Json& light_json = encoded["light"];
                 const bool has_night_only = light_json.contains("night_only");
                 const std::size_t expected_size = (is_spot ? 5U : 3U) +
-                    (has_night_only ? 1U : 0U);
+                    (has_night_only ? 1U : 0U) + (light_json.contains("voxel_gi") ? 1U : 0U) +
+                    ((light_json.contains("cast_shadows") || light_json.contains("ray_shadow")) ? 1U : 0U);
                 if (light_json.size() != expected_size ||
                     !light_json.contains("color") ||
                     !light_json.contains("intensity_candela") ||
@@ -1489,6 +1492,23 @@ bool load_scene_file(
                     return false;
                 }
                 light.color = {light_color[0], light_color[1], light_color[2]};
+                if (light_json.contains("voxel_gi")) {
+                    if (!light_json["voxel_gi"].is_boolean()) {
+                        error = "Light voxel_gi must be boolean.";
+                        return false;
+                    }
+                    light.voxel_gi = light_json["voxel_gi"].get<bool>();
+                }
+                // Read the old experimental name, always write the method-independent property.
+                const char* shadow_key = light_json.contains("cast_shadows") ? "cast_shadows" : "ray_shadow";
+                if (light_json.contains(shadow_key)) {
+                    if (!is_spot || !light_json[shadow_key].is_boolean() ||
+                        (light_json.contains("cast_shadows") && light_json.contains("ray_shadow"))) {
+                        error = "Expected a single boolean cast_shadows property on a spot light.";
+                        return false;
+                    }
+                    light.cast_shadows = light_json[shadow_key].get<bool>();
+                }
                 if (has_night_only) {
                     light.night_only = light_json["night_only"].get<bool>();
                 }

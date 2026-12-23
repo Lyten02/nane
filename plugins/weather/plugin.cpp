@@ -118,7 +118,7 @@ void prepare(const WeatherChannels& channels, WeatherSettings& s) noexcept {
         s.clouds.enabled = false;
         s.storm = {};
     }
-    if (!channels.rain) s.rain = {};
+    if (!channels.rain) s.rain = {.snow_fall_speed_percent = s.rain.snow_fall_speed_percent};
     if (!channels.snow) s.snow = {};
 }
 

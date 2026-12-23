@@ -173,7 +173,7 @@ void GpuTexture::create_render_target(
     const VkImageUsageFlags usage,
     const VkImageAspectFlags aspect_mask,
     const VkFilter filter,
-    const std::string_view debug_name) {
+    const std::string_view debug_name, const std::uint32_t array_layers) {
     create_impl(
         context,
         width,
@@ -187,7 +187,7 @@ void GpuTexture::create_render_target(
         VK_FALSE,
         VK_COMPARE_OP_ALWAYS,
         VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
-        debug_name);
+        debug_name, 1U, VK_SAMPLE_COUNT_1_BIT, true, array_layers);
 }
 
 void GpuTexture::create_multisampled_render_target(
@@ -272,7 +272,8 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
                              const VkSamplerAddressMode address_mode, const VkBool32 compare_enable,
                              const VkCompareOp compare_op, const VkBorderColor border_color,
                              const std::string_view debug_name, const std::uint32_t depth,
-                             const VkSampleCountFlagBits samples, const bool linear_mipmaps) {
+                             const VkSampleCountFlagBits samples, const bool linear_mipmaps,
+                             const std::uint32_t array_layers) {
     destroy();
     if (width == 0U || height == 0U || mip_levels == 0U) {
         fatal("Attempted to create a zero-sized GPU texture.");
@@ -297,6 +298,10 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
     aspect_mask_ = aspect_mask;
     samples_ = samples;
 
+    // An explicit single layer still needs a 2D-array view for sampler2DArray.
+    const auto layers = array_layers ? array_layers : 1U;
+    if (array_layers && (depth != 1 || layers > context.properties().limits.maxImageArrayLayers))
+        fatal("Unsupported texture array dimensions");
     const VkImageCreateInfo image_info{
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
@@ -305,7 +310,7 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
         .format = format,
         .extent = VkExtent3D{width, height, depth},
         .mipLevels = mip_levels,
-        .arrayLayers = 1,
+        .arrayLayers = layers,
         .samples = samples,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage,
@@ -349,7 +354,8 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
         .pNext = nullptr,
         .flags = 0,
         .image = image_,
-        .viewType = depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
+        .viewType = array_layers ? VK_IMAGE_VIEW_TYPE_2D_ARRAY :
+                    depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
         .format = format,
         .components =
             VkComponentMapping{
@@ -364,7 +370,7 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
                 .baseMipLevel = 0,
                 .levelCount = mip_levels,
                 .baseArrayLayer = 0,
-                .layerCount = 1,
+                .layerCount = layers,
             },
     };
     const VkResult view_result = vkCreateImageView(

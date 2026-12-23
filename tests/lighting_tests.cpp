@@ -1,6 +1,7 @@
 #include "provider_project.hpp"
 #include "lighting.hpp"
 #include "shadow_coverage.hpp"
+#include "spot_depth_cache.hpp"
 #include "snow_surface.hpp"
 #include "weather_json.hpp"
 #include "ocean_spectrum.hpp"
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <glm/gtc/matrix_transform.hpp>
 #include <limits>
+#include <memory>
 namespace {
 void expect(bool ok, const char *message) {
     if (!ok) {
@@ -22,6 +24,92 @@ void expect(bool ok, const char *message) {
 } // namespace
 int main(int argc, char** argv) {
     const ProviderProject project(argc, argv);
+    {
+        nane::SpotVisibility profile{};
+        profile.enable(0);
+        profile.enable(511);
+        profile.enable(512);
+        profile.enable(nane::maximum_local_lights - 1);
+        profile.enable(nane::maximum_local_lights);
+        expect(profile.mask[0] == 1U && profile.mask[15] == (1U << 31) &&
+               profile.mask[16] == 1U && profile.mask.back() == (1U << 31),
+               "visibility mask spans the entire authored light buffer independently of shadows");
+    }
+    {
+        auto requests = std::make_unique<nane::SpotShadowRequests>();
+        std::array<nane::GpuPunctualLight, 40> lights{};
+        for (auto& light : lights) {
+            light.direction_type = {0, -1, 0, 1};
+            light.spot_scale_offset = {2, -1, 0, 0};
+            light.color_intensity.w = 1;
+        }
+        lights[39].position_range.x = 500;
+        const nane::SpotShadowSelector all{
+            [](std::uint64_t, bool, const nane::SpotShadowView& view, std::span<std::uint32_t> out) noexcept {
+                for (unsigned i = 0; i < out.size(); ++i)
+                    out[i] = static_cast<unsigned>(view.candidates.size()) - i - 1;
+                return out.size();
+            }};
+        requests->collect(all, lights, {}, {}, true, 40);
+        expect(requests->selected.count == 40 && requests->selected.lights[0].index == 39,
+               "project selects unmarked spots in its own order without a distance or mask cutoff");
+        requests->collect(all, lights, {}, {}, true, 3);
+        expect(requests->selected.count == 3 && requests->selected.lights[2].index == 37,
+               "device layer capacity is passed to the selector");
+        requests->collect({}, lights, {}, {}, true, 40);
+        expect(!requests->selected.count, "no stale requests after module unload");
+        lights[8].spot_scale_offset.w = lights[30].spot_scale_offset.w = -2;
+        requests->collect({}, lights, {}, {}, true, 40);
+        expect(requests->selected.count == 2 && requests->selected.lights[0].index == 8,
+               "authored spots cast shadows without a project selector");
+        auto previous = std::make_unique<nane::SpotShadowSet>();
+        previous->assign(requests->selected);
+        std::swap(requests->selected.lights[0], requests->selected.lights[1]);
+        requests->retain_layers(*previous);
+        expect(requests->selected.same_layers(*previous), "priority reorder preserves allocated layers");
+        requests->collect({[](std::uint64_t, bool, const nane::SpotShadowView&,
+                               std::span<std::uint32_t> out) noexcept -> std::size_t {
+                out[0] = out[1] = 4; out[2] = 9999; return 3;
+            }}, lights, {}, {}, true, 40);
+        expect(requests->selected.count == 1 && requests->selected.lights[0].index == 4,
+               "discard invalid and duplicate project requests");
+    }
+    {
+        auto history = std::make_unique<nane::SpotDepthCache>();
+        auto spots = std::make_unique<nane::SpotShadowSet>();
+        spots->count = 2;
+        spots->lights[0] = {3,{0,10,0,20},1};
+        spots->lights[1] = {5,{100,10,0,20},1};
+        std::array<nane::SpotRegion,2> regions{};
+        std::array<nane::SpotDepthCache::Caster,2> casters{};
+        casters[0].bounds.center = {-4,0,0};
+        casters[1].order = 1;
+        casters[1].bounds.center = {100,1,0};
+        const auto tick = [&](unsigned first=0,unsigned revision=1) {
+            history->update(*spots,512,revision,std::span(casters).subspan(first),regions);
+        };
+        tick();
+        expect(regions[0].right == 512 && regions[1].bottom == 512, "first use initializes the entire image");
+        tick();
+        expect(regions[0].empty() && regions[1].empty(), "no work for a static scene");
+        casters[0].bounds.center.x = 4;
+        tick();
+        expect(regions[0].left < 154 && regions[0].right > 358 && regions[0].top > 0 && regions[1].empty(),
+               "update old and new footprints without invalidating unrelated lights");
+        casters[0].pose++;
+        tick();
+        expect(!regions[0].empty() && regions[0].left > 256 && regions[1].empty(), "pose can change inside identical bounds");
+        tick(1);
+        expect(!regions[0].empty() && regions[1].empty(), "clear removed silhouette");
+        spots->lights[1].position_range.x += 1.F;
+        tick(1);
+        expect(regions[0].empty() && regions[1].right == 512, "moved light refreshes one complete layer");
+        tick(1,2);
+        expect(regions[0].right == 512 && regions[1].right == 512, "scene rebuild drops history");
+        history->initialized = false;
+        tick(1,2);
+        expect(regions[0].right == 512 && regions[1].right == 512, "resource recreation drops history");
+    }
     {
         nane::WeatherSystem empty;
         nane::WeatherSettings all;
@@ -150,6 +238,15 @@ int main(int argc, char** argv) {
                "moving a gameplay light retains its authored photometry and cone");
         expect(!set_punctual_light_pose(gpu, {9, 8, 7}, {0, 0, 0}) && gpu.position_range.x == 1,
                "a degenerate light pose preserves the last valid light");
+        expect(gpu.spot_scale_offset.w == 0.F, "ordinary spot does not request a shadow map");
+        spot.cast_shadows = true;
+        spot.voxel_gi = false;
+        spot.night_only = true;
+        expect(make_gpu_punctual_light(spot,PunctualLightType::spot,world,gpu) &&
+               gpu.spot_scale_offset.w == -2.F && gpu.spot_scale_offset.z == 1.F && gpu.direction_type.w == 2.F,
+               "spot shadows are independent of GI and night settings");
+        expect(make_gpu_punctual_light(spot,PunctualLightType::point,world,gpu) &&
+               gpu.spot_scale_offset.w == 0.F && gpu.direction_type.w == -1.F, "direct-only point retains its type and cannot request a spot map");
         spot.outer_cone_degrees = spot.inner_cone_degrees;
         expect(!valid_punctual_light(spot, PunctualLightType::spot) &&
                    !make_gpu_punctual_light(spot, PunctualLightType::spot, world, gpu),
@@ -696,11 +793,19 @@ int main(int argc, char** argv) {
         expect(read_weather({{"snow", {{"enabled",true}, {"blizzard",1}, {"intensity",1}}}}, settings),
                "snow is independently authorable");
         expect(settings.snow == SnowSettings{true,1.F,1.F} && settings.snow.flake_size_percent == 100 &&
-               settings.snow.size_spread_percent == 100 && settings.snow.turbulence_percent == 100,
+               settings.snow.size_spread_percent == 100 && settings.snow.turbulence_percent == 100 &&
+               settings.rain.snow_fall_speed_percent == 100,
                "legacy scenes use original flakes");
         expect(read_weather({{"snow", {{"flake_size_percent",160}, {"size_spread_percent",0},
                                       {"turbulence_percent",220}}}}, settings), "edit individual flake controls");
+        expect(read_weather({{"snow", {{"fall_speed_percent",50}}}}, settings) &&
+               settings.snow.turbulence_percent == 220 && settings.rain.snow_fall_speed_percent == 50,
+               "fall speed preserves turbulence");
         const auto saved_flakes = settings;
+        for (const auto& bad : nlohmann::json::array({-1, 251, 2.5})) {
+            expect(!read_weather({{"snow", {{"fall_speed_percent",bad}}}}, settings) &&
+                   settings == saved_flakes, "invalid fall speed is atomic");
+        }
         for (const auto& f : snow_flake_fields) {
             for (const auto bad : {f.minimum-1, f.maximum+1}) {
                 expect(!read_weather({{"snow", {{"enabled",false}, {f.key,bad}}}}, settings) &&
@@ -738,11 +843,27 @@ int main(int argc, char** argv) {
             weather.advance(1);
             expect(std::abs(weather.snowfall()-0.5F) < 1e-5F && weather.rainfall() == 0, "independent snow transition");
             expect(weather.snow().flake_size_percent == 130 && weather.snow().size_spread_percent == 50 &&
-                   weather.snow().turbulence_percent == 160, "flake settings blend at mid-transition");
+                   weather.rain().snow_fall_speed_percent == 75 && weather.snow().turbulence_percent == 160, "flake settings blend at mid-transition");
             const auto offset = weather.snow_offset();
             weather.set_paused(true);
             weather.advance(1);
             expect(weather.snow_offset() == offset && weather.snowfall() > 0, "paused snow stays visible and stationary");
+            WeatherSystem sample(project.services);
+            for (int speed : {0, 50, 100, 250}) {
+                settings.rain.snow_fall_speed_percent = static_cast<std::uint8_t>(speed);
+                settings.snow.turbulence_percent = 0;
+                sample.reset(settings);
+                sample.advance(1);
+                const auto drift = sample.snow_offset();
+                const double phase = sample.snow_phase();
+                expect(std::abs(drift[1] + 2.5 * speed / 100.) < 1e-6 && phase > 0 && drift[0] != 0,
+                       "fall speed scales vertical drift only");
+                settings.snow.turbulence_percent = 250;
+                sample.reset(settings);
+                sample.advance(1);
+                expect(sample.snow_offset() == drift && sample.snow_phase() == phase &&
+                       sample.snow().turbulence_percent == 250, "turbulence preserves drift and phase");
+            }
         }
     }
     {

@@ -310,6 +310,8 @@ struct McpCommand {
     static constexpr std::uint32_t edit_spot_outer = 1U << 16U;
     static constexpr std::uint32_t edit_subsurface_profile = 1U << 17U;
     static constexpr std::uint32_t edit_subsurface_strength = 1U << 18U;
+    static constexpr std::uint32_t edit_light_gi = 1U << 19U;
+    static constexpr std::uint32_t edit_spot_shadow = 1U << 20U;
 
     std::uint64_t token = 0;
     McpCommandType type = McpCommandType::debug_get_state;

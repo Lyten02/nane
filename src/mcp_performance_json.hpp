@@ -20,6 +20,7 @@ namespace nane {
         {"gpu_light_culling_ms", timings.gpu_light_culling_ms},
         {"gpu_workload_ms", timings.gpu_workload_ms},
         {"gpu_shadow_ms", timings.gpu_shadow_ms},
+        {"gpu_spot_raster_ms", timings.gpu_spot_raster_ms},
         {"gpu_postprocess_ms", timings.gpu_postprocess_ms},
         {"gpu_display_ms", timings.gpu_display_ms},
         {"gpu_exposure_ms", timings.gpu_exposure_ms},

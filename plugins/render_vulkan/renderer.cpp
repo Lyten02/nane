@@ -13,6 +13,7 @@
 #include "pbr_material.hpp"
 #include "model_lod.hpp"
 #include "packed_model_vertex.hpp"
+#include <meshoptimizer.h>
 #include "terrain_height.hpp"
 #include "texture_bc_formats.hpp"
 #include "texture_compression.hpp"
@@ -222,7 +223,10 @@ static_assert(wind_frame_offset == 15312); // std140 NANE_WIND_FRAME in grass_ve
 struct alignas(16) WindFrame {
     glm::vec4 forcing, previous_forcing, pixel_plane, previous_pixel_plane;
 };
-constexpr auto frame_uniform_bytes = wind_frame_offset + sizeof(WindFrame);
+constexpr auto spot_visibility_offset = wind_frame_offset + sizeof(WindFrame);
+static_assert(spot_visibility_offset == 15376 && offsetof(SpotVisibility, mask) == 16);
+static_assert(sizeof(SpotVisibility) == 16 + 32 * 16); // std140 vec4 + uvec4[32] in point_volume.vert
+constexpr auto frame_uniform_bytes = spot_visibility_offset + sizeof(SpotVisibility);
 static_assert(frame_uniform_bytes <= 16384); // Vulkan minimum maxUniformBufferRange
 constexpr unsigned inland_grid_vertices = 6 * 16 * 64;
 static_assert(offsetof(FrameUniforms, surface_seconds) == 464);
@@ -462,6 +466,8 @@ enum TimestampQuery : std::uint32_t {
     timestamp_hair_end,
     timestamp_tressfx_begin,
     timestamp_tressfx_end,
+    timestamp_spot_begin,
+    timestamp_spot_end,
     timestamp_query_count,
 };
 
@@ -2957,6 +2963,13 @@ void VulkanRenderer::record_model_skinning(
         }
         return false;
     };
+    const auto spot_caster = [&](const SkinnedNodeSlot& slot) {
+        if (!frame.spot_shadow || !frame.spot_shadow->spots.count || slot.asset_index >= editor_model_assets_.size()) return false;
+        TransformRows rows{};
+        if (!slot_transform(slot,rows)) return false;
+        return frame.spot_shadow->overlaps(transform_bounds(slot.posed_bounds.value_or(
+            editor_model_assets_[slot.asset_index].bounds),rows.x,rows.y,rows.z));
+    };
     const auto slot_intersects_active_frustum =
         [&](const SkinnedNodeSlot& target_slot, const EditorModelAsset& target_asset,
             bool& simulate_hair) noexcept -> bool {
@@ -3052,7 +3065,8 @@ void VulkanRenderer::record_model_skinning(
     for (SkinnedNodeSlot& slot : skinned_node_slots_) {
         slot.hair_dispatch = false;
         bool simulate_hair = slot.hair_history_vertices != 0U;
-        const auto vertices = cpu_lods && slot.required_vertices ? slot.required_vertices : slot.vertex_count;
+        const bool needs_spot = spot_caster(slot);
+        const auto vertices = cpu_lods && !needs_spot && slot.required_vertices ? slot.required_vertices : slot.vertex_count;
         const bool expanded = vertices > slot.last_skinned_vertices;
         if ((!simulate_hair && !expanded && slot.initialized_prev_pool && slot.dirty_pools_remaining == 0U) ||
             slot.asset_index >= editor_model_assets_.size() ||
@@ -3065,12 +3079,12 @@ void VulkanRenderer::record_model_skinning(
             asset.skin_asset_set == VK_NULL_HANDLE) {
             continue;
         }
-        const bool reduced = plan && asset.skinned_lods && !asset.tressfx.present();
+        const bool reduced = plan && !needs_spot && asset.skinned_lods && !asset.tressfx.present();
         simulate_hair = simulate_hair && hair_render_settings_.mode != HairMode::mesh &&
             !reduced && tressfx_pipeline_.get() != VK_NULL_HANDLE &&
             slot.hair_history_vertices == asset.tressfx.history_vertices() &&
             vertices >= asset.tressfx.first_vertex + slot.hair_history_vertices * (asset.tressfx.followers + 1U);
-        if (!reduced && !slot_intersects_active_frustum(slot, asset, simulate_hair)) {
+        if (!reduced && !slot_intersects_active_frustum(slot, asset, simulate_hair) && !needs_spot) {
             slot.initialized_prev_pool = false;
             continue;
         }
@@ -3895,9 +3909,35 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         0,
         "editor imported model vertex buffer");
+    // Build a small, position-only index LOD for the light, never replacing
+    // camera indices or skin weights. At street scale one texel covers several
+    // centimetres. Keep the original geometry for large architectural shells.
+    std::vector<std::uint32_t> spot_indices;
+    if (has_shadow_spots_ && (model.is_skinned() || largest_dimension <= 9.F)) {
+        const auto budget = std::min<VkDeviceSize>({spot_index_budget(model),
+            (maximum_single_editor_model_gpu_bytes - gpu_asset.gpu_bytes) / 4,
+            (maximum_editor_model_gpu_bytes - editor_model_gpu_bytes_ - gpu_bytes) / 4});
+        std::vector<std::uint32_t> scratch;
+        for (auto& part : gpu_asset.submeshes) {
+            if (part.index_count < 2400 || part.index_count > 3000000 || part.impostor_sphere.w < 0 ||
+                part.coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask) ||
+                part.material.model == MaterialModel::strand_hair || part.material.model == MaterialModel::gpu_grass)
+                continue;
+            scratch.resize(part.index_count);
+            const auto count = meshopt_simplifySloppy(scratch.data(),model.indices.data()+part.first_index,
+                part.index_count,model.vertices.front().position.data(),model.vertices.size(),sizeof(CookedModelVertex),
+                nullptr,std::clamp(part.index_count/16U,300U,4800U),.018F,nullptr);
+            if (count < 12 || count >= part.index_count || count > budget - spot_indices.size()) continue;
+            part.spot_first = static_cast<unsigned>(model.indices.size()+spot_indices.size());
+            part.spot_count = static_cast<unsigned>(count);
+            spot_indices.insert(spot_indices.end(),scratch.begin(),scratch.begin()+count);
+        }
+    }
+    const VkDeviceSize spot_bytes = spot_indices.size()*sizeof(std::uint32_t);
+    gpu_asset.gpu_bytes += spot_bytes;
     gpu_asset.index_buffer.create(
         *context_,
-        static_cast<VkDeviceSize>(index_bytes),
+        static_cast<VkDeviceSize>(index_bytes) + spot_bytes,
         VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
@@ -3953,9 +3993,12 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         gpu_asset.animation_refs = model.animation_refs;
         gpu_asset.animations = model.animations;
     }
-    upload_to_device_buffer(
-        gpu_asset.index_buffer,
-        std::as_bytes(std::span{model.indices}));
+    if (spot_indices.empty()) upload_to_device_buffer(gpu_asset.index_buffer,std::as_bytes(std::span{model.indices}));
+    else {
+        std::vector<std::uint32_t> combined(model.indices.begin(),model.indices.end());
+        combined.insert(combined.end(),spot_indices.begin(),spot_indices.end());
+        upload_to_device_buffer(gpu_asset.index_buffer,std::as_bytes(std::span{combined}));
+    }
     if (fiber_bytes) {
         gpu_asset.fiber_index_buffer.create(*context_,fiber_bytes,
             VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -3968,7 +4011,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     editor_model_assets_.push_back(std::move(gpu_asset));
     editor_model_asset_lookup_.emplace(
         editor_model_assets_[asset_index].relative_path, asset_index);
-    editor_model_gpu_bytes_ += gpu_bytes;
+    editor_model_gpu_bytes_ += gpu_bytes + spot_bytes;
     if (use_meshlets) meshlet_gpu_bytes_ += meshlet_bytes;
     spom_material_count_ += spom_submeshes;
     return asset_index;
@@ -4211,11 +4254,14 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     scene_metadata_.clear();
     local_lights_.clear();
     runtime_light_count_ = 0;
+    runtime_shadow_count_ = 0;
     runtime_emission_ = 0.F;
     (void)set_surface_data({});
     point_shadow_valid_.fill(false);
     local_light_bindings_.clear();
+    has_shadow_spots_ = false;
     for (const ScenePunctualLight& light : view.local_lights) {
+        has_shadow_spots_ |= light.gpu.direction_type.w > .5F;
         if (light.id) local_light_bindings_.push_back({light.id, local_lights_.size()});
         local_lights_.push_back(light.gpu);
     }
@@ -7099,7 +7145,8 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
     };
     if (first) begin();
 #if NANE_EDITOR_ENABLED
-    const auto count = lighting_uniforms_.local_light_counts.z;
+    const auto count = lighting_uniforms_.local_light_counts.z ? runtime_shadow_count_ : 0U;
+    const auto first_point = local_lights_.size() - runtime_light_count_;
     if (count && point_shadow_pipeline_ && editor_scene_instances_.size() == scene_metadata_.size()) {
         const ViewFrustum camera(frame.rendered_view_projection);
         // A skinned model in the editor can be in bind pose for thousands of
@@ -7111,7 +7158,7 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
             bool complete = true;
             for (std::uint32_t i = 0; i < count; ++i) {
                 if (point_shadow_valid_[i]) continue;
-                const auto& sphere = local_lights_[local_lights_.size() - count + i].position_range;
+                const auto& sphere = local_lights_[first_point + i].position_range;
                 if (camera.intersects(Bounds{glm::vec3(sphere), glm::vec3(sphere.w)})) {
                     complete = false;
                     break;
@@ -7148,7 +7195,7 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
             }
         }
         for (std::uint32_t i = 0; i < count; ++i) {
-            const auto& light = local_lights_[local_lights_.size() - count + i];
+            const auto& light = local_lights_[first_point + i];
             const glm::vec3 eye(light.position_range);
             const float radius = light.position_range.w;
             if (!camera.intersects(Bounds{eye, glm::vec3(radius)})) {
@@ -8372,7 +8419,7 @@ void VulkanRenderer::record_depth_effect(
     const VkExtent2D extent, GraphicsPipeline* pipeline,
     const std::span<const std::byte> constants, const bool sample_color,
     const std::uint32_t vertices, const std::uint32_t instances,
-    const bool keep_color_attachment) {
+    const bool keep_color_attachment, const std::uint32_t first_instance) {
     constexpr auto sampled_stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     if (sample_color) {
         // The current slot's reconstruction target is scratch until SMAA/FSR writes
@@ -8464,7 +8511,7 @@ void VulkanRenderer::record_depth_effect(
                 ? &resources.fog_set : &resources.descriptor_set, 0U, nullptr);
         if (!constants.empty()) vkCmdPushConstants(command_buffer, post_process_pipeline_layout_,
             VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0U, static_cast<std::uint32_t>(constants.size()), constants.data());
-        vkCmdDraw(command_buffer, vertices, instances, 0U, 0U);
+        vkCmdDraw(command_buffer, vertices, instances, 0U, first_instance);
     }
     vkCmdEndRendering(command_buffer);
     if (trace || !keep_color_attachment) {
@@ -8680,7 +8727,7 @@ void VulkanRenderer::read_exposure_state(FrameContext& frame) {
 
 void VulkanRenderer::update_frame_uniform(
     FrameContext& frame,
-    const glm::mat4& view_matrix) {
+    const glm::mat4& view_matrix, SpotShadowSelector spot_selector) {
     const VkExtent2D display_extent = scene_output_extent();
     current_render_extent_ = display_extent;
     current_jitter_ = {};
@@ -8745,7 +8792,19 @@ void VulkanRenderer::update_frame_uniform(
         update_sky_occluders(eye);
     }
 #endif
-    prepare_lighting(frame, view_matrix, extent);
+    prepare_lighting(frame, view_matrix, extent, spot_selector);
+    SpotVisibility visibility{};
+    const auto counts = lighting_uniforms_.local_light_counts;
+    if (spot_selector.visibility && counts.x > counts.z && fog_supported_ && mode_ == RunMode::scene) {
+        spot_selector.visibility(spot_selector.instance, spot_selector.preview,
+            std::span(local_lights_).first(counts.x - counts.z), visibility);
+        const auto valid = [](float x) { return std::isfinite(x) && x >= 0.F; };
+        if (!valid(visibility.detail_m) || !valid(visibility.cone_m) ||
+            !valid(visibility.halo_m) || !valid(visibility.halo_gain)) visibility = {};
+    }
+    spot_impostors_active_ = (visibility.cone_m > 0.F || (visibility.halo_m > 0.F && visibility.halo_gain > 0.F)) &&
+        std::any_of(visibility.mask.begin(), visibility.mask.end(), [](auto word) { return word != 0; });
+    frame.uniform_buffer.write(std::as_bytes(std::span{&visibility, 1}), spot_visibility_offset);
     const auto& clouds = weather_.clouds();
     const float heading = glm::radians(weather_.available() ? clouds.wind_direction : 33.6900675F);
     const float force = wind_force(weather_.available() ? clouds.wind_speed : 16.F);
@@ -11616,7 +11675,7 @@ void VulkanRenderer::destroy_pipeline() noexcept {
 
 bool VulkanRenderer::draw_frame(
     FrameTimings& timings,
-    const glm::mat4& view_matrix
+    const glm::mat4& view_matrix, SpotShadowSelector spot_selector
 #if NANE_EDITOR_ENABLED
     ,
     ImDrawData* editor_draw_data
@@ -11784,7 +11843,7 @@ bool VulkanRenderer::draw_frame(
     }
 
     begin = Clock::now();
-    if (editor_scene_visible_) update_frame_uniform(frame, view_matrix);
+    if (editor_scene_visible_) update_frame_uniform(frame, view_matrix, spot_selector);
     timings.scene_prepare_ms = milliseconds(begin, Clock::now());
 #if NANE_EDITOR_ENABLED
     frame.game_ui_vertex_count = static_cast<std::uint32_t>(
@@ -11923,6 +11982,12 @@ void VulkanRenderer::read_gpu_timestamps(
     };
     timings.gpu_frame_ms =
         elapsed(timestamp_frame_begin, timestamp_frame_end);
+    if (frame.spot_shadow && frame.spot_shadow->recorded) {
+        const auto result = vkGetQueryPoolResults(context_->device(), frame.timestamp_queries, timestamp_spot_begin,
+            2, 2*sizeof(std::uint64_t), timestamps.data()+timestamp_spot_begin, sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (result == VK_SUCCESS) timings.gpu_spot_raster_ms = elapsed(timestamp_spot_begin,timestamp_spot_end);
+        else if (result != VK_NOT_READY) VK_CHECK(result);
+    }
     if (frame.hair_queries_recorded) {
         const VkResult hair = vkGetQueryPoolResults(context_->device(), frame.timestamp_queries,
             timestamp_hair_begin, 2U, 2U * sizeof(std::uint64_t), timestamps.data() + timestamp_hair_begin,
@@ -12198,6 +12263,7 @@ void VulkanRenderer::record_commands(
     VK_CHECK(vkBeginCommandBuffer(command_buffer, &begin_info));
 
 #if NANE_EDITOR_ENABLED
+    if (auto& shadows = frames_[frame_index_].spot_shadow) shadows->recorded = false;
     frames_[frame_index_].pick = std::exchange(pending_pick_, std::nullopt);
     frames_[frame_index_].pick_generation = 0;
     if (!editor_scene_visible_) {
@@ -12258,6 +12324,8 @@ void VulkanRenderer::record_commands(
                              frame.timestamp_queries, timestamp_visibility_end);
     }
     record_model_skinning(command_buffer, frame);
+    if (frame.spot_shadow && frame.spot_shadow->spots.count)
+        record_spot_shadow(command_buffer,frame,timestamp_spot_begin);
 #endif
     if (frame.timestamp_queries != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(
@@ -13478,11 +13546,12 @@ void VulkanRenderer::record_commands(
         !is_temporal_smaa(anti_aliasing_) && motion_blur_mode_actual() == MotionBlurMode::off &&
         subsurface_mode_actual() != SubsurfaceMode::full_resolution;
 #endif
-    // The runtime batch is the tail of the light buffer. During snow also allow
-    // bounded, unshadowed scattering from authored points and spots.
+    // point_volume.vert reads the light buffer backwards. Skip the entire
+    // surface-only suffix. Cull authored volumes by view, never by scene order.
     const auto counts = lighting_uniforms_.local_light_counts;
+    const auto shadowed = counts.z ? runtime_shadow_count_ : 0U;
     const auto volume_count = fog_supported_ && mode_ == RunMode::scene
-        ? counts.z + (snow_active() ? std::min(512U, counts.x - counts.z) : 0U) : 0U;
+        ? shadowed + (snow_active() || spot_impostors_active_ ? counts.x - counts.z : 0U) : 0U;
     const bool sample_scene_depth = volume_count != 0U || clouds_active() || rain_active() || snow_active() || fog_active() || lens_active || scene_effects_active || weighted_transparency;
     const bool motion_blur_active =
         motion_blur_mode_actual() != MotionBlurMode::off;
@@ -14296,13 +14365,19 @@ void VulkanRenderer::record_commands(
             record_depth_effect(command_buffer, aa_resources, current_render_extent_,
                 trace_sun ? fog_resolve_pipeline_ : fog_pipeline_, constants, false, 3, 1, true);
         }
+        // Composite distant snow extinction behind local sources. Otherwise
+        // the same shaft disappears exactly at the silhouette of a building
+        // against opaque distant haze. Flakes stay in front of the shaft.
+        const bool split_snow = volume_count != 0U && snow_active();
+        if (split_snow)
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 3, 1, true);
         if (volume_count != 0U) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_,
-                point_volume_pipeline_, {}, false, 6, volume_count, true);
+                point_volume_pipeline_, {}, false, 6, volume_count, true, counts.z - shadowed);
         }
         if (snow_active()) {
             const auto flakes = static_cast<std::uint32_t>(52'000.0F * displayed_weather_.snowfall);
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 3, flakes + 1, true);
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 3, flakes + (split_snow ? 0U : 1U), true, split_snow ? 1U : 0U);
         }
         if (rain_active()) {
             const auto drops = static_cast<std::uint32_t>(18'000.0F * weather_.rainfall());

@@ -61,7 +61,7 @@ public:
         VkImageUsageFlags usage,
         VkImageAspectFlags aspect_mask,
         VkFilter filter,
-        std::string_view debug_name);
+        std::string_view debug_name, std::uint32_t array_layers = 0);
     void create_volume(VulkanContext &context, std::uint32_t size, std::uint32_t mips,
                        VkFormat format, std::string_view debug_name);
     void create_storage_volume(VulkanContext& context, VkExtent3D extent,
@@ -139,7 +139,8 @@ private:
                    VkCompareOp compare_op, VkBorderColor border_color, std::string_view debug_name,
                    std::uint32_t depth = 1,
                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
-                   bool linear_mipmaps = true);
+                   bool linear_mipmaps = true,
+                   std::uint32_t array_layers = 0);
 
   VulkanContext *context_ = nullptr;
   VkImage image_ = VK_NULL_HANDLE;

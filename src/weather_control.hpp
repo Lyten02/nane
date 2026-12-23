@@ -121,7 +121,7 @@ inline nlohmann::json weather_state(const SceneDocument& scene, const Renderer& 
     result["water_time"] = renderer.weather().water_clock();
     result["current_storm"] = storm_json(renderer.current_storm());
     result["current_rain"] = rain_json(renderer.weather().rain());
-    result["current_snow"] = snow_json(renderer.weather().snow());
+    result["current_snow"] = snow_json(renderer.weather().snow(), renderer.weather().rain().snow_fall_speed_percent);
     result["current_moon"] = moon_json(renderer.weather().moon());
     if (renderer.weather().moon().enabled) {
         const auto pose = observe_moon(renderer.weather().moon(), renderer.lighting_settings(), renderer.solar_orbit());

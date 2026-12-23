@@ -92,9 +92,10 @@ private:
     std::filesystem::path loaded_module_project_root_{};
     std::filesystem::path loaded_module_asset_root_{};
     LoadedGameModule loaded_game_module_{};
-    std::array<RuntimePointLight, max_runtime_point_lights> preview_lights_{};
+    std::vector<RuntimePointLight> preview_lights_;
     std::size_t preview_light_count_ = 0;
     std::optional<float> preview_light_scale_{};
+    bool dynamic_lights_ready_ = false;
     bool preview_load_pending_ = true;
     bool snow_ready_ = false, snow_active_ = false;
     std::optional<GameUiFontAtlas> project_overlay_font_{};

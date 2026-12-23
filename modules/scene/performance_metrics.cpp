@@ -156,6 +156,7 @@ void PerformanceMetrics::record_frame(const FrameTimings& timings) noexcept {
     accumulate(TimingIndex::gpu_light_culling, timings.gpu_light_culling_ms);
     accumulate(TimingIndex::gpu_workload, timings.gpu_workload_ms);
     accumulate(TimingIndex::gpu_shadow, timings.gpu_shadow_ms);
+    accumulate(TimingIndex::gpu_spot_raster, timings.gpu_spot_raster_ms);
     accumulate(TimingIndex::gpu_postprocess, timings.gpu_postprocess_ms);
     accumulate(TimingIndex::gpu_display, timings.gpu_display_ms);
     accumulate(TimingIndex::gpu_exposure, timings.gpu_exposure_ms);
@@ -197,6 +198,7 @@ PerformanceSnapshot PerformanceMetrics::snapshot(const bool include_percentile) 
     result.average.gpu_light_culling_ms = average(TimingIndex::gpu_light_culling);
     result.average.gpu_workload_ms = average(TimingIndex::gpu_workload);
     result.average.gpu_shadow_ms = average(TimingIndex::gpu_shadow);
+    result.average.gpu_spot_raster_ms = average(TimingIndex::gpu_spot_raster);
     result.average.gpu_postprocess_ms = average(TimingIndex::gpu_postprocess);
     result.average.gpu_display_ms = average(TimingIndex::gpu_display);
     result.average.gpu_exposure_ms = average(TimingIndex::gpu_exposure);
@@ -450,6 +452,7 @@ BenchmarkResult make_benchmark_result(
     result.average_gpu_light_culling_ms = snapshot.average.gpu_light_culling_ms;
     result.average_gpu_workload_ms = snapshot.average.gpu_workload_ms;
     result.average_gpu_shadow_ms = snapshot.average.gpu_shadow_ms;
+    result.average_gpu_spot_raster_ms = snapshot.average.gpu_spot_raster_ms;
     result.average_gpu_postprocess_ms = snapshot.average.gpu_postprocess_ms;
     result.average_gpu_display_ms = snapshot.average.gpu_display_ms;
     result.average_gpu_exposure_ms = snapshot.average.gpu_exposure_ms;
@@ -513,6 +516,7 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     timing("average_gpu_light_culling_ms", result.average_gpu_light_culling_ms);
     timing("average_gpu_workload_ms", result.average_gpu_workload_ms);
     timing("average_gpu_shadow_ms", result.average_gpu_shadow_ms);
+    timing("average_gpu_spot_raster_ms", result.average_gpu_spot_raster_ms);
     timing("average_gpu_postprocess_ms", result.average_gpu_postprocess_ms);
     timing("average_gpu_display_ms", result.average_gpu_display_ms);
     timing("average_gpu_exposure_ms", result.average_gpu_exposure_ms);

@@ -106,9 +106,10 @@ bool make_gpu_punctual_light(
     }
     GpuPunctualLight packed{
         .position_range = glm::vec4(0, 0, 0, light.range),
-        .direction_type = glm::vec4(0, 0, 0, type == PunctualLightType::spot ? 1.0F : 0.0F),
+        .direction_type = glm::vec4(0, 0, 0, GpuPunctualLight::type_tag(type == PunctualLightType::spot, light.voxel_gi)),
         .color_intensity = glm::vec4(light.color, light.intensity_candela),
-        .spot_scale_offset = glm::vec4(scale, offset, light.night_only ? 1.0F : 0.0F, 0.0F),
+        .spot_scale_offset = glm::vec4(scale, offset, light.night_only ? 1.0F : 0.0F,
+                                      type == PunctualLightType::spot && light.cast_shadows ? -2.F : 0.F),
     };
     if (!set_punctual_light_pose(packed, glm::vec3(world_transform[3]), -glm::vec3(world_transform[2]))) return false;
     output = packed;

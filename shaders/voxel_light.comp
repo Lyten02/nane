@@ -31,15 +31,101 @@ float voxelVisibility(ivec3 surface,vec3 normal,vec3 direction) {
     }
     return visibility;
 }
-void main() {
-    uint index=gl_GlobalInvocationID.x;
-    ivec3 p=ivec3(index%96,(index/96)%96,index/(96*96));
-    ivec3 surface=p+ivec3(work.originCell.xyz);
-    if(any(lessThan(surface,ivec3(0))) || any(greaterThanEqual(surface,ivec3(128)))) {
-        imageStore(radiance,p,vec4(0));return;
+// Binding 7 is the same world-space light list used by direct shading. A
+// screen tile cannot stand in for a GI tile: hidden emitters still contribute.
+struct LocalLight {
+    vec4 positionRange;
+    vec4 directionType;
+    vec4 colorIntensity;
+    vec4 spotScaleOffset;
+};
+layout(set=0,binding=7,std430) readonly buffer LocalLights { LocalLight lights[]; };
+shared uint occupied;
+shared uint localCount;
+shared uint indices[256];
+
+bool affectsTile(LocalLight source, vec3 center, float radius) {
+    // GpuPunctualLight::type_tag encodes direct-only outside [0,1].
+    if(source.directionType.w < 0.0 || source.directionType.w > 1.0 || source.colorIntensity.w <= 0.0)
+        return false;
+    vec3 gap=max(abs(source.positionRange.xyz-center)-radius,vec3(0));
+    return dot(gap,gap)<source.positionRange.w*source.positionRange.w;
+}
+
+// Stop at the emitter, not a fixed sky horizon. Offset out of the emitting
+// surface and recompute the direction to avoid hitting a wall behind the light.
+float localVisibility(ivec3 surface, vec3 normal, vec3 toLightCells) {
+    vec3 start=normal*0.8;
+    vec3 ray=toLightCells-start;
+    ivec3 cell=surface+ivec3(floor(0.5+start));
+    ivec3 stepDir=ivec3(sign(ray));
+    vec3 delta=1.0/max(abs(ray),vec3(1e-7));
+    vec3 f=fract(0.5+start);
+    vec3 boundary=mix(f,1.0-f,greaterThan(ray,vec3(0)))*delta;
+    float transmission=1.0;
+    // A segment through a 128^3 volume can cross at most 3*128 planes.
+    for(int i=0;i<384;++i) {
+        if(any(lessThan(cell,ivec3(0))) || any(greaterThanEqual(cell,ivec3(128)))) break;
+        float next=min(boundary.x,min(boundary.y,boundary.z));
+        if(next>=1.0) break;
+        if(any(notEqual(cell,surface))) {
+            uint blocker=voxels[residentBase()+voxelIndex(cell)];
+            transmission*=1.0-float(blocker>>27)/31.0;
+            if(transmission<0.01) return 0.0;
+        }
+        ivec3 crossed=ivec3(lessThanEqual(boundary,vec3(next)));
+        cell+=stepDir*crossed;
+        boundary+=vec3(crossed)*delta;
     }
+    return transmission;
+}
+
+vec3 incident(LocalLight source, vec3 world, vec3 normal, ivec3 surface, float cell) {
+    vec3 toLight=source.positionRange.xyz-world;
+    float d2=dot(toLight,toLight);
+    float range2=source.positionRange.w*source.positionRange.w;
+    if(d2>=range2 || dot(normal,toLight)<=0.0) return vec3(0);
+    vec3 dir=toLight*inversesqrt(max(d2,1e-12));
+    float cosTerm=max(dot(normal,dir),0.0);
+    if(source.directionType.w>0.5) {
+        float cosine=dot(source.directionType.xyz,-dir);
+        float cone=clamp(cosine*source.spotScaleOffset.x+source.spotScaleOffset.y,0.0,1.0);
+        if(cone<=0.0) return vec3(0);
+        cosTerm*=cone*cone;
+    }
+    // Integrate over a finite voxel rather than sampling a point singularity.
+    float ratio=d2/range2;
+    float attenuation=(1.0-ratio*ratio)/max(d2,max(0.01,0.25*cell*cell));
+    return source.colorIntensity.rgb*(source.colorIntensity.w*cosTerm*attenuation*
+           localVisibility(surface,normal,toLight/cell));
+}
+
+void main() {
+    // One workgroup owns a 4x4x4 block. Compact intersecting sources once per
+    // nonempty block. Overflow falls back to the complete list, never drops lights.
+    uint group=gl_WorkGroupID.x;
+    uint lane=gl_LocalInvocationIndex;
+    ivec3 block=4*ivec3(group%24u,(group/24u)%24u,group/576u);
+    ivec3 p=block+ivec3(lane%4u,(lane/4u)%4u,lane/16u);
+    ivec3 surface=p+ivec3(work.originCell.xyz);
+    if(lane==0u) { occupied=0u; localCount=0u; }
+    barrier();
     uint packed=voxels[residentBase()+voxelIndex(surface)];
+    if(packed!=0) atomicOr(occupied,1u);
+    barrier();
+    if(occupied==0u) { imageStore(radiance,p,vec4(0));return; }
+    float cell=lighting.volumeOriginCell.w;
+    vec3 center=lighting.volumeOriginCell.xyz+(vec3(block)+2.0-16.0)*cell;
+    uint total=lighting.localLightCounts.x;
+    for(uint i=lane;i<total;i+=64u) {
+        if(affectsTile(lights[i],center,2.0*cell)) {
+            uint slot=atomicAdd(localCount,1u);
+            if(slot<indices.length()) indices[slot]=i;
+        }
+    }
+    barrier();
     if(packed==0) {imageStore(radiance,p,vec4(0));return;}
+    vec3 world=lighting.volumeOriginCell.xyz+(vec3(p)-16.0+0.5)*cell;
     vec3 albedo=vec3(packed&31u,(packed>>5)&31u,(packed>>10)&31u)/31.0;
     vec2 oct=vec2((packed>>15)&63u,(packed>>21)&63u)/63.0*2.0-1.0;
     float coverage=float(packed>>27)/31.0;
@@ -52,10 +138,16 @@ void main() {
         visibility=voxelVisibility(surface,normal,sun);
     }
     if (visibility > 0.0) {
-        vec3 world = lighting.volumeOriginCell.xyz + (vec3(p) - 16.0 + 0.5) * lighting.volumeOriginCell.w;
         visibility *= cloudSunVisibility(world, sun);
     }
     vec3 light=lighting.sunColor.rgb*lighting.sunDirectionIntensity.w*max(dot(normal,sun),0)*visibility;
+    bool fallback=localCount>indices.length();
+    uint count=fallback ? total : localCount;
+    for(uint i=0;i<count;++i) {
+        LocalLight source=lights[fallback ? i : indices[i]];
+        if(!fallback || affectsTile(source,center,2.0*cell))
+            light+=incident(source,world,normal,surface,cell);
+    }
     // A surface visible to a receiver can reflect skylight while in direct sun
     // shadow. Trace the sky at the emitter so a sealed roof still blocks it.
     const vec3 skyDirections[3]=vec3[3](vec3(0.6,0.8,0.0),vec3(-0.3,0.8,0.51961524),vec3(-0.3,0.8,-0.51961524));

@@ -14,6 +14,15 @@ The supported build trees are `build/windows-release`, `build/windows-debug`, `b
 - `modules/`, `plugins/` provide engine services and rendering backends. See [Modules](docs/ENGINE_MODULES.md).
 - `scripts/` contains native Windows workflows. `tests/` covers CPU-side contracts. The three representative renderer workloads are `scene`, `instancing` and `gpu-saturation`.
 
+## Reusable engine features
+
+Before design, during implementation and before delivery, check the existing common path and verify the following.
+
+- MUST keep game names, object selection, tuning, limits chosen for gameplay, asset paths, project settings and their persistence in the project. Expose capabilities, hardware limits and reusable data interfaces in the engine. A different project must be able to use the same feature without editing engine code or shaders.
+- MUST make editor panels and tabs extensible through the plugin interface. Editing an ordinary light, choosing shadow casters or tuning a project's settings must not require rebuilding the engine or shaders. Preserve this contract when adding new panels.
+- MUST separate immutable and changing work. Cache reusable shadow data, update affected regions when lights or casters change, and handle removal, reordering, resource recreation and frames in flight. Check scaling with multiple lights, dynamic objects and camera movement. When measuring, compare equal quality as well as the user's chosen settings.
+- Permanent user prohibitions carry across threads in their stated scope. Read the project contract before working and keep one-off engine permissions scoped to the authorized feature.
+
 ## Engineering priorities
 
 Memory safety and Vulkan correctness take precedence, followed by valid results and measurements, synchronization costs, CPU latency, GPU throughput, scaling, maintainability and visual quality. A confirmed CPU/GPU allocation leak, live OS handle, thread leak, data race, bounds violation, dangling reference, double destruction or validation lifetime error blocks release.

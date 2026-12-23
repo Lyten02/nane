@@ -1116,7 +1116,7 @@ void Application::main_loop(FramePlugins& plugins) {
 #ifdef NANE_TEAM_UI
             if (team_.active) overlay = team_.draw(renderer_,scene_,camera_);
 #endif
-            const bool rendered = renderer_.draw_frame(timings, view, overlay);
+            const bool rendered = renderer_.draw_frame(timings, view, overlay, loaded_game_module_.spot_shadow_selector());
             plugins.after_render({.editor_preview = false, .submitted = rendered});
             if (options_.mcp_stdio) {
                 complete_mcp_screenshot();

@@ -1,6 +1,7 @@
 #pragma once
 #include "nane_services.h"
 #include "nane_snow_cover.hpp"
+#include "punctual_light.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -27,7 +28,7 @@ inline constexpr const char* nane_game_module_entry_symbol =
 
 [[nodiscard]] constexpr std::uint32_t nane_current_module_abi_stamp() noexcept {
     // Public scene, animation clip and gameplay runtime layouts are part of the C++ module ABI.
-    std::uint32_t stamp = 23U << 24U;
+    std::uint32_t stamp = 24U << 24U;
 #if defined(_DEBUG)
     stamp |= 1U << 0U;
 #endif
@@ -55,6 +56,31 @@ inline constexpr const char* game_lighting_preview_symbol = "nane_get_lighting_p
 using GetGameLightingPreviewFn = const GameLightingPreview* (*)() noexcept;
 
 using GameModuleInstanceId = std::uint64_t;
+
+// Optional SelectSpotShadowsFn export. The instance is the game's in Play,
+// or the V2 light preview's in Edit. The host never retains project-owned data.
+inline constexpr const char* game_spot_visibility_symbol = "nane_spot_visibility_v1";
+inline constexpr const char* game_spot_shadow_symbol = "nane_select_spot_shadows_v1";
+
+// Optional stateful replacement for v1. All references and spans are borrowed
+// for one call. Synchronize geometry on scene changes, then emit into a bounded
+// buffer using the current editor camera and lighting clock.
+struct LightingPreviewFrame {
+    double hour;
+    float x, y, z;
+    float forward_x, forward_y, forward_z;
+    float snowfall;
+};
+struct GameLightingPreviewV2 {
+    GameModuleInstanceId (*create)() noexcept;
+    void (*destroy)(GameModuleInstanceId) noexcept;
+    bool (*sync)(GameModuleInstanceId, const std::filesystem::path&, const SceneDocument&,
+                 std::span<const SceneModelInstance>) noexcept;
+    std::size_t (*frame)(GameModuleInstanceId, const LightingPreviewFrame&,
+                         std::span<RuntimePointLight>, float& scale) noexcept;
+};
+using GetGameLightingPreviewV2Fn = const GameLightingPreviewV2* (*)() noexcept;
+inline constexpr const char* game_lighting_preview_v2_symbol = "nane_get_lighting_preview_v2";
 
 // Opt-in edit preview. The provider keeps its own simulation and geometry,
 // never instantiates a session and releases its instance before DLL unload.

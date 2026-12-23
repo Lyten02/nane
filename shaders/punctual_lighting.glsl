@@ -2,6 +2,7 @@
 #define NANE_PUNCTUAL_LIGHTING_GLSL
 
 #include "point_visibility.glsl"
+#include "spot_depth.glsl"
 
 struct GpuPunctualLight
 {
@@ -27,7 +28,34 @@ layout(set = LIGHTING_SET, binding = 8, std430) readonly buffer LocalLightCluste
 vec3 pointReceiverOffset = vec3(0.0);
 #endif
 
+// Only an active downlight carries a packed projection in W < -1.
+// Both paths produce reverse-Z at the size of the currently bound image.
+layout(set = LIGHTING_SET, binding = 9) uniform sampler2DArray spotDepth;
+float spotVisibility(vec3 toLight, float slope, int layer) {
+    int edge = textureSize(spotDepth, 0).x;
+    float depth = toLight.y;
+    if (depth <= spotNear) return 1.0;
+    vec2 pos = (0.5 - 0.5 * toLight.xz / (depth*slope)) * float(edge) - 0.5;
+    ivec2 centre = clamp(ivec2(round(pos)),ivec2(1),ivec2(edge-2));
+    // A tent filter avoids pixel-sized steps. Increase the bias for outer
+    // taps, where oblique receivers sit farther from the centre ray.
+    float texel = (2.0/float(edge)) * slope * depth;
+    float sum = 0.0, weights = 0.0;
+    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
+        vec2 delta = abs(vec2(centre+ivec2(x,y))-pos);
+        vec2 tent = max(vec2(1.5)-delta,vec2(0.0));
+        float w = tent.x*tent.y;
+        float hit = spotDistance(texelFetch(spotDepth, ivec3(centre+ivec2(x,y), layer), 0).r);
+        float bias = 0.012 + texel * (0.45 + 0.72*(delta.x+delta.y));
+        sum += w * smoothstep(depth-bias-0.025,depth-bias,hit);
+        weights += w;
+    }
+    return sum/max(weights,0.0001);
+}
+
 float pointAttenuation(GpuPunctualLight light, vec3 toLight) {
+    if (light.spotScaleOffset.w < -1.0)
+        return spotVisibility(toLight, -1.0-light.spotScaleOffset.w, int(light.spotScaleOffset.z)-2);
     if (light.spotScaleOffset.w <= 0.0) return 1.0;
     vec3 receiver = -toLight;
 #ifdef NANE_SPOM
