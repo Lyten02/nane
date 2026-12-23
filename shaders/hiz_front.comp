@@ -1,0 +1,95 @@
+#version 450
+#extension GL_GOOGLE_include_directive:require
+// On aligned targets each invocation fuses two levels. For partial
+// 4x4 blocks the first level alone goes through LDS, keeping the overlap
+// bounded by seven texels even on a long chain of odd dimensions.
+layout(local_size_x=16,local_size_y=16) in;
+layout(set=0,binding=0) uniform sampler2D srcDepth;
+layout(set=0,binding=1,r32f) uniform writeonly image2D outputs[6];
+layout(push_constant) uniform Push { uvec2 src; uint levels; uint unused; } pc;
+#include "hiz_first.glsl"
+shared float tile[24*24+12*12+6*6];
+float reduceLevel(int offset, int stride, ivec2 p, ivec2 size) {
+    int base=offset+2*(p.x+stride*p.y);
+    int x=min(1,size.x-1), y=size.y>1 ? stride : 0;
+    float d=min(min(tile[base],tile[base+x]),min(tile[base+y],tile[base+y+x]));
+    if ((size.x&1)!=0 && size.x>1) d=min(d,min(tile[base+2],tile[base+y+2]));
+    if ((size.y&1)!=0 && size.y>1) {
+        d=min(d,min(tile[base+2*y],tile[base+2*y+x]));
+        if ((size.x&1)!=0 && size.x>1) d=min(d,tile[base+2*y+2]);
+    }
+    return d;
+}
+float gatherMin(ivec2 p,vec2 inv) {
+    vec4 d=textureGather(srcDepth,vec2(2*p+1)*inv);
+    return min(min(d.x,d.y),min(d.z,d.w));
+}
+void main() {
+    ivec2 lane=ivec2(gl_LocalInvocationID.xy);
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*16;
+    bool full=((pc.src.x|pc.src.y)&3u)==0;
+    ivec2 size=max(ivec2(pc.src)/(full ? 4 : 2),ivec2(1));
+    uint remaining=pc.levels-(full ? 2u : 1u);
+    int mask=(1<<remaining)-1;
+    ivec2 extent=min(size-origin,16+(size&ivec2(mask)));
+    vec2 inv=1.0/vec2(textureSize(srcDepth,0));
+    for (int y=lane.y;y<extent.y;y+=16)
+        for (int x=lane.x;x<extent.x;x+=16) {
+            ivec2 p=origin+ivec2(x,y);
+            if(!full) {
+                float d=firstLevel(p);
+                tile[x+y*24]=d;
+                if(x<16 && y<16) imageStore(outputs[0],p,vec4(d));
+                continue;
+            }
+            ivec2 q=p*2;
+            float a=gatherMin(q,inv);
+            float b=gatherMin(q+ivec2(1,0),inv);
+            float c=gatherMin(q+ivec2(0,1),inv);
+            float d=gatherMin(q+1,inv);
+            float v=min(min(a,b),min(c,d));
+            tile[x+y*24]=v;
+            if (x<16 && y<16) {
+                imageStore(outputs[0],q,vec4(a));
+                imageStore(outputs[0],q+ivec2(1,0),vec4(b));
+                imageStore(outputs[0],q+ivec2(0,1),vec4(c));
+                imageStore(outputs[0],q+1,vec4(d));
+                imageStore(outputs[1],p,vec4(v));
+            }
+        }
+    barrier();
+    ivec2 nextSize=max(size/2,ivec2(1));
+    origin/=2;
+    extent=min(nextSize-origin,8+(nextSize&ivec2(mask>>1)));
+    if(all(lessThan(lane,extent))) {
+        float d=reduceLevel(0,24,lane,size);
+        tile[576+lane.x+lane.y*12]=d;
+        if(all(lessThan(lane,ivec2(8)))) {
+            if(full) imageStore(outputs[2],origin+lane,vec4(d));
+            else imageStore(outputs[1],origin+lane,vec4(d));
+        }
+    }
+    barrier();
+    size=nextSize;
+    nextSize=max(size/2,ivec2(1));
+    origin/=2;
+    extent=min(nextSize-origin,4+(nextSize&ivec2(mask>>2)));
+    if(all(lessThan(lane,extent))) {
+        float d=reduceLevel(576,12,lane,size);
+        if(remaining==3u) tile[720+lane.x+lane.y*6]=d;
+        if(all(lessThan(lane,ivec2(4)))) {
+            if(full) imageStore(outputs[3],origin+lane,vec4(d));
+            else imageStore(outputs[2],origin+lane,vec4(d));
+        }
+    }
+    if(remaining==3u) {
+        barrier();
+        origin/=2;
+        extent=min(max(nextSize/2,ivec2(1))-origin,ivec2(2));
+        if(all(lessThan(lane,extent))) {
+            float d=reduceLevel(720,6,lane,nextSize);
+            if(full) imageStore(outputs[4],origin+lane,vec4(d));
+            else imageStore(outputs[3],origin+lane,vec4(d));
+        }
+    }
+}

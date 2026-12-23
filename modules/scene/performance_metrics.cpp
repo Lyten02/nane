@@ -594,6 +594,10 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     integer("frustum_rejected", result.frustum_rejected);
     integer("occlusion_rejected", result.occlusion_rejected);
     integer("model_groups", result.model_groups);
+    integer("static_indirect_batches", result.static_batches);
+    integer("static_draw_groups", result.static_groups);
+    integer("task_shader_draws", result.mesh_tasks ? result.mesh_shader_draws : 0U);
+    integer("hiz_dispatches", result.hiz_dispatches);
     integer("cluster_groups", result.cluster_groups);
     integer("visible_clusters", result.clusters);
     integer("visible_cluster_leaves", result.cluster_leaves);

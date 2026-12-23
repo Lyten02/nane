@@ -92,6 +92,10 @@ bool VulkanRenderer::set_runtime_lights(std::span<const RuntimePointLight> light
         shadows = 0;
     }
     bool changed = lights.size() != runtime_light_count_;
+    // Removed emitters still contribute to cached radiance. Check the old
+    // suffix before resizing, including when the whole batch is cleared.
+    for (auto i = base + lights.size(); i < local_lights_.size() && !gi_local_dirty_; ++i)
+        gi_local_dirty_ = local_lights_[i].contributes_to_voxel_gi();
     local_lights_.resize(base + lights.size());
     // Stable partition into [authored | shadowed | surface-only] directly
     // in the reserved array. Moving surface lights cannot move shadow cubes.
@@ -106,8 +110,11 @@ bool VulkanRenderer::set_runtime_lights(std::span<const RuntimePointLight> light
         if (shadow && (i >= runtime_shadow_count_ || dst.position_range != bounds || dst.spot_scale_offset.x != params.x))
             point_shadow_valid_[i] = false;
         const auto tag = GpuPunctualLight::type_tag(false,p.voxel_gi);
-        if (dst.position_range != bounds || dst.color_intensity != energy ||
-            dst.spot_scale_offset != params || dst.direction_type.w != tag) {
+        const bool emitter_changed = dst.position_range != bounds || dst.color_intensity != energy ||
+                                     dst.direction_type.w != tag;
+        if (emitter_changed || dst.spot_scale_offset != params) {
+            if (emitter_changed)
+                gi_local_dirty_ |= dst.contributes_to_voxel_gi() || (p.voxel_gi && energy.w > 0.F);
             dst = GpuPunctualLight{bounds, {0,0,0,tag}, energy, params};
             changed = true;
         }
@@ -162,6 +169,7 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
         if (!set_punctual_light_pose(light, {transform.x.w, transform.y.w, transform.z.w},
                                     {-transform.x.z, -transform.y.z, -transform.z.z})) return false;
         if (light.position_range != old_position || light.direction_type != old_direction) {
+            gi_local_dirty_ |= light.contributes_to_voxel_gi();
             ++local_light_revision_;
             if (!local_light_revision_) ++local_light_revision_;
         }
@@ -182,6 +190,8 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
                 auto& draw = editor_model_draws_[group - 2U];
                 if (draw.static_caster) {
                     draw.static_caster = false;
+                    point_partition_valid_ = false;
+                    ++caster_revision_;
                     moving_shadow_casters_ = true;
                     point_shadow_valid_.fill(false);
                     static_shadow_valid_ = static_shadow_clean_live_mask_ = 0;

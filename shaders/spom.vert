@@ -32,7 +32,6 @@ layout(location = 1) out vec4 outBaseColor;
 #ifndef NANE_SPOM_DEPTH
 layout(location = 3) in vec4 inTangent;
 layout(location = 2) flat out uint outInstanceIndex;
-layout(location = 3) out vec4 outShadowPosition;
 layout(location = 11) flat out float outDielectricF0;
 layout(location = 12) flat out uint outMaterialModel;
 layout(location = 14) flat out uint outSubsurfaceProfile;
@@ -51,16 +50,14 @@ layout(location = 5) out vec4 outPreviousClip;
 layout(location = 6) out vec3 outWorldPosition;
 layout(location = 7) out vec4 outMaterialParameters;
 layout(location = 8) out vec2 outUv;
-layout(location = 9) out vec3 outWorldTangent;
-layout(location = 10) out vec3 outWorldBitangent;
+layout(location = 9) out vec4 outTangentSign;
 layout(location = 17) out vec4 outPreviousLayerClip;
 #else
 layout(location = 4) out vec3 outWorldPosition;
 layout(location = 6) out vec2 outUv;
 #ifndef NANE_SPOM_DEPTH
 layout(location = 5) out vec4 outMaterialParameters;
-layout(location = 7) out vec3 outWorldTangent;
-layout(location = 8) out vec3 outWorldBitangent;
+layout(location = 7) out vec4 outTangentSign;
 #endif
 #endif
 invariant gl_Position;
@@ -124,15 +121,13 @@ void main()
     outBaseColor = instance.baseColor;
 #ifndef NANE_SPOM_DEPTH
     outInstanceIndex = uint(instance.materialParameters.w);
-    outShadowPosition = frame.lightViewProjection * vec4(outWorldPosition, 1.0);
     outMaterialParameters = instance.materialParameters;
     outMaterialModel = instance.shadingModel;
     outSubsurfaceProfile = instance.subsurfaceProfile;
     outSubsurfaceStrength = instance.subsurfaceStrength;
     outDielectricF0 = materialDielectricF0(instance.indexOfRefraction);
     vec3 tangent = linear * inTangent.xyz;
-    outWorldTangent = tangent - normal * dot(tangent, normal);
-    outWorldBitangent = cross(normal, outWorldTangent) * inTangent.w * orientation;
+    outTangentSign = vec4(tangent - normal*dot(tangent,normal), inTangent.w*orientation);
 #endif
 #ifdef NANE_SSS_TEMPORAL
     mat3 previousLinear = transpose(mat3(instance.previousRow0.xyz, instance.previousRow1.xyz, instance.previousRow2.xyz));

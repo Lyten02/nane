@@ -31,6 +31,17 @@ vec3 pointReceiverOffset = vec3(0.0);
 // Only an active downlight carries a packed projection in W < -1.
 // Both paths produce reverse-Z at the size of the currently bound image.
 layout(set = LIGHTING_SET, binding = 9) uniform sampler2DArray spotDepth;
+// Keep the nine values in registers. Dynamic indexing of a matrix by
+// nested tap loops forces scratch traffic on some fragment compilers.
+void spotRow(vec3 depths, vec3 dx, float dy, vec3 wx, float depth, float texel,
+             inout float sum, inout float weights) {
+    vec3 w = wx * max(1.5-dy, 0.0);
+    vec3 hit = spotNear / max(depths,vec3(1e-10));
+    vec3 limit = depth - (0.012 + texel * (0.45 + 0.72*(dx+dy)));
+    vec3 samples = w * smoothstep(limit-0.025, limit, hit);
+    sum += samples.x; sum += samples.y; sum += samples.z;
+    weights += w.x; weights += w.y; weights += w.z;
+}
 float spotVisibility(vec3 toLight, float slope, int layer) {
     int edge = textureSize(spotDepth, 0).x;
     float depth = toLight.y;
@@ -40,16 +51,29 @@ float spotVisibility(vec3 toLight, float slope, int layer) {
     // A tent filter avoids pixel-sized steps. Increase the bias for outer
     // taps, where oblique receivers sit farther from the centre ray.
     float texel = (2.0/float(edge)) * slope * depth;
+    // Four gathers preserve the nine individual receiver biases and
+    // smooth depth transitions that hardware binary PCF would quantize.
+    vec2 uv = vec2(centre) / float(edge);
+    vec4 a = textureGather(spotDepth, vec3(uv, layer));
+    vec4 b = textureGatherOffset(spotDepth, vec3(uv, layer), ivec2(1,0));
+    vec4 c = textureGatherOffset(spotDepth, vec3(uv, layer), ivec2(0,1));
+    vec4 d = textureGatherOffset(spotDepth, vec3(uv, layer), ivec2(1,1));
+    // Every contributing bias is at least 0.012 + 0.45 texels. If
+    // the closest of all nine depths is behind that plane the weights
+    // cancel exactly. Stay inside nonzero tent support, with slack for
+    // roundoff on both the radial comparison and the filter boundary.
+    vec4 nearest = max(max(a,b),max(c,d));
+    float zMax = max(max(nearest.x,nearest.y),max(nearest.z,nearest.w));
+    if (zMax*(depth - 0.011 - texel*0.45) < spotNear &&
+        all(lessThan(abs(vec2(centre)-pos),vec2(2.0)))) return 1.0;
+    vec3 offsets = vec3(-1.0,0.0,1.0);
+    vec3 dx = abs(float(centre.x)+offsets-pos.x);
+    vec3 dy = abs(float(centre.y)+offsets-pos.y);
+    vec3 wx = max(vec3(1.5)-dx,vec3(0.0));
     float sum = 0.0, weights = 0.0;
-    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
-        vec2 delta = abs(vec2(centre+ivec2(x,y))-pos);
-        vec2 tent = max(vec2(1.5)-delta,vec2(0.0));
-        float w = tent.x*tent.y;
-        float hit = spotDistance(texelFetch(spotDepth, ivec3(centre+ivec2(x,y), layer), 0).r);
-        float bias = 0.012 + texel * (0.45 + 0.72*(delta.x+delta.y));
-        sum += w * smoothstep(depth-bias-0.025,depth-bias,hit);
-        weights += w;
-    }
+    spotRow(vec3(a.w,a.z,b.z), dx,dy.x,wx,depth,texel,sum,weights);
+    spotRow(vec3(a.x,a.y,b.y), dx,dy.y,wx,depth,texel,sum,weights);
+    spotRow(vec3(c.x,c.y,d.y), dx,dy.z,wx,depth,texel,sum,weights);
     return sum/max(weights,0.0001);
 }
 
@@ -145,11 +169,8 @@ vec3 evaluatePunctualLight(
 uint punctualDepthSlice(float depth)
 {
     const float nearPlane = lighting.clusterProjection.z;
-    const float farPlane = lighting.clusterProjection.w;
-    const float slices = float(lighting.clusterDimensions.z);
-    const float normalized = log2(max(depth, nearPlane) / nearPlane)
-        / log2(farPlane / nearPlane);
-    return min(uint(max(floor(normalized * slices), 0.0)),
+    const float slice = log2(max(depth, nearPlane)) * lighting.clusterLog.x + lighting.clusterLog.y;
+    return min(uint(max(floor(slice), 0.0)),
                lighting.clusterDimensions.z - 1u);
 }
 
@@ -246,8 +267,7 @@ PbrLightingComponents evaluatePunctualLightFast(
         const vec3 incident =
             light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * angular * pointAttenuation(light, toLight) * normalDotLight);
         direct.diffuse = (vec3(1.0) - fresnel) * surface.diffuseBrdf * incident;
-        direct.specular = (distribution * visibility) * fresnel * incident
-            * smoothstep(0.02, 0.18, viewDotHalf);
+        direct.specular = (distribution * visibility) * fresnel * incident;
     }
     return direct;
 }
@@ -270,7 +290,7 @@ vec3 evaluatePunctualLighting(
         const uvec2 dimensions = lighting.clusterDimensions.xy;
         const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
         const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
-        const float depth = -(lighting.cameraView * vec4(worldPosition, 1.0)).z;
+        const float depth = cameraDepth(worldPosition);
         const uint slice = punctualDepthSlice(depth);
         const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
         const uint header = cluster * 2u;
@@ -448,7 +468,6 @@ PbrLightingComponents evaluatePunctualLightUnified(
             const vec3 incident = radiance * clampedNdotL;
             direct.diffuse = (vec3(1.0) - fresnel) * surface.diffuseBrdf * incident;
             direct.specular = (distribution * visibility) * fresnel * incident;
-            direct.specular *= smoothstep(0.02, 0.18, viewDotHalf);
         }
     }
 
@@ -490,7 +509,7 @@ bool punctualClusterRange(vec3 worldPosition, out uint first, out uint listCount
         const uvec2 dimensions = lighting.clusterDimensions.xy;
         const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
         const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
-        const float depth = -(lighting.cameraView * vec4(worldPosition, 1.0)).z;
+        const float depth = cameraDepth(worldPosition);
         const uint slice = punctualDepthSlice(depth);
         const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
         const uint header = cluster * 2u;
@@ -537,7 +556,7 @@ PbrLightingComponents evaluatePunctualLightingSubsurfaceComponents(
         const uvec2 dimensions = lighting.clusterDimensions.xy;
         const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
         const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
-        const float depth = -(lighting.cameraView * vec4(worldPosition, 1.0)).z;
+        const float depth = cameraDepth(worldPosition);
         const uint slice = punctualDepthSlice(depth);
         const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
         const uint header = cluster * 2u;

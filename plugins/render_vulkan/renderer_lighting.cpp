@@ -20,7 +20,7 @@ constexpr VkExtent3D probe_extent{gi_probe_lobes * gi_probe_resolution, gi_probe
                                   gi_probe_resolution * gi_cascade_count};
 constexpr VkDeviceSize voxel_geometry_bytes = (gi_cascade_count + 1ULL) * sizeof(std::uint32_t) *
     gi_geometry_resolution * gi_geometry_resolution * gi_geometry_resolution;
-constexpr unsigned radiance_groups = gi_radiance_resolution * gi_radiance_resolution * gi_radiance_resolution / 64;
+constexpr unsigned radiance_groups = gi_radiance_resolution / 4;
 constexpr float geometry_padding = 0.5F * (gi_geometry_resolution - gi_radiance_resolution);
 constexpr unsigned gi_cluster_triangles = 256;
 constexpr auto radiance_readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -113,8 +113,7 @@ void VulkanRenderer::create_lighting_resources() {
     vkGetPhysicalDeviceFormatProperties(context_->physical_device(), radiance_format, &properties);
     constexpr auto features = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                              VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-                              VK_FORMAT_FEATURE_BLIT_DST_BIT;
+                              VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     VkImageFormatProperties image_properties{};
     const auto support = vkGetPhysicalDeviceImageFormatProperties(
         context_->physical_device(), radiance_format, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL,
@@ -136,6 +135,8 @@ void VulkanRenderer::create_lighting_resources() {
         limits.maxComputeWorkGroupInvocations >= 64U &&
         limits.maxComputeWorkGroupSize[0] >= 64U &&
         limits.maxComputeWorkGroupCount[0] >= radiance_groups &&
+        limits.maxComputeWorkGroupCount[1] >= radiance_groups &&
+        limits.maxComputeWorkGroupCount[2] >= radiance_groups &&
         limits.maxComputeWorkGroupSize[2] >= 4U &&
         image_properties.maxExtent.width >= probe_extent.width &&
         image_properties.maxExtent.height >= gi_radiance_resolution &&
@@ -184,6 +185,15 @@ void VulkanRenderer::create_lighting_resources() {
                                voxel_storage_view_.put(context_->device(), vkDestroyImageView)));
     context_->set_debug_name(VK_OBJECT_TYPE_IMAGE_VIEW, handle_value(voxel_storage_view_.get()),
                              "GI mip zero storage view");
+    static_assert(gi_radiance_mips == 3 && gi_radiance_resolution % 8 == 0);
+    if (gi_provisioned_) {
+        for (auto& mip : radiance_mips_) {
+            ++view.subresourceRange.baseMipLevel;
+            VK_CHECK(vkCreateImageView(context_->device(), &view, nullptr,
+                                       mip.put(context_->device(), vkDestroyImageView)));
+            context_->set_debug_name(VK_OBJECT_TYPE_IMAGE_VIEW, handle_value(mip.get()), "GI reduced radiance");
+        }
+    }
     // Per-project maps share the shader family's asset path. Read through the
     // content loader so packaged and loose projects obey the same path rules.
     if (surface_buffer_size) {
@@ -333,14 +343,15 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
                              handle_value(lighting_layout_.get()), "lighting descriptors");
 }
 void VulkanRenderer::create_lighting_pipelines() {
+    const unsigned sets = gi_provisioned_ ? 3U : 2U;
     const std::array sizes{
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, surface_data_.empty() ? 12U : 18U},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, surface_data_.empty() ? 12U : 14U},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2U * sets},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * (surface_data_.empty() ? 6U : 9U)},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets * (surface_data_.empty() ? 6U : 7U)},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4U * sets},
     };
     const VkDescriptorPoolCreateInfo pool{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2,
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, sets,
         static_cast<std::uint32_t>(sizes.size()), sizes.data()};
     VK_CHECK(
         vkCreateDescriptorPool(context_->device(), &pool, nullptr,
@@ -495,6 +506,22 @@ void VulkanRenderer::create_lighting_pipelines() {
             destination.put(context_->device(), vkDestroyPipeline)));
         context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(destination.get()), name);
     };
+    if (gi_provisioned_) {
+        make_compute("voxel_mips.comp.spv", voxel_mip_pipeline_, "Reduce GI radiance");
+        const VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                nullptr, lighting_pool_.get(), 1, &layout};
+        VK_CHECK(vkAllocateDescriptorSets(context_->device(), &alloc, &voxel_mip_set_));
+        const std::array images{
+            VkDescriptorImageInfo{voxel_radiance_.sampler(), voxel_storage_view_.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, radiance_mips_[0].get(), VK_IMAGE_LAYOUT_GENERAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, radiance_mips_[1].get(), VK_IMAGE_LAYOUT_GENERAL}};
+        constexpr std::array slots{1U, 6U, 17U};
+        std::array<VkWriteDescriptorSet, 3> writes{};
+        for (unsigned i = 0; i < writes.size(); ++i)
+            writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, voxel_mip_set_, slots[i], 0, 1,
+                         i == 0 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &images[i]};
+        vkUpdateDescriptorSets(context_->device(), 3, writes.data(), 0, nullptr);
+    }
     if (authored_scene_enabled_) create_spot_shadows();
     make_compute("cluster_lights.comp.spv", local_light_cluster_pipeline_, "cluster local lights");
     make_compute("cloud_density_bake.comp.spv", cloud_density_bake_, "Bake cloud volume");
@@ -991,6 +1018,8 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         const auto depths = clustered_light_depth_range(local_lights_, view);
         u.cluster_projection.z = depths.x;
         u.cluster_projection.w = depths.y;
+        const float interval = std::log2(depths.y / depths.x) / static_cast<float>(local_light_cluster_z);
+        u.cluster_log = {1.F / interval, -std::log2(depths.x) / interval, interval, 0.F};
     }
     u.camera_view = view;
     u.cluster_projection.x = projection[0][0];
@@ -1253,13 +1282,11 @@ void VulkanRenderer::prepare_voxel_cascades(FrameContext &frame, glm::vec3 camer
                                    gi_last_cloud_gradient_ != u.cloud_gradient ||
                                    gi_last_gradient_blend_ != u.cloud_storm.z ||
                                    gi_last_cloud_variation_ != u.cloud_variation));
-    // Local emitters can change without a geometry edit or a clock tick.
-    // Coalesce moving lights at the existing per-cascade GI update rate.
-    if (gi_local_revision_ != frame.local_light_revision || gi_local_night_ != frame.local_lights_night ||
-        gi_local_light_count_ != u.local_light_counts.x || structural_change) {
-        gi_local_revision_ = frame.local_light_revision;
+    // Direct-only lamps and shadow slot edits still update the per-frame
+    // light list, but cannot change the incident flux in voxel_light.comp.
+    if (gi_local_dirty_ || gi_local_night_ != frame.local_lights_night || structural_change) {
+        gi_local_dirty_ = false;
         gi_local_night_ = frame.local_lights_night;
-        gi_local_light_count_ = u.local_light_counts.x;
         for (auto &cascade : voxel_cascades_) cascade.relight = true;
     }
     if (sun_changed || sky_changed || clouds_changed) {
@@ -1521,38 +1548,25 @@ void VulkanRenderer::record_voxel_light(VkCommandBuffer command, FrameContext &f
     const auto &cascade = voxel_cascades_[voxel_light_cascade_];
     const VoxelPush push{{0, 0, 0, cascade.offset}, {glm::vec3(geometry_padding), 0}, {}, voxel_light_cascade_};
     vkCmdPushConstants(command, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(command, radiance_groups, 1, 1);
+    vkCmdDispatch(command, radiance_groups, radiance_groups, radiance_groups);
     transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
-                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, compute,
-                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                     VK_ACCESS_2_TRANSFER_READ_BIT, 0, 1);
+                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, compute,
+                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, radiance_readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0, 1);
     transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                      radiance_readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 1, gi_radiance_mips - 1);
-    unsigned size = gi_radiance_resolution;
-    for (unsigned level = 1; level < gi_radiance_mips; ++level) {
-        const unsigned next = size / 2;
-        const VkImageBlit region{
-            {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1},
-            {{0, 0, 0}, {static_cast<int>(size), static_cast<int>(size), static_cast<int>(size)}},
-            {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1},
-            {{0, 0, 0}, {static_cast<int>(next), static_cast<int>(next), static_cast<int>(next)}}};
-        vkCmdBlitImage(command, voxel_radiance_.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       voxel_radiance_.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
-                       VK_FILTER_LINEAR);
-        transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, level, 1);
-        size = next;
-    }
+                     compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 1, gi_radiance_mips - 1);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, voxel_mip_pipeline_.get());
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, lighting_compute_layout_.get(),
+                            0, 1, &voxel_mip_set_, 0, nullptr);
+    constexpr unsigned tiles = gi_radiance_resolution / 8;
+    vkCmdDispatch(command, tiles, tiles, tiles);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, lighting_compute_layout_.get(),
+                            0, 1, &frame.lighting_descriptor_set, 0, nullptr);
     transition_image(command, voxel_radiance_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
-                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                     VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     radiance_readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                     0, gi_radiance_mips);
+                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, radiance_readers,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 1, gi_radiance_mips - 1);
     transition_image(command, voxel_probes_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
@@ -1574,11 +1588,14 @@ void VulkanRenderer::destroy_lighting() noexcept {
     cloud_shadow_bake_.reset();
     local_light_cluster_pipeline_.reset();
     voxel_geometry_pipeline_.reset();
+    voxel_mip_pipeline_.reset();
     voxel_light_pipeline_.reset();
     voxel_probe_pipeline_.reset();
     lighting_compute_layout_.reset();
     lighting_pool_.reset();
     lighting_layout_.reset();
+    voxel_mip_set_ = VK_NULL_HANDLE;
+    for (auto& view : radiance_mips_) view.reset();
     voxel_storage_view_.reset();
     spot_fallback_view_.reset();
     for (auto& map : snow_maps_) map.destroy();
@@ -1627,6 +1644,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
     (void)set_surface_data({});
     local_lights_upload_.clear();
     local_light_revision_ = 1U;
+    gi_local_dirty_ = true;
     local_light_statistics_ = {};
 }
 } // namespace nane

@@ -1,0 +1,35 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0,binding=12) uniform sampler2D sceneDepth;
+layout(set=0,binding=16,rgba16f) uniform writeonly image2D nearTiles;
+layout(push_constant) uniform Lens { vec4 extentNearFar; vec4 focusScale; } lens;
+shared float depths[64];
+void main() {
+    ivec2 size = ivec2(lens.extentNearFar.xy);
+    ivec2 origin = ivec2(gl_WorkGroupID.xy)*16-12;
+    vec2 invSize = 1.0/vec2(textureSize(sceneDepth,0));
+    uint lane = gl_LocalInvocationIndex;
+    float closest = 0.0;
+    // 20x20 gathers cover a 16x16 tile expanded by the 12px CoC.
+    for (uint i=lane; i<400u; i+=64u) {
+        ivec2 p = origin + ivec2(i%20u,i/20u)*2;
+        if (any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,size))) continue;
+        vec2 uv = vec2(min(p+1, max(size-1,ivec2(1))))*invSize;
+        vec4 d = textureGather(sceneDepth,uv);
+        if (size.x == 1 || size.y == 1) {
+            d = vec4(texelFetch(sceneDepth,p,0).r,texelFetch(sceneDepth,min(p+1,size-1),0).r,0,0);
+        }
+        closest = max(closest,max(max(d.x,d.y),max(d.z,d.w)));
+    }
+    depths[lane]=closest;
+    barrier();
+    for(uint stride=32u;stride>0u;stride>>=1u) {
+        if (lane<stride) depths[lane]=max(depths[lane],depths[lane+stride]);
+        barrier();
+    }
+    if (lane==0u) {
+        float invDepth=mix(1.0/lens.extentNearFar.w,1.0/lens.extentNearFar.z,depths[0]);
+        float coc=clamp(lens.focusScale.y*(lens.focusScale.x*invDepth-1.0),0.0,12.0);
+        imageStore(nearTiles,ivec2(gl_WorkGroupID.xy),vec4(coc,0,0,0));
+    }
+}

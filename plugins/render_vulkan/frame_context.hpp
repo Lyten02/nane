@@ -2,6 +2,7 @@
 
 #include "vulkan_common.hpp"
 #include "gpu_buffer.hpp"
+#include "gpu_texture.hpp"
 #include "spot_shadow.hpp"
 #include <memory>
 #include "gpu_visibility.hpp"
@@ -11,7 +12,6 @@
 
 #if NANE_EDITOR_ENABLED
 #include "renderer.hpp"
-#include "gpu_texture.hpp"
 #endif
 
 namespace nane {
@@ -35,7 +35,9 @@ struct FrameContext {
     std::uint64_t surface_revision = 0, surface_tail_revision = 0;
     GpuBuffer local_light_cluster_buffer{};
     GpuBuffer local_light_statistics_readback{};
-    GpuBuffer exposure_readback{};
+    GpuBuffer exposure_readback{}, exposure_state{};
+    GpuTexture exposure_value{}, spom_visibility{};
+    VkImageLayout exposure_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkDescriptorSet lighting_descriptor_set = VK_NULL_HANDLE;
     std::uint64_t local_light_revision = 0U;
     bool local_lights_night = false;
@@ -55,6 +57,7 @@ struct FrameContext {
     bool workload_was_enabled = false;
     bool shadow_was_updated = false;
     bool shadow_gpu_visibility = false;
+    VkImageView task_pyramid = VK_NULL_HANDLE;
     bool spom_visibility_bound = false;
     glm::mat4 rendered_view_projection{1.0F};
     glm::vec3 rendered_camera_position{0.0F};

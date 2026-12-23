@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_ARB_shader_draw_parameters : require
+#define NANE_TASK_STAGE
+#define NANE_TASK_PAYLOAD
+#include "model_meshlet_layout.glsl"
+#include "model_instance_data.glsl"
+#include "visibility_layout.glsl"
+#include "lod_scale.glsl"
+#include "lod_fade.glsl"
+layout(local_size_x=32) in;
+layout(set=0,binding=5,std430) readonly buffer Visible {
+    uint counters[kVisibilityCounters]; uint visibleIndices[];
+};
+layout(set=0,binding=9) uniform sampler2D hizPyramid;
+#define NANE_HIZ_INTERVAL
+#include "hiz_occlusion.glsl"
+shared uint count;
+// The entire task group uses one visible instance. Publish the transform
+// together with the payload before any meshlet touches its bounds.
+shared mat3 linear;
+shared vec4 translationScale;
+shared vec3 localCamera;
+shared uint tests;
+const uint boundsTest=1u, coneTest=2u, depthTest=4u;
+void prepareInstance(uint slot) {
+    tests=0u;
+    if (meshDraw.frustumAddress == uvec2(0)) return;
+    EditorInstanceData obj=instances[lodSource(visibleIndices[slot])];
+    if (obj.shadingModel == 4u) return;
+    MeshFrustum view=MeshFrustum(meshDraw.frustumAddress);
+    tests=boundsTest;
+    linear=transpose(mat3(obj.modelRow0.xyz,obj.modelRow1.xyz,obj.modelRow2.xyz));
+    translationScale=vec4(obj.modelRow0.w,obj.modelRow1.w,obj.modelRow2.w,
+        lodTransformScale(obj.modelRow0.xyz,obj.modelRow1.xyz,obj.modelRow2.xyz));
+    if (meshDraw.singleSided != 0u && determinant(linear) > 1e-7) {
+        tests |= coneTest;
+        localCamera=inverse(linear)*(view.cameraPixels.xyz-translationScale.xyz);
+    }
+    if ((view.flags.z & 2u) != 0u && obj.modelRow0 == obj.previousRow0 &&
+        obj.modelRow1 == obj.previousRow1 && obj.modelRow2 == obj.previousRow2)
+        tests |= depthTest;
+}
+bool keepMeshlet(uint h) {
+    if (tests == 0u) return true;
+    MeshFrustum view=MeshFrustum(meshDraw.frustumAddress);
+    vec4 sphere = uintBitsToFloat(uvec4(meshDraw.topology.data[h+4], meshDraw.topology.data[h+5],
+                                       meshDraw.topology.data[h+6], meshDraw.topology.data[h+7]));
+    vec3 center = linear*sphere.xyz + translationScale.xyz;
+    float radius = sphere.w * translationScale.w;
+    for (int p=0;p<6;++p) {
+        vec4 plane=view.planes[p];
+        if (dot(plane,vec4(center,1)) < -radius*length(plane.xyz)-0.0001) return false;
+    }
+    if ((tests & coneTest) != 0u) {
+        vec4 cone = unpackSnorm4x8(meshDraw.topology.data[meshDraw.topology.data[h]-1]);
+        if (cone.w < 1.0 && cone.w >= 0.0) {
+            // Test in object space so non-uniform scale cannot narrow the cone.
+            vec3 ray = sphere.xyz-localCamera;
+            if (dot(ray,cone.xyz) > cone.w*length(ray)+1.02*sphere.w+0.001) return false;
+        }
+    }
+    if ((tests & depthTest) != 0u)
+        return !occludedBounds(center,vec3(radius),view.hizVp,view.hizParams,view.guardError.xy);
+    return true;
+}
+void main() {
+    uint lod = meshDraw.firstLod + gl_DrawIDARB;
+    uint slot = meshDraw.firstInstance + lod * meshDraw.instanceStride + gl_WorkGroupID.y;
+    if (gl_LocalInvocationIndex == 0u) {
+        batch.instanceIndex = slot;
+        count = 0u;
+        prepareInstance(slot);
+    }
+    barrier();
+    uint index = gl_GlobalInvocationID.x;
+    uint h = meshDraw.firstMeshletWords[lod] + index * 8u;
+    if (index < meshDraw.counts[lod] && keepMeshlet(h))
+        batch.headers[atomicAdd(count,1u)] = h;
+    barrier();
+    EmitMeshTasksEXT(count,1u,1u);
+}

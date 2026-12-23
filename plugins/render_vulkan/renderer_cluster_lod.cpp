@@ -59,6 +59,7 @@ void VulkanRenderer::create_cluster_pipelines() {
 
 void VulkanRenderer::build_cluster_scene() {
     cluster_nodes_.clear();
+    cluster_lanes_ = 1;
     cluster_only_scene_ = !editor_model_draws_.empty();
     cluster_group_count_ = 0;
     cluster_groups_.assign(visibility_groups_.size(), glm::uvec4(UINT32_MAX, 0, 0, 0));
@@ -87,6 +88,9 @@ void VulkanRenderer::build_cluster_scene() {
             cluster_only_scene_ = false;
             continue;
         }
+        // Keep enough work per lane to amortize traversal of the common ancestors.
+        const auto leaves = tree.front().leaves;
+        cluster_lanes_ = std::max(cluster_lanes_, leaves >= 64 ? 8U : leaves >= 16 ? 4U : leaves >= 8 ? 2U : 1U);
         ++cluster_group_count_;
         cluster_groups_[i + 2] = {node_base, draw.first_instance, static_cast<unsigned>(capacity), static_cast<unsigned>(count)};
         capacity += count;
@@ -138,12 +142,16 @@ void VulkanRenderer::select_clusters(VkCommandBuffer command, GpuVisibilityFrame
     const std::array sets{pass ? frame.shadow_descriptor : frame.descriptor, frame.cluster_sets[pass]};
     struct Parameters { unsigned sources, groups, cascade; float error_pixels; };
     static_assert(sizeof(Parameters) == 16);
-    const Parameters push{static_cast<unsigned>(scene_metadata_.size()), groups, pass ? pass - 1 : 0,
+    unsigned lanes = cluster_lanes_;
+    while (lanes > 1 && scene_metadata_.size() > (64ULL / lanes) * context_->properties().limits.maxComputeWorkGroupCount[0])
+        lanes /= 2;
+    const auto sources_per_group = 64U / lanes;
+    const Parameters push{static_cast<unsigned>(scene_metadata_.size()), groups, (pass ? pass - 1 : 0) | (lanes << 2U),
         visibility_settings_.lod ? visibility_settings_.cluster_error_pixels * (pass ? 1.25F : 1.F) : 0.F};
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, cluster_pipelines_[variant].get());
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets.data(), 0, nullptr);
     vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(command, (push.sources + 63U) / 64U, 1, 1);
+    vkCmdDispatch(command, (push.sources + sources_per_group - 1U) / sources_per_group, 1, 1);
     cluster_barrier(command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
                     VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);

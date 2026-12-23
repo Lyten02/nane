@@ -49,7 +49,7 @@ layout(location=9) in vec2 nextUv;
 layout(location=0) out vec3 normal;
 layout(location=1) out vec4 base;
 layout(location=2) flat out uint instanceId;
-layout(location=3) out vec4 edges;
+vec4 edges;
 #ifdef NANE_TEMPORAL
 layout(location=4) out vec4 currentClip;
 layout(location=5) out vec4 previousClip;
@@ -60,8 +60,8 @@ layout(location=5) out vec4 previousClip;
 layout(location=FIRST) out vec3 world;
 layout(location=FIRST+1) out vec4 material;
 layout(location=FIRST+2) out vec2 uv;
-layout(location=FIRST+3) out vec3 tangent;
-layout(location=FIRST+4) out vec3 bitangent;
+layout(location=FIRST+3) out vec4 tangentSign;
+vec3 tangent;
 layout(location=11) flat out float dielectric;
 layout(location=12) flat out uint model;
 layout(location=13) flat out uint lod;
@@ -136,7 +136,7 @@ void main() {
     world=basis*local+vec3(actor.modelRow0.w,actor.modelRow1.w,actor.modelRow2.w);
     normal=safeUnit(basis*up,vec3(0,1,0));
     tangent=safeUnit(basis*axis,vec3(0,-1,0));
-    bitangent=safeUnit(cross(normal,tangent),vec3(1,0,0));
+    tangentSign=vec4(tangent,2.+id);
     float tip = woven ? smoothstep(.965,1.,t) : smoothstep(.58,1.,t);
     float width=pc.radius*length(basis*up)*(.8+.48*id)*(1.0-.75*tip);
     gl_Position = tressfxExpand(world,tangent,frame.camera.xyz,width,edge,
@@ -150,7 +150,7 @@ void main() {
     base=vec4(actor.baseColor.rgb*(.73+.74*id),actor.baseColor.a*pc.opacity*
               (1.0-smoothstep(woven ? .967 : .73+.19*noise1u(seed+6u),1.,t)));
     // W > 1 selects projected coverage on the transparent hair pass.
-    material=vec4(1.,.94,1.,2.+id);
+    material=edges;
     model=4u;
     dielectric=.046;
     instanceId=uint(actor.materialParameters.w);

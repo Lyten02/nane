@@ -13,6 +13,7 @@ layout(push_constant) uniform PostProcessPushConstants
     uint grading;
     uint lutSize;
 } postProcess;
+#include "smaa_hdr.glsl"
 
 layout(location = 0) in vec2 inUv;
 layout(location = 0) out vec4 outColor;
@@ -58,7 +59,7 @@ void main()
                 motionNdc * 0.5 / postProcess.inverseResolution;
             const float historyWeight =
                 0.5 * clamp(1.0 - length(motionPixels) / 64.0, 0.0, 1.0);
-            resolved = mix(current.rgb, previous, historyWeight);
+            resolved = smaaHdrMix(current.rgb, previous, historyWeight);
         }
     }
     // The final scene is opaque. Cutout coverage in the history is not

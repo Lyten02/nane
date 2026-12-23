@@ -106,11 +106,10 @@ void main() {
         w3 = 0.0;
     }
 
-    mat4 skin_m =
-        bones[pc.bone_offset + j0] * w0 +
-        bones[pc.bone_offset + j1] * w1 +
-        bones[pc.bone_offset + j2] * w2 +
-        bones[pc.bone_offset + j3] * w3;
+    mat4 skin_m = bones[pc.bone_offset + j0] * w0;
+    if (w1 != 0.0) skin_m += bones[pc.bone_offset + j1] * w1;
+    if (w2 != 0.0) skin_m += bones[pc.bone_offset + j2] * w2;
+    if (w3 != 0.0) skin_m += bones[pc.bone_offset + j3] * w3;
     mat3 lin_m = mat3(skin_m);
     float det = determinant(lin_m);
     mat3 nrm_m = abs(det) > 1.0e-8 ? (adjugate_transpose(lin_m) * (det < 0.0 ? -1.0 : 1.0)) : lin_m;
@@ -135,6 +134,7 @@ void main() {
             uint a = m + 4u + vid * 3u;
             for (uint i = 0u; i < count; ++i, a += size * 3u) {
                 float weight = bones[pc.bone_offset + first + i][3].x;
+                if (weight == 0.0) continue;
                 vec2 xy = unpackHalf2x16(skin_words[a]);
                 vec2 zx = unpackHalf2x16(skin_words[a + 1u]);
                 vec2 yz = unpackHalf2x16(skin_words[a + 2u]);
@@ -148,14 +148,17 @@ void main() {
     write_word(v_dst + 1u, floatBitsToUint(out_pos.y));
     write_word(v_dst + 2u, floatBitsToUint(out_pos.z));
 
+    // Both pools receive static attributes on first use and prefix expansion.
+    // GPU-selected prefixes may grow without a CPU-visible length.
+    bool seedAttributes = (pc.flags & 6u) != 0u;
     if (pc.words_per_vertex == 7u) {
         uint w_nrm = src_words[v_src + 3u];
         vec3 in_nrm = unpack_snorm10_xyz(w_nrm) + normal_delta;
         vec3 out_nrm = safe_normalize3(nrm_m * in_nrm, vec3(0.0, 1.0, 0.0));
         write_word(v_dst + 3u, pack_snorm10_xyz(out_nrm, w_nrm & 0xC0000000u));
 
-        write_word(v_dst + 4u, src_words[v_src + 4u]);
-        write_word(v_dst + 5u, src_words[v_src + 5u]);
+        if (seedAttributes) write_word(v_dst + 4u, src_words[v_src + 4u]);
+        if (seedAttributes) write_word(v_dst + 5u, src_words[v_src + 5u]);
 
         uint w_tng = src_words[v_src + 6u];
         vec3 in_tng = unpack_snorm10_xyz(w_tng);
@@ -171,8 +174,8 @@ void main() {
         write_word(v_dst + 4u, floatBitsToUint(out_nrm.y));
         write_word(v_dst + 5u, floatBitsToUint(out_nrm.z));
 
-        write_word(v_dst + 6u, src_words[v_src + 6u]);
-        write_word(v_dst + 7u, src_words[v_src + 7u]);
+        if (seedAttributes) write_word(v_dst + 6u, src_words[v_src + 6u]);
+        if (seedAttributes) write_word(v_dst + 7u, src_words[v_src + 7u]);
 
         vec3 in_tng = vec3(
             uintBitsToFloat(src_words[v_src + 8u]),
@@ -182,6 +185,6 @@ void main() {
         write_word(v_dst + 8u, floatBitsToUint(out_tng.x));
         write_word(v_dst + 9u, floatBitsToUint(out_tng.y));
         write_word(v_dst + 10u, floatBitsToUint(out_tng.z));
-        write_word(v_dst + 11u, src_words[v_src + 11u]);
+        if (seedAttributes) write_word(v_dst + 11u, src_words[v_src + 11u]);
     }
 }

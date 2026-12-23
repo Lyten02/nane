@@ -64,24 +64,27 @@ void VulkanRenderer::create_spot_depth_pipeline() {
         return;
     }
     const auto device = context_->device();
-    const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, 4 * sizeof(glm::vec4)};
+    const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(glm::vec4)};
     const VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
                                              0, nullptr, 1, &push};
     VK_CHECK(vkCreatePipelineLayout(device, &layout, nullptr, p.depth_layout.put(device, vkDestroyPipelineLayout)));
     const auto shader = load_shader("spot_shadow.vert.spv");
     const VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr,
         0, VK_SHADER_STAGE_VERTEX_BIT, shader.get(), "main", nullptr};
-    const VkVertexInputBindingDescription binding{0, model_vertex_stride_, VK_VERTEX_INPUT_RATE_VERTEX};
-    const VkVertexInputAttributeDescription attribute{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
+    const VkVertexInputBindingDescription bindings[]{
+        {0, model_vertex_stride_, VK_VERTEX_INPUT_RATE_VERTEX}, {1, sizeof(RuntimeGpuInstance), VK_VERTEX_INPUT_RATE_INSTANCE}};
+    const VkVertexInputAttributeDescription attributes[]{
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+        {2, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16}, {3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 32}};
     const VkPipelineVertexInputStateCreateInfo vertices{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        nullptr, 0, 1, &binding, 1, &attribute};
+        nullptr, 0, 2, bindings, 4, attributes};
     const VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
     const VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
         nullptr, 0, 1, nullptr, 1, nullptr};
-    const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE};
     const VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        nullptr, 0, 2, states};
+        nullptr, 0, 3, states};
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = VK_CULL_MODE_NONE;
@@ -128,6 +131,22 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         if (frame.timestamp_queries)
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.timestamp_queries, timestamp+i);
     };
+    f.recorded = true;
+    const std::array<std::uint64_t, 4> versions{caster_revision_, runtime_transforms_.revision(),
+        skin_palette_revision_, skinned_draw_revision_};
+    // same_layers deliberately ignores positions for logging. A depth cache
+    // hit additionally requires identical projections, scene and poses.
+    if (f.depth_cache.initialized && f.depth_cache.revision == gpu_scene_revision_ &&
+        f.versions == versions && f.spots.same_layers(f.depth_cache.previous) &&
+        std::equal(f.spots.lights.begin(), f.spots.lights.begin()+f.spots.count,
+            f.depth_cache.previous.lights.begin(), [](const auto& a, const auto& b) {
+                return a.position_range == b.position_range;
+            })) {
+        stamp(0);
+        stamp(1);
+        return;
+    }
+    f.versions = versions;
     unsigned parts = 0, triangles = 0, omitted = 0;
     unsigned deformed = 0;
     // Submit opaque model triangles, including the live skinning pool. Thin
@@ -176,10 +195,12 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                                   caster,{m.x,m.y,m.z}};
             if (draw.uses_skinned_pool) ++deformed;
             p.raster_draws[parts-1] = {vertices.handle(), asset.index_buffer.handle(), first, count,
-                                       caster, draw.vertex_offset, {m.x, m.y, m.z}};
+                                       caster, draw.vertex_offset, src,
+                mesh.closed_shadow_shell && draw.static_caster && !(draw.coverage & material_coverage_two_sided_bit) &&
+                first == mesh.first_index && count == mesh.index_count &&
+                glm::dot(glm::vec3(m.x),glm::cross(glm::vec3(m.y),glm::vec3(m.z))) > 0.F};
         }
     }
-    f.recorded = true;
     if (!p.reported_spots.same_layers(f.spots) || p.reported_size != edge) {
         std::clog << "Raster spots " << f.spots.count << " layers";
         for (unsigned i = 0; i < f.spots.count; ++i) std::clog << " " << f.spots.lights[i].index;
@@ -217,6 +238,10 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
     const VkViewport viewport{0, 0, float(edge), float(edge), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     VkBuffer last_vertex{}, last_index{};
+    const VkBuffer transforms = frame.scene_instance_buffer.handle();
+    constexpr VkDeviceSize base = 0;
+    vkCmdBindVertexBuffers(cmd, 1, 1, &transforms, &base);
+    VkCullModeFlags last_cull = ~0U;
     for (unsigned i = 0; i < f.spots.count; ++i) {
         const auto area = regions[i];
         if (area.empty()) continue;
@@ -230,9 +255,25 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         const auto& lamp = f.spots.lights[i];
         const glm::vec4 projection{glm::vec3(lamp.position_range), 1.F/lamp.slope};
         vkCmdPushConstants(cmd, p.depth_layout.get(), VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(projection), &projection);
+        unsigned first = 0, count = 0, source = 0, instances = 0;
+        int vertex_offset = 0;
+        const auto flush = [&] {
+            if (instances) vkCmdDrawIndexed(cmd, count, instances, first, vertex_offset, source);
+            instances = 0;
+        };
         for (const auto& draw : std::span(p.raster_draws).first(parts)) {
             if (!intersects_spot(lamp, draw.bounds) ||
                 !area.intersects(spot_region(lamp,draw.bounds,edge))) continue;
+            const VkCullModeFlags cull = draw.closed &&
+                lamp.position_range.y - draw.bounds.center.y > draw.bounds.extent.y + .04F
+                ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+            if (instances && last_cull == cull && last_vertex == draw.vertex && last_index == draw.index &&
+                first == draw.first && count == draw.count && vertex_offset == draw.offset && source + instances == draw.source) {
+                ++instances;
+                continue;
+            }
+            flush();
+            if (last_cull != cull) { vkCmdSetCullMode(cmd, cull); last_cull = cull; }
             if (draw.vertex != last_vertex) {
                 last_vertex = draw.vertex;
                 constexpr VkDeviceSize zero = 0;
@@ -242,10 +283,13 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 last_index = draw.index;
                 vkCmdBindIndexBuffer(cmd, last_index, 0, VK_INDEX_TYPE_UINT32);
             }
-            vkCmdPushConstants(cmd, p.depth_layout.get(), VK_SHADER_STAGE_VERTEX_BIT,
-                               sizeof(glm::vec4), sizeof(draw.rows), draw.rows.data());
-            vkCmdDrawIndexed(cmd, draw.count, 1, draw.first, draw.offset, 0);
+            first = draw.first;
+            count = draw.count;
+            vertex_offset = draw.offset;
+            source = draw.source;
+            instances = 1;
         }
+        flush();
         vkCmdEndRendering(cmd);
     }
     transition_image(cmd, f.depth.image(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,

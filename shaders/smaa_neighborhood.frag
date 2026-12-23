@@ -19,6 +19,7 @@ layout(push_constant) uniform PostProcessPushConstants
 
 #define SMAA_PIXEL_SIZE postProcess.inverseResolution
 #include "SMAA.h"
+#include "smaa_neighborhood_common.glsl"
 
 layout(location = 0) in vec2 inUv;
 layout(location = 0) out vec4 outColor;
@@ -50,13 +51,7 @@ void main()
         offsets);
     // Use SMAA's dominant crossing. A hardware bilinear fetch here would mix
     // unbounded HDR before tone mapping, changing brightness at leaf/sky edges.
-    vec4 weights = textureLod(blendTexture, texcoord, 0.0);
-    weights.g = textureLod(blendTexture, offsets[1].zw, 0.0).g;
-    weights.a = textureLod(blendTexture, offsets[1].xy, 0.0).a;
-    vec2 offset = vec2(weights.a > weights.b ? weights.a : -weights.b,
-                       weights.g > weights.r ? weights.g : -weights.r);
-    if (abs(offset.x) > abs(offset.y)) offset.y = 0.0;
-    else offset.x = 0.0;
+    vec2 offset = smaaCrossing(blendTexture, texcoord, offsets[1]);
     float weight = max(abs(offset.x), abs(offset.y));
     vec3 color = displaySample(texcoord);
     if (weight > 0.0)

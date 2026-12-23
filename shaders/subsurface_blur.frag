@@ -3,7 +3,9 @@
 layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform sampler2D subsurfaceDiffuse;
-layout(set = 0, binding = 1) uniform sampler2D subsurfaceBase;
+#ifdef NANE_SSS_VERTICAL
+layout(early_fragment_tests) in;
+#endif
 layout(set = 0, binding = 2) uniform sampler2D sceneDepth;
 
 layout(push_constant) uniform SubsurfacePushConstants
@@ -13,7 +15,6 @@ layout(push_constant) uniform SubsurfacePushConstants
     uvec2 padding;
 } pushConstants;
 
-const int tapRadius = 3;
 const int maximumKernelRadius = 24;
 
 uint decodeProfile(float control)
@@ -46,120 +47,67 @@ void main()
     const ivec2 pixel = clamp(ivec2(gl_FragCoord.xy), ivec2(0), extent - 1);
     const vec4 centerOriginal = texelFetch(subsurfaceDiffuse, pixel, 0);
     const uint profile = decodeProfile(centerOriginal.a);
-#ifdef NANE_SSS_VERTICAL
-    const vec4 base = texelFetch(subsurfaceBase, pixel, 0);
     if (profile == 0u)
     {
-        // Water clears the SSS profile while retaining transmitted diffuse light.
-        outColor = vec4(min(base.rgb + centerOriginal.rgb, vec3(65504.0)), base.a);
-        return;
-    }
-#else
-    if (profile == 0u)
-    {
+#ifndef NANE_SSS_VERTICAL
+        // Water may clear the profile but transmit a nonzero diffuse term.
+        if (all(equal(centerOriginal.rgb, vec3(0)))) discard;
+#endif
         outColor = centerOriginal;
         return;
     }
-#endif
-
-    const float centerDepth = texelFetch(sceneDepth, pixel, 0).r;
-    const float centerDistance = linearViewDistance(centerDepth);
+    const float centerDistance = linearViewDistance(texelFetch(sceneDepth, pixel, 0).r);
 #ifdef NANE_SSS_VERTICAL
     const ivec2 axis = ivec2(0, 1);
-    const vec4 centerSource = centerOriginal;
 #else
     const ivec2 axis = ivec2(1, 0);
-    const vec4 centerSource = centerOriginal;
 #endif
     const float worldPerPixel = max(
         centerDistance / pushConstants.depthParameters.z, 1.0e-6);
     const vec3 sigma = profileSigma(profile);
     const float maximumSigma = max(sigma.x, max(sigma.y, sigma.z));
-    if (profile == 5u)
-    {
-        const float stepF = clamp((2.6 * maximumSigma / worldPerPixel) / 5.0, 0.0, 1.5);
-        if (stepF < 0.35)
-        {
-#ifdef NANE_SSS_VERTICAL
-            outColor = vec4(base.rgb + centerSource.rgb, base.a);
-#else
-            outColor = centerSource;
-#endif
-            return;
-        }
-        const float depthThreshold = max(
-            pushConstants.depthParameters.w * maximumSigma, 2.0 * worldPerPixel);
-        vec3 weighted = vec3(0.0);
-        vec3 weightSum = vec3(0.0);
-        for (int tap = -5; tap <= 5; ++tap)
-        {
-            const int offset = int(round(float(tap) * stepF));
-            const ivec2 samplePixel = clamp(
-                pixel + axis * offset, ivec2(0), extent - 1);
-            const vec4 sampleValue = texelFetch(subsurfaceDiffuse, samplePixel, 0);
-            if (decodeProfile(sampleValue.a) != profile) continue;
-            const float sampleDepth = texelFetch(sceneDepth, samplePixel, 0).r;
-            const float sampleDistance = linearViewDistance(sampleDepth);
-            if (abs(sampleDistance - centerDistance) > depthThreshold) continue;
-
-            const float distanceAlongAxis = abs(float(tap) * stepF) * worldPerPixel;
-            const vec3 normalizedDistance = distanceAlongAxis / max(sigma, vec3(1.0e-6));
-            const vec3 weight = exp(-0.5 * normalizedDistance * normalizedDistance);
-            weighted += sampleValue.rgb * weight;
-            weightSum += weight;
-        }
-        const vec3 filtered = weighted / max(weightSum, vec3(1.0e-6));
-#ifdef NANE_SSS_VERTICAL
-        outColor = vec4(min(base.rgb + filtered, vec3(65504.0)), base.a);
-#else
-        outColor = vec4(min(filtered, vec3(65504.0)), centerOriginal.a);
-#endif
-        return;
-    }
-
-    const int pixelStep = clamp(
-        int(round(maximumSigma / worldPerPixel)),
-        0,
-        maximumKernelRadius / tapRadius);
-    if (pixelStep == 0)
-    {
-#ifdef NANE_SSS_VERTICAL
-        outColor = vec4(base.rgb + centerSource.rgb, base.a);
-#else
-        outColor = centerSource;
-#endif
-        return;
-    }
-
     const float depthThreshold = max(
         pushConstants.depthParameters.w * maximumSigma, 2.0 * worldPerPixel);
-    vec3 weighted = vec3(0.0);
-    vec3 weightSum = vec3(0.0);
-    for (int tap = -tapRadius; tap <= tapRadius; ++tap)
-    {
-        const int offset = tap * pixelStep;
-        const ivec2 samplePixel = clamp(
-            pixel + axis * offset, ivec2(0), extent - 1);
-#ifdef NANE_SSS_VERTICAL
-        const vec4 sampleValue = texelFetch(subsurfaceDiffuse, samplePixel, 0);
-#else
-        const vec4 sampleValue = texelFetch(subsurfaceDiffuse, samplePixel, 0);
-#endif
-        if (decodeProfile(sampleValue.a) != profile) continue;
-        const float sampleDepth = texelFetch(sceneDepth, samplePixel, 0).r;
-        const float sampleDistance = linearViewDistance(sampleDepth);
-        if (abs(sampleDistance - centerDistance) > depthThreshold) continue;
 
-        const float distanceAlongAxis = abs(float(offset)) * worldPerPixel;
-        const vec3 normalizedDistance = distanceAlongAxis / max(sigma, vec3(1.0e-6));
-        const vec3 weight = exp(-0.5 * normalizedDistance * normalizedDistance);
-        weighted += sampleValue.rgb * weight;
-        weightSum += weight;
+    const bool skin = profile == 5u;
+    const float support = min((skin ? 2.6 : 3.0) * maximumSigma / worldPerPixel,
+                              skin ? 7.5 : float(maximumKernelRadius));
+    // Subpixel lobes have negligible weight at the first neighbour.
+    if (support < 0.5) {
+        outColor = centerOriginal;
+        return;
     }
-    const vec3 filtered = weighted / max(weightSum, vec3(1.0e-6));
-#ifdef NANE_SSS_VERTICAL
-    outColor = vec4(min(base.rgb + filtered, vec3(65504.0)), base.a);
-#else
+    // Interpolate fractional offsets only after rejecting foreign profiles
+    // and depth discontinuities. Hardware bilinear filtering would mix IDs.
+    const int pairs = 5;
+    const float stride = max(1.0, support / float(pairs));
+    const vec3 stepSigma = vec3(worldPerPixel) / sigma;
+    vec3 weighted = centerOriginal.rgb;
+    vec3 weightSum = vec3(1.0);
+    for (int tap = 1; tap <= pairs; ++tap)
+    {
+        const float position = float(tap) * stride;
+        if (position >= support + 1.0) break;
+        const vec3 d = position * stepSigma;
+        const vec3 kernel = exp(-0.5 * d * d) * clamp(support + 1.0 - position, 0.0, 1.0);
+        const float fraction = fract(position);
+        for (int neighbour = 0; neighbour < (fraction > 0.0 ? 2 : 1); ++neighbour)
+        {
+            const int offset = int(position) + neighbour;
+            const vec3 weight = kernel * (neighbour == 0 ? 1.0 - fraction : fraction);
+            for (int side = -1; side <= 1; side += 2)
+            {
+                const ivec2 samplePixel = pixel + axis * (side * offset);
+                if (any(lessThan(samplePixel, ivec2(0))) || any(greaterThanEqual(samplePixel, extent))) continue;
+                const vec4 sampleValue = texelFetch(subsurfaceDiffuse, samplePixel, 0);
+                if (decodeProfile(sampleValue.a) != profile) continue;
+                const float distance = linearViewDistance(texelFetch(sceneDepth, samplePixel, 0).r);
+                if (abs(distance - centerDistance) > depthThreshold) continue;
+                weighted += sampleValue.rgb * weight;
+                weightSum += weight;
+            }
+        }
+    }
+    const vec3 filtered = weighted / weightSum;
     outColor = vec4(min(filtered, vec3(65504.0)), centerOriginal.a);
-#endif
 }

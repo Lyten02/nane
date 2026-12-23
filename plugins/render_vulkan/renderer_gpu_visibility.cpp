@@ -1,4 +1,5 @@
 #include "vulkan_renderer.hpp"
+#include <SDL3/SDL_stdinc.h>
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -107,9 +108,13 @@ void VulkanRenderer::draw_meshlets(VkCommandBuffer command, const GpuVisibilityF
         std::array<std::uint32_t, model_lod_count> first_words;
         std::uint32_t first_instance, instance_stride, vertex_stride_words, first_lod;
         VkDeviceAddress frustum;
+        std::array<std::uint32_t, model_lod_count> counts{};
+        unsigned single_sided{};
     } push{asset.vertex_address, asset.meshlet_address, {}, draw.first_instance,
            static_cast<std::uint32_t>(scene_metadata_.size()), static_cast<std::uint32_t>(model_vertex_stride_ / 4U), 0U};
-    static_assert(sizeof(MeshPush) == 64 && model_lod_count == 6);
+    static_assert(offsetof(MeshPush, counts) == 64 && sizeof(MeshPush) <= 112 && model_lod_count == 6);
+    push.single_sided = !(draw.coverage & material_coverage_two_sided_bit);
+    for (unsigned i = 0; i < model_lod_count; ++i) push.counts[i] = part.meshlet_lods[i].count;
     if (visibility_settings_.frustum && !(draw.coverage & material_grass_wind_bit) &&
         part.material.model != MaterialModel::gpu_grass && part.material.model != MaterialModel::strand_hair)
         push.frustum = frame.mesh_view_address;
@@ -123,8 +128,8 @@ void VulkanRenderer::draw_meshlets(VkCommandBuffer command, const GpuVisibilityF
         const auto count = context_->multi_draw_indirect() ? static_cast<unsigned>(end - first) : 1U;
         push.first_lod = static_cast<unsigned>(first);
         // The shadow matrix and mesh constants reuse offset 16 in the shared graphics layout.
-        vkCmdPushConstants(command, pipeline_layout_, VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_VERTEX_BIT |
-            VK_SHADER_STAGE_FRAGMENT_BIT, 16U, sizeof(push), &push);
+        vkCmdPushConstants(command, pipeline_layout_, mesh_stages() | VK_SHADER_STAGE_VERTEX_BIT |
+            VK_SHADER_STAGE_FRAGMENT_BIT, 16U, use_tasks_ ? static_cast<unsigned>(sizeof(push)) : 64U, &push);
         const auto slot = (draw_index + 2U) * model_lod_count + first;
         vkCmdDrawMeshTasksIndirectEXT(command, frame.indirect.handle(), tail + slot * sizeof(VkDrawMeshTasksIndirectCommandEXT),
                                       count, sizeof(VkDrawMeshTasksIndirectCommandEXT));
@@ -184,7 +189,7 @@ void VulkanRenderer::create_gpu_visibility() {
                       name);
     };
     constexpr auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    device_buffer(visibility_lod_history_, source_capacity * 16, storage, "visibility LOD history");
+    device_buffer(visibility_lod_history_, VkDeviceSize{source_capacity} * 16U, storage, "visibility LOD history");
     hiz_fallback_.create_sampled(*context_, 1U, 1U, VK_FORMAT_R32_SFLOAT, VK_FILTER_NEAREST,
                                  VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "Hi-Z fallback pyramid");
     hiz_fallback_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -317,6 +322,11 @@ void VulkanRenderer::create_gpu_visibility() {
         created_shadow_pipelines[1];
 
     if (hiz_supported_) {
+        const auto& hiz_limits = context_->properties().limits;
+        const auto mode = SDL_getenv("NANE_HIZ_BATCH");
+        hiz_batch_ = (!mode || std::string_view(mode) != "0") && hiz_limits.maxPerStageDescriptorStorageImages >= 6U &&
+            hiz_limits.maxDescriptorSetStorageImages >= 6U && hiz_limits.maxComputeSharedMemorySize >= 1244U * sizeof(float) &&
+            hiz_limits.maxComputeWorkGroupSize[0] >= 128 && hiz_limits.maxComputeWorkGroupInvocations >= 128 ? 6U : 1U;
         const std::array<VkDescriptorSetLayoutBinding, 2> hiz_bindings{{
             {.binding = 0U,
              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -324,7 +334,7 @@ void VulkanRenderer::create_gpu_visibility() {
              .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
             {.binding = 1U,
              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-             .descriptorCount = 1U,
+             .descriptorCount = hiz_batch_,
              .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         }};
         const VkDescriptorSetLayoutCreateInfo hiz_layout_info{
@@ -349,7 +359,7 @@ void VulkanRenderer::create_gpu_visibility() {
         VK_CHECK(vkCreatePipelineLayout(
             context_->device(), &hiz_pipe_layout_info, nullptr,
             hiz_downsample_pipeline_layout_.put(context_->device(), vkDestroyPipelineLayout)));
-        const auto hiz_shader = load_shader("hiz_downsample.comp.spv");
+        const auto hiz_shader = load_shader(hiz_batch_ > 1 ? "hiz_batch.comp.spv" : "hiz_downsample.comp.spv");
         const VkComputePipelineCreateInfo hiz_pipe_info{
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -360,6 +370,14 @@ void VulkanRenderer::create_gpu_visibility() {
         VK_CHECK(vkCreateComputePipelines(
             context_->device(), pipeline_cache_, 1U, &hiz_pipe_info, nullptr,
             hiz_downsample_pipeline_.put(context_->device(), vkDestroyPipeline)));
+        if (hiz_batch_ == 6 && hiz_limits.maxComputeWorkGroupInvocations >= 256 && hiz_limits.maxComputeWorkGroupSize[1] >= 16) {
+            const auto front_shader = load_shader("hiz_front.comp.spv");
+            auto front = hiz_pipe_info;
+            front.stage.module = front_shader.get();
+            VK_CHECK(vkCreateComputePipelines(context_->device(), pipeline_cache_, 1, &front, nullptr,
+                hiz_front_pipeline_.put(context_->device(), vkDestroyPipeline)));
+            context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(hiz_front_pipeline_.get()), "Hi-Z initial levels");
+        }
         context_->set_debug_name(
             VK_OBJECT_TYPE_PIPELINE,
             reinterpret_cast<std::uint64_t>(hiz_downsample_pipeline_.get()),
@@ -529,6 +547,7 @@ void VulkanRenderer::destroy_gpu_visibility() noexcept {
         for (auto& buffer : frame.visibility.cluster_outputs) buffer.destroy();
         frame.visibility.cluster_sets = {};
     }
+    hiz_front_pipeline_.reset();
     hiz_downsample_pipeline_.reset();
     hiz_downsample_pipeline_layout_.reset();
     hiz_downsample_pool_.reset();
@@ -553,6 +572,11 @@ void VulkanRenderer::destroy_gpu_visibility() noexcept {
     for (auto &frame : frames_) {
         auto &f = frame.visibility;
         f.visible.destroy();
+        f.batch_vertices.destroy();
+        f.batch_indices.destroy();
+        f.batch_commands.destroy();
+        f.batch_lookup.destroy();
+        f.batch_revision = 0;
         f.indirect.destroy();
         f.shadow_indirect.destroy();
         f.metadata.destroy();
@@ -589,27 +613,31 @@ void VulkanRenderer::create_hiz_targets() {
         ++mips;
     }
     mips = std::min<std::uint32_t>(mips, static_cast<std::uint32_t>(max_hiz_mips));
-    hiz_pyramid_.create_storage_pyramid(*context_, mip0_width, mip0_height, mips,
-                                        VK_FORMAT_R32_SFLOAT, "Hi-Z occlusion pyramid");
-    for (std::uint32_t mip = 0U; mip < mips; ++mip) {
-        const VkImageViewCreateInfo view_info{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = hiz_pyramid_.image(),
-            .viewType = VK_IMAGE_VIEW_TYPE_2D,
-            .format = VK_FORMAT_R32_SFLOAT,
-            .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                                 .baseMipLevel = mip,
-                                 .levelCount = 1U,
-                                 .baseArrayLayer = 0U,
-                                 .layerCount = 1U}};
-        VK_CHECK(vkCreateImageView(
-            context_->device(), &view_info, nullptr,
-            hiz_mip_views_[mip].put(context_->device(), vkDestroyImageView)));
-        context_->set_debug_name(
-            VK_OBJECT_TYPE_IMAGE_VIEW,
-            reinterpret_cast<std::uint64_t>(hiz_mip_views_[mip].get()),
-            "Hi-Z mip view");
-    }
+    const auto allocate = [&](GpuTexture& target, auto& views) {
+        target.create_storage_pyramid(*context_, mip0_width, mip0_height, mips,
+                                            VK_FORMAT_R32_SFLOAT, "Hi-Z occlusion pyramid");
+        for (std::uint32_t mip = 0U; mip < mips; ++mip) {
+            const VkImageViewCreateInfo view_info{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = target.image(),
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = VK_FORMAT_R32_SFLOAT,
+                .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                     .baseMipLevel = mip,
+                                     .levelCount = 1U,
+                                     .baseArrayLayer = 0U,
+                                     .layerCount = 1U}};
+            VK_CHECK(vkCreateImageView(
+                context_->device(), &view_info, nullptr,
+                views[mip].put(context_->device(), vkDestroyImageView)));
+            context_->set_debug_name(
+                VK_OBJECT_TYPE_IMAGE_VIEW,
+                reinterpret_cast<std::uint64_t>(views[mip].get()),
+                "Hi-Z mip view");
+        }
+    };
+    allocate(hiz_pyramid_, hiz_mip_views_);
+    allocate(hiz_next_, hiz_next_views_);
     hiz_mip_count_ = mips;
     hiz_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     hiz_valid_ = false;
@@ -625,6 +653,11 @@ void VulkanRenderer::destroy_hiz_targets() noexcept {
         view.reset();
     }
     hiz_mip_count_ = 0U;
+    for (auto& view : hiz_next_views_) view.reset();
+    hiz_next_.destroy();
+    hiz_next_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    hiz_bound_.fill(VK_NULL_HANDLE);
+    for (auto& frame : frames_) frame.task_pyramid = VK_NULL_HANDLE;
     hiz_pyramid_.destroy();
     hiz_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     hiz_valid_ = false;
@@ -684,10 +717,11 @@ void VulkanRenderer::update_hiz_descriptors() {
         return;
     }
     const std::uint32_t chain_sets = hiz_mip_count_ > 1U ? (hiz_mip_count_ - 1U) : 0U;
-    const std::uint32_t total_sets = max_frames_in_flight + chain_sets;
+    const std::uint32_t per_target = max_frames_in_flight + chain_sets;
+    const std::uint32_t total_sets = per_target * 2U;
     const std::array<VkDescriptorPoolSize, 2> pool_sizes{{
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, total_sets},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, total_sets},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, total_sets * hiz_batch_},
     }};
     const VkDescriptorPoolCreateInfo pool_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -702,9 +736,9 @@ void VulkanRenderer::update_hiz_descriptors() {
         reinterpret_cast<std::uint64_t>(hiz_downsample_pool_.get()),
         "Hi-Z downsample descriptor pool");
 
-    std::array<VkDescriptorSetLayout, max_frames_in_flight + max_hiz_mips> layouts{};
+    std::array<VkDescriptorSetLayout, 2 * (max_frames_in_flight + max_hiz_mips)> layouts{};
     layouts.fill(hiz_downsample_layout_.get());
-    std::array<VkDescriptorSet, max_frames_in_flight + max_hiz_mips> sets{};
+    std::array<VkDescriptorSet, 2 * (max_frames_in_flight + max_hiz_mips)> sets{};
     const VkDescriptorSetAllocateInfo alloc_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = hiz_downsample_pool_.get(),
@@ -713,17 +747,15 @@ void VulkanRenderer::update_hiz_descriptors() {
     VK_CHECK(vkAllocateDescriptorSets(context_->device(), &alloc_info, sets.data()));
 
     const auto write_pair = [this](VkDescriptorSet set, VkSampler src_sampler,
-                                   VkImageView src_view, VkImageView dst_view) {
+                                   VkImageView src_view, const auto& views, unsigned first) {
         const VkDescriptorImageInfo src_info{
             .sampler = src_sampler,
             .imageView = src_view,
             .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
-        const VkDescriptorImageInfo dst_info{
-            .sampler = VK_NULL_HANDLE,
-            .imageView = dst_view,
-            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-        };
+        std::array<VkDescriptorImageInfo, 6> dst{};
+        for (unsigned i = 0; i < hiz_batch_; ++i)
+            dst[i] = {VK_NULL_HANDLE, views[std::min(first + i, hiz_mip_count_ - 1U)].get(), VK_IMAGE_LAYOUT_GENERAL};
         const std::array<VkWriteDescriptorSet, 2> writes{{
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
              .dstSet = set,
@@ -734,25 +766,29 @@ void VulkanRenderer::update_hiz_descriptors() {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
              .dstSet = set,
              .dstBinding = 1U,
-             .descriptorCount = 1U,
+             .descriptorCount = hiz_batch_,
              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-             .pImageInfo = &dst_info},
+             .pImageInfo = dst.data()},
         }};
         vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(writes.size()),
                                writes.data(), 0U, nullptr);
     };
 
-    for (std::uint32_t i = 0U; i < max_frames_in_flight; ++i) {
-        hiz_first_pass_sets_[i] = sets[i];
-        const auto &depth = anti_aliasing_frames_[i].depth_attachment;
-        write_pair(hiz_first_pass_sets_[i], depth.sampler(), depth.view(),
-                   hiz_mip_views_[0].get());
-    }
-    for (std::uint32_t mip = 0U; mip < chain_sets; ++mip) {
-        hiz_mip_sets_[mip] = sets[max_frames_in_flight + mip];
-        write_pair(hiz_mip_sets_[mip], hiz_pyramid_.sampler(), hiz_mip_views_[mip].get(),
-                   hiz_mip_views_[mip + 1U].get());
-    }
+    const auto bind = [&](const auto& views, auto& first, auto& chain, std::size_t offset) {
+        for (unsigned i = 0; i < max_frames_in_flight; ++i) {
+            first[i] = sets[offset + i];
+            const auto &depth = anti_aliasing_frames_[i].depth_attachment;
+            write_pair(first[i], depth.sampler(), depth.view(), views, 0);
+        }
+        for (unsigned mip = 1; mip < hiz_mip_count_; ++mip) {
+            chain[mip-1] = sets[offset + max_frames_in_flight + mip-1];
+            write_pair(chain[mip-1], hiz_pyramid_.sampler(), views[mip-1].get(), views, mip);
+        }
+    };
+    bind(hiz_mip_views_, hiz_first_pass_sets_, hiz_mip_sets_, 0);
+    bind(hiz_next_views_, hiz_next_first_, hiz_next_sets_, per_target);
+    hiz_bound_.fill(VK_NULL_HANDLE);
+    for (auto& frame : frames_) frame.task_pyramid = VK_NULL_HANDLE;
 }
 
 bool VulkanRenderer::should_use_hiz_occlusion() const noexcept {
@@ -794,51 +830,55 @@ void VulkanRenderer::record_hiz_pyramid(VkCommandBuffer command, FrameContext &f
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     aa_resources.depth_attachment_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+    // The previous pyramid may still be sampled by this frame's culling.
+    // Keep its descriptors intact, and only recycle the other allocation.
+    std::swap(hiz_pyramid_, hiz_next_);
+    std::swap(hiz_layout_, hiz_next_layout_);
+    std::swap(hiz_mip_views_, hiz_next_views_);
+    std::swap(hiz_first_pass_sets_, hiz_next_first_);
+    std::swap(hiz_mip_sets_, hiz_next_sets_);
     image_barrier(
         command, hiz_pyramid_.image(), VK_IMAGE_ASPECT_COLOR_BIT, hiz_layout_,
         VK_IMAGE_LAYOUT_GENERAL,
         hiz_layout_ == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_NONE
-                                                 : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                                 : hiz_readers(),
         hiz_layout_ == VK_IMAGE_LAYOUT_UNDEFINED
             ? VK_ACCESS_2_NONE
             : (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U,
         hiz_mip_count_);
 
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_downsample_pipeline_.get());
-
     glm::uvec2 src_size{source_extent.width, source_extent.height};
-    glm::uvec2 dst_size{std::max(1U, src_size.x / 2U), std::max(1U, src_size.y / 2U)};
-    {
-        const HizPushConstants push{src_size, dst_size};
+    for (unsigned mip = 0; mip < hiz_mip_count_;) {
+        ++hiz_dispatches_;
+        const unsigned remaining = hiz_mip_count_ - mip;
+        const bool front = hiz_front_pipeline_.get() && remaining > 6;
+        const unsigned axes = src_size.x | src_size.y;
+        const bool aligned = (axes & 3U) == 0;
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          front ? hiz_front_pipeline_.get() : hiz_downsample_pipeline_.get());
+        // In partial tiles bit 3 of either input dimension means the fourth
+        // reduction would add four high-resolution halo texels on that axis.
+        // Start another tile at the smaller mip instead of repeating those reads.
+        const unsigned tile_levels = aligned ? (remaining > 10 ? 5U : 4U)
+                                             : ((axes & 8U) ? 3U : 4U);
+        const unsigned levels = front ? tile_levels : std::min(hiz_batch_, remaining);
+        const glm::uvec2 dst_size = glm::max(glm::uvec2(1U), src_size / 2U);
+        const HizPushConstants push{src_size, hiz_batch_ == 1 ? dst_size : glm::uvec2{levels, 0}};
+        const auto set = mip == 0 ? hiz_first_pass_sets_[frame_index_] : hiz_mip_sets_[mip - 1];
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                hiz_downsample_pipeline_layout_.get(), 0U, 1U,
-                                &hiz_first_pass_sets_[frame_index_], 0U, nullptr);
+            hiz_downsample_pipeline_layout_.get(), 0U, 1U, &set, 0U, nullptr);
         vkCmdPushConstants(command, hiz_downsample_pipeline_layout_.get(),
                            VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(push), &push);
-        vkCmdDispatch(command, (dst_size.x + 7U) / 8U, (dst_size.y + 7U) / 8U, 1U);
+        const unsigned span = hiz_batch_ == 1 ? 8U : front && !aligned ? 16U : 32U;
+        vkCmdDispatch(command, (dst_size.x + span - 1U) / span, (dst_size.y + span - 1U) / span, 1U);
         image_barrier(command, hiz_pyramid_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                      0U, 1U);
-    }
-
-    for (std::uint32_t mip = 1U; mip < hiz_mip_count_; ++mip) {
-        src_size = dst_size;
-        dst_size = {std::max(1U, src_size.x / 2U), std::max(1U, src_size.y / 2U)};
-        const HizPushConstants push{src_size, dst_size};
-        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                hiz_downsample_pipeline_layout_.get(), 0U, 1U,
-                                &hiz_mip_sets_[mip - 1U], 0U, nullptr);
-        vkCmdPushConstants(command, hiz_downsample_pipeline_layout_.get(),
-                           VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(push), &push);
-        vkCmdDispatch(command, (dst_size.x + 7U) / 8U, (dst_size.y + 7U) / 8U, 1U);
-        image_barrier(command, hiz_pyramid_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                      mip, 1U);
+                      hiz_readers(), VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                      mip, levels);
+        src_size = glm::max(glm::uvec2(1U), src_size >> levels);
+        mip += levels;
     }
 
     hiz_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -911,7 +951,7 @@ void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameCont
         const ViewFrustum frustum(matrix);
         const auto &planes = frustum.planes();
         for (std::size_t p = 0U; p < planes.size(); ++p) {
-            shadow_uniforms.cascade_planes[c * 6U + p] = planes[p];
+            shadow_uniforms.cascade_planes[std::size_t{c} * 6U + p] = planes[p];
         }
     }
     shadow_uniforms.config = {source_count, group_count, update_mask,
@@ -928,10 +968,7 @@ void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameCont
     const VkDeviceSize shadow_visible_bytes =
         4ULL * model_lod_count * VkDeviceSize{source_count} * sizeof(std::uint32_t);
 
-    barrier(command, f.shadow_indirect.handle(), VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
-            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U, cmd_bytes);
-
+    // This slot's commands and shadow index range are retired by its fence.
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, shadow_init_pipeline_.get());
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE,
                             shadow_visibility_pipeline_layout_.get(), 0U, 1U,
@@ -942,9 +979,6 @@ void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameCont
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U,
             cmd_bytes);
-    barrier(command, f.visible.handle(), model_shader_stages(),
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, shadow_visible_offset, shadow_visible_bytes);
 
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, shadow_visibility_pipeline_.get());
     vkCmdDispatch(command, (source_count + 127U) / 128U, 1U, 1U);
@@ -1011,18 +1045,24 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
                 ((draw.coverage & material_grass_wind_bit) || part.material.model == MaterialModel::gpu_grass ||
                  part.material.model == MaterialModel::strand_hair);
             draw.mesh_shader_eligible = !is_card(part.impostor_type) && asset.meshlet_address && !dynamic_shell && !draw.uses_skinned_pool && !draw.vertex_offset &&
-                draw.instance_count <= limits.maxMeshWorkGroupCount[1] &&
+                draw.instance_count <= (use_tasks_ ? limits.maxTaskWorkGroupCount[1] : limits.maxMeshWorkGroupCount[1]) &&
                 std::ranges::all_of(part.meshlet_lods, [&](auto range) {
+                    if (use_tasks_) {
+                        const auto groups = (range.count + 31U) / 32U;
+                        return groups <= limits.maxTaskWorkGroupCount[0] &&
+                               std::uint64_t{groups} * draw.instance_count <= limits.maxTaskWorkGroupTotalCount;
+                    }
                     return range.count <= limits.maxMeshWorkGroupCount[0] &&
                            std::uint64_t{range.count} * draw.instance_count <= limits.maxMeshWorkGroupTotalCount;
                 });
             if (!draw.mesh_shader_eligible) continue;
             if (mesh_commands_.empty()) mesh_commands_.resize(visibility_commands_.size());
             for (std::size_t lod = 0; lod < model_lod_count; ++lod)
-                mesh_commands_[(i+2U)*model_lod_count+lod] = {part.meshlet_lods[lod].count, 0U, 1U};
+                mesh_commands_[(i+2U)*model_lod_count+lod] = {use_tasks_ ? (part.meshlet_lods[lod].count + 31U) / 32U : part.meshlet_lods[lod].count, 0U, 1U};
         }
     }
     if (cluster_lod_enabled_) build_cluster_scene();
+    build_static_batches();
     std::fill(node_record_heads_.begin(), node_record_heads_.end(), UINT32_MAX);
     node_record_next_.assign(count, UINT32_MAX);
     std::array<std::pair<float, std::uint32_t>, 64> candidates{};
@@ -1320,6 +1360,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         !scene_metadata_.empty() && !visibility_commands_.empty() &&
         visibility_groups_.size() <= max_shadow_draw_groups;
     const auto command_count = static_cast<unsigned>(visibility_commands_.size());
+    const auto covered = frustum.covered_region();
     const VisibilityUniforms uniform{
         padded,
         use_hiz ? hiz_view_projection_ : glm::mat4{1.0F},
@@ -1336,8 +1377,8 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
              (fade_enabled ? (unsigned(lod_fade_pattern_) << 1U) : 0U) |
              (binned ? 8U : 0U) | ((binned || !mesh_commands_.empty()) ? command_count << 4U : 0U)},
         grid.depths(),
-        frustum.covered_region() ? glm::vec4(frustum.covered_region()->center, 1.F) : glm::vec4(0),
-        {frustum.covered_region() ? frustum.covered_region()->extent : glm::vec3(0),
+        covered ? glm::vec4(covered->center, 1.F) : glm::vec4(0),
+        {covered ? covered->extent : glm::vec3(0),
          scene_impostors_fit_ && visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod
              ? (lod_fade_pattern_ == LodFadePattern::off ? -visibility_settings_.impostor_diameter_pixels : visibility_settings_.impostor_diameter_pixels)
              : 0.F}, packet_weather_};
@@ -1383,8 +1424,8 @@ void VulkanRenderer::upload_gpu_scene_records(VkCommandBuffer command, FrameCont
                         static_cast<unsigned>(record_copies_.size()), record_copies_.data());
         barrier(command, frame.scene_instance_buffer.handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | instance_shader_stages(),
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | instance_shader_stages() | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
     }
     for (auto i : f.dirty_records) {
         f.dirty_flags[i] = 0;
@@ -1403,6 +1444,10 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
         f.view_revision = gpu_visibility_revision_;
         f.statistics_valid = false;
         return;
+    }
+    if (batch_count_ && f.batch_revision != gpu_scene_revision_) {
+        prepare_static_batches(command, f);
+        f.view_revision = 0;
     }
     const auto groups_offset = group_staging_offset(scene_draw_capacity_);
     const auto commands_offset = command_staging_offset(scene_draw_capacity_);
@@ -1446,15 +1491,23 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
         f.view_revision = 0;
     }
     f.skin_palette_revision = skin_palette_revision_;
-    if (f.view_revision == gpu_visibility_revision_) {
-        return;
-    }
+    const bool task_read = use_tasks_ && !mesh_commands_.empty();
+    if (!task_read && f.view_revision == gpu_visibility_revision_) return;
     if (hiz_pyramid_) {
+        if (hiz_bound_[frame_index_] != hiz_pyramid_.view()) {
+            const VkDescriptorImageInfo input{hiz_pyramid_.sampler(), hiz_pyramid_.view(),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = f.descriptor, .dstBinding = 7, .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &input};
+            vkUpdateDescriptorSets(context_->device(), 1, &write, 0, nullptr);
+            hiz_bound_[frame_index_] = input.imageView;
+        }
         if (hiz_layout_ == VK_IMAGE_LAYOUT_UNDEFINED) {
             image_barrier(command, hiz_pyramid_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          hiz_readers(),
                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0U, hiz_mip_count_);
             hiz_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
@@ -1462,10 +1515,22 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
         image_barrier(command, hiz_fallback_.image(), VK_IMAGE_ASPECT_COLOR_BIT,
                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                       VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                      hiz_readers(),
                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         hiz_fallback_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
+
+    if (task_read) {
+        const auto& tex = hiz_pyramid_ ? hiz_pyramid_ : hiz_fallback_;
+        if (frame.task_pyramid != tex.view()) {
+            const VkDescriptorImageInfo image{tex.sampler(), tex.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                frame.scene_descriptor_set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &image};
+            vkUpdateDescriptorSets(context_->device(), 1, &write, 0, nullptr);
+            frame.task_pyramid = tex.view();
+        }
+    }
+    if (f.view_revision == gpu_visibility_revision_) return;
 
     const auto commands_bytes = visibility_commands_.size() * sizeof(VkDrawIndexedIndirectCommand);
     const VkDeviceSize main_visible_bytes =
@@ -1490,30 +1555,15 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
     if (binned) {
         vkCmdFillBuffer(command, f.visible.handle(), bin_counts_byte_offset, bin_counts_bytes, 0);
     }
-    barrier(command, f.indirect.handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U,
-            all_commands_bytes);
-    barrier(command, f.visible.handle(),
-            VK_PIPELINE_STAGE_2_TRANSFER_BIT | model_shader_stages(),
-            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U,
-            main_visible_bytes);
-    if (binned) {
-        barrier(command, f.visible.handle(),
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                bin_counts_byte_offset, bin_counts_bytes);
-        barrier(command, f.visible.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                scratch_byte_offset, scratch_bytes);
-    }
+    // The draws, counters and optional bins above are the only producers
+    // in this frame. The scratch range is fully overwritten by compute.
+    const VkMemoryBarrier2 uploaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+    const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1, .pMemoryBarriers = &uploaded};
+    vkCmdPipelineBarrier2(command, &dependency);
     barrier(command, visibility_lod_history_.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             reset_lod_history_ ? VK_PIPELINE_STAGE_2_TRANSFER_BIT
@@ -1571,6 +1621,7 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
     barrier(command, f.indirect.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, 0U, all_commands_bytes);
+    if (batch_count_) compact_static_draws(command, f);
     if (cluster_stride_words_) select_clusters(command, f, 0);
     const VkBufferCopy counters{0, 0, visibility_header_bytes};
     vkCmdCopyBuffer(command, f.visible.handle(), f.readback.handle(), 1, &counters);

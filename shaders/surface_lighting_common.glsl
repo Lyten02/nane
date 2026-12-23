@@ -30,6 +30,7 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
 #endif
 #ifdef NANE_FOLIAGE_ALPHA_DISTANCE
     layout(offset=492) float foliageAlphaDistanceSquared;
+    layout(offset=15904) vec2 materialGradientScale;
 #endif
 } frame;
 
@@ -119,7 +120,7 @@ float sunSubsurfaceTransmittanceAt(
         }
         // Beyond the nearest cascade, a 4 cm leaf thickness offset is smaller
         // than a single shadow texel; avoid a redundant second PCF tap there.
-        const float viewDepth = -(lighting.cameraView * vec4(worldPos, 1.0)).z;
+        const float viewDepth = cameraDepth(worldPos);
         const float rawTrans = (lighting.options.x <= 0.5 || viewDepth < lighting.shadowSplits.x)
             ? sunVisibilityAt(worldPos + lightDirection * 0.04, sunFacingNormal, lightDirection)
             : directVis;
@@ -244,16 +245,6 @@ bool usesSkinLighting(uint model, uint profile, float strength)
         (opaqueSkinClass != regularOpaqueClass && model == 2u && profile == 5u && strength > 0.0);
 }
 
-// Use the same broad sky lobe in shade for dry skin, hair and ordinary
-// dielectrics. Direct, punctual and wet highlights are separate terms.
-float drySkyExposure(float skyAccess, float visibility, float nDotL)
-{
-    const float sunAccess = frame.sunDirectionIntensity.w > 0.0
-        ? visibility * smoothstep(-0.02, 0.16, nDotL) : 1.0;
-    const float openLobe = skyAccess * skyAccess;
-    return mix(0.06 + 0.14 * openLobe, 1.0, sunAccess);
-}
-
 PbrLightingComponents evaluateLitSurfaceWithCurvature(
     vec3 clampedBaseColor,
     vec3 materialParameters,
@@ -306,9 +297,8 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         const float ao = clamp(materialParameters.z, 0.0, 1.0);
         const float specularVisibility = skySpecularVisibility(worldPosition, reflection,
             0.5 * (skin.roughness.x + skin.roughness.y));
-        const float exposure = drySkyExposure(skyVisibility, rawVisibility, dot(geomNormal, lightDirection));
         lit.specular += skinEnvironmentSpecular(reflection, skin.roughness, e0, e1)
-            * (0.5 * horizon * ao * frame.skyAmbient.a * specularVisibility * mix(exposure, 1.0, wet));
+            * (0.5 * horizon * ao * frame.skyAmbient.a * specularVisibility);
         lit.diffuse += (1.0 - 0.5 * (e0 + e1)) * skin.albedo * diffuseAmbient * ao;
         if ((lightingFeatureMask & kLightFeaturePunctual) != 0u) {
             const PbrLightingComponents local = evaluatePunctualSkin(
@@ -344,17 +334,17 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
     const float dryDielectric = (1.0 - clamp(materialParameters.x, 0.0, 1.0))
         * smoothstep(0.22, 0.52, roughness) * (1.0 - wet);
     const float skyAccess = clamp(skyVisibility, 0.0, 1.0);
-    const float cavity = clamp(materialParameters.z, 0.0, 1.0);
     // A perturbed normal can face the sun when the underlying wall faces
     // away, or face away from the eye at grazing angles. In the latter case
     // the BRDF clamps N.V to epsilon and would produce a bright Fresnel rim.
     const float geometricLight = dot(geomNormal, lightDirection);
     const float sunMask = smoothstep(0.0, 0.08, geometricLight);
     const float eyeMask = smoothstep(0.0, 0.12, dot(normal, viewDirection));
-    const float exposure = drySkyExposure(skyAccess, rawVisibility, geometricLight);
+    // Only the direct lobe sees the sun shadow. The BRDF applies material AO
+    // once to the indirect terms, after geometric sky visibility.
     const float dryHorizon = smoothstep(0.0, 0.22, dot(geomNormal, reflected));
     const float specularAccess = skyAccess * mix(mix(0.28, 1.0, horizon),
-        exposure * cavity * dryHorizon * eyeMask, dryDielectric);
+        dryHorizon * eyeMask, dryDielectric);
     const vec3 environmentRadiance =
         sampleEnvironment(normal, viewDirection, roughness)
         * (frame.skyAmbient.a * specularAccess);
@@ -461,14 +451,10 @@ void writeTemporalSurfaceOutputs(vec4 currentClip, vec4 previousClip)
     outMotionVector =
         previousClip.xy / previousClip.w
         - currentClip.xy / currentClip.w;
-    outDepth = gl_FragCoord.z;
 }
 #else
 void writeNonTemporalSurfaceOutputs()
 {
-#ifdef NANE_SSS_OUTPUT
-    outDepth = gl_FragCoord.z;
-#endif
 }
 #endif
 

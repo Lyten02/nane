@@ -81,7 +81,4 @@ void main()
     }
 
     writeOpaqueSurface(shadedColor, inColor.a);
-#ifdef NANE_SSS_OUTPUT
-    outDepth = gl_FragCoord.z;
-#endif
 }

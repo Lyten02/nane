@@ -26,6 +26,7 @@
 #include <atomic>
 #include "ocean_shader.hpp"
 #include "surface_shader.hpp"
+#include "precipitation_shaders.hpp"
 #include <chrono>
 #include <cwctype>
 #include <exception>
@@ -1213,6 +1214,12 @@ bool ship_project(
         if(!manifest.surface_shader.empty() &&
            std::filesystem::exists(inspection.assets_directory/"shaders"/manifest.surface_shader/snow_work_shader) &&
            !copy_shaders(manifest.surface_shader,std::array{snow_work_shader})) return false;
+        if (!manifest.surface_shader.empty()) {
+            for (const auto stage : precipitation_shader_files) {
+                if (std::filesystem::exists(inspection.assets_directory / "shaders" / manifest.surface_shader / stage) &&
+                    !copy_shaders(manifest.surface_shader, std::array{stage})) return false;
+            }
+        }
         SceneDocument startup;
         if (!load_scene_file(staging_path / "assets" / from_utf8(manifest.startup_scene), startup, error)) return false;
         const auto executable_name = bundled.executable_path.filename();

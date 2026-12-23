@@ -1,0 +1,47 @@
+#version 450
+// Source and destination occupy disjoint rectangles of the scratch atlas.
+// Reconstruct 1/32 -> 1/16 -> 1/8 -> 1/4, preserving the original lobe weights.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=23,rgba16f) uniform writeonly image2D result;
+layout(set=0,binding=24) uniform sampler2D atlas;
+layout(push_constant) uniform Pass {
+    ivec2 size;
+    int row;
+    int outputX;
+    ivec2 coarseSize;
+    float coarseWeight;
+    float fineWeight;
+    int sourceX;
+} pc;
+
+vec3 fetch(vec2 p,vec2 lo,vec2 hi,vec2 inv) {
+    return textureLod(atlas,clamp(p,lo,hi)*inv,0).rgb;
+}
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,pc.size))) return;
+    vec2 inv=1.0/vec2(textureSize(atlas,0));
+    // The top input is still on the left. Lower ones have already
+    // been filtered into the right side.
+    vec2 lo=vec2(pc.sourceX,pc.row+pc.size.y)+0.5;
+    vec2 hi=lo+vec2(pc.coarseSize-1);
+    // At quarter-texel phase the separable [1 2 1] tent over bilinear
+    // samples has weights [3 7 5 1]/16 (or mirrored). Two linear reads
+    // on each axis implement exactly those four weights.
+    vec2 center=lo+vec2(p/2);
+    vec2 signDir=vec2(2*(p&ivec2(1))-1);
+    vec2 a=center-0.3*signDir;
+    vec2 b=center+(7.0/6.0)*signDir;
+    vec3 wide=mix(mix(fetch(a,lo,hi,inv),fetch(vec2(b.x,a.y),lo,hi,inv),0.375),
+                  mix(fetch(vec2(a.x,b.y),lo,hi,inv),fetch(b,lo,hi,inv),0.375),0.375);
+    ivec2 q=p+ivec2(0,pc.row);
+    vec3 core;
+    if(pc.row==0) {
+        vec2 end=vec2(pc.size)-0.5;
+        vec2 start=vec2(0.5);
+        vec2 t=vec2(p);
+        core=0.25*(fetch(t,start,end,inv)+fetch(t+vec2(1,0),start,end,inv)+
+                   fetch(t+vec2(0,1),start,end,inv)+fetch(t+1.0,start,end,inv));
+    } else core=texelFetch(atlas,q,0).rgb;
+    imageStore(result,q+ivec2(pc.outputX,0),vec4(pc.fineWeight*core+pc.coarseWeight*wide,0));
+}

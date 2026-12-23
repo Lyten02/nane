@@ -90,7 +90,15 @@ function Compile-Shader {
             throw "spirv-val failed for $Output"
         }
     }
-    if ($Source -in @('editor_model.frag','editor_model_aa.frag','editor_model_transparent.frag',
+    if ($Source -in @('editor_model.frag','editor_model_aa.frag','editor_model.vert','editor_model_aa.vert') -and
+        $ExtraArguments -notcontains '-DNANE_STATIC_BATCH=1' -and $ExtraArguments -notcontains '-DNANE_SPOM=1' -and
+        $ExtraArguments -notcontains '-DNANE_MESH_STAGE=1' -and $ExtraArguments -notcontains '-DNANE_MESH_FRAGMENT=1') {
+        Compile-Shader -Source $Source -Output ("batch_" + $Output) -ExtraArguments ($ExtraArguments + '-DNANE_STATIC_BATCH=1')
+        if ($Source.EndsWith('.frag')) {
+            Compile-Shader -Source $Source -Output ("batch_shared_" + $Output) -ExtraArguments ($ExtraArguments + @('-DNANE_STATIC_BATCH=1','-DNANE_SHARED_MAPS=1'))
+        }
+    }
+    if ($ExtraArguments -notcontains '-DNANE_STATIC_BATCH=1' -and $Source -in @('editor_model.frag','editor_model_aa.frag','editor_model_transparent.frag',
                       'editor_model_aa_transparent.frag','editor_model_wboit.frag') -and
         $ExtraArguments -notcontains '-DNANE_MESH_FRAGMENT=1' -and $ExtraArguments -notcontains '-DNANE_SPOM=1') {
         Compile-Shader -Source $Source -Output ("mesh_" + $Output) -ExtraArguments ($ExtraArguments + '-DNANE_MESH_FRAGMENT=1')
@@ -158,6 +166,9 @@ foreach ($source in @('editor_model.frag','editor_model_aa.frag','editor_model_t
         Compile-Shader -Source $source -Output ("spom_" + $stem + "_sss.frag.spv") -ExtraArguments @('-DNANE_SPOM=1','-DNANE_SSS_OUTPUT=1')
     }
 }
+Compile-Shader -Source 'editor_model.task' -Output 'editor_model.task.spv'
+Compile-Shader -Source 'editor_model.vert' -Output 'editor_model_task.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1','-DNANE_TASK_PAYLOAD=1')
+Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa_task.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1','-DNANE_TASK_PAYLOAD=1')
 Compile-Shader -Source 'editor_model.vert' -Output 'editor_model.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_depth.frag' -Output 'editor_model_depth_temporal.frag.spv' -ExtraArguments @('-DNANE_TEMPORAL_COVERAGE=1')
@@ -174,6 +185,7 @@ foreach ($stage in @('vert', 'frag')) {
 }
 Compile-Shader -Source 'triangle_edges.vert' -Output 'triangle_edges_terrain.vert.spv' -ExtraArguments @('-DNANE_EDGE_TERRAIN=1')
 Compile-Shader -Source 'triangle_edges.frag' -Output 'triangle_edges_plain.frag.spv' -ExtraArguments @('-DNANE_EDGE_PLAIN=1')
+Compile-Shader -Source 'tonemap.frag' -Output 'tonemap_quad.frag.spv' -ExtraArguments @('-DNANE_QUAD=1')
 Compile-Shader -Source 'cluster_select.comp' -Output 'cluster_select_shadow.comp.spv' -ExtraArguments @('-DNANE_CLUSTER_SHADOW=1')
 Compile-Shader -Source 'scene_visibility.comp' -Output 'scene_visibility_binned.comp.spv' -ExtraArguments @('-DNANE_VISIBILITY_BINNED=1')
 $subsurfaceGeometryShaders = @(

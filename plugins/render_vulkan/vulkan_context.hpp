@@ -70,7 +70,9 @@ public:
         return indirect_first_instance_;
     }
     [[nodiscard]] bool fill_mode_non_solid() const noexcept { return fill_mode_non_solid_; }
+    [[nodiscard]] bool indexed_materials() const noexcept { return indexed_materials_; }
     [[nodiscard]] bool indirect_count() const noexcept { return indirect_count_; }
+    [[nodiscard]] bool task_shaders() const noexcept { return task_shaders_; }
     [[nodiscard]] bool mesh_shaders_enabled() const noexcept { return mesh_shaders_enabled_; }
     [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_limits() const noexcept { return mesh_limits_; }
     [[nodiscard]] bool multi_draw_indirect() const noexcept {
@@ -96,9 +98,11 @@ public:
 private:
   bool indirect_first_instance_ = false;
   bool mesh_shaders_enabled_ = false;
+  bool task_shaders_ = false;
   VkPhysicalDeviceMeshShaderPropertiesEXT mesh_limits_{};
   bool multi_draw_indirect_ = false;
   bool indirect_count_ = false;
+  bool indexed_materials_ = false;
   bool fill_mode_non_solid_ = false;
   bool tessellation_shader_supported_ = false;
   bool fragment_primitive_id_ = false;

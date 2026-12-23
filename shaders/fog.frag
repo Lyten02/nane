@@ -123,6 +123,10 @@ float fogSunVisibility(vec2 uv, vec3 direction, float viewCos, float start, floa
 #ifdef NANE_FOG_RESOLVE
     vec2 weight;
     vec2 lookup = weatherGatherUv(uv, textureSize(fogVisibility, 0), 0.25, weight);
+    // Clouds occupy the left half of this scratch target. The fog trace
+    // occupies the rightmost quarter, even with a reduced render extent.
+    float width = float(textureSize(fogVisibility,0).x);
+    lookup.x += (width - ceil(lighting.clusterViewport.x * 0.25)) / width;
     vec4 ranges = textureGather(fogVisibility, lookup, 1);
     float endRange = marchEnd / fog.heightDistance.w;
     float tolerance = 0.015 * endRange + 0.0001;

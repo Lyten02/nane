@@ -4,7 +4,7 @@
 #include "lighting_common.glsl"
 #include "cloud_density.glsl"
 #include "voxel_grid.glsl"
-layout(local_size_x=64) in;
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
 layout(set=0,binding=2,std430) readonly buffer Voxels {uint voxels[];};
 layout(set=0,binding=6,rgba16f) uniform writeonly image3D radiance;
 // World-space voxel visibility also sees occluders behind the camera. It must
@@ -103,10 +103,9 @@ vec3 incident(LocalLight source, vec3 world, vec3 normal, ivec3 surface, float c
 void main() {
     // One workgroup owns a 4x4x4 block. Compact intersecting sources once per
     // nonempty block. Overflow falls back to the complete list, never drops lights.
-    uint group=gl_WorkGroupID.x;
     uint lane=gl_LocalInvocationIndex;
-    ivec3 block=4*ivec3(group%24u,(group/24u)%24u,group/576u);
-    ivec3 p=block+ivec3(lane%4u,(lane/4u)%4u,lane/16u);
+    ivec3 block=4*ivec3(gl_WorkGroupID);
+    ivec3 p=ivec3(gl_GlobalInvocationID);
     ivec3 surface=p+ivec3(work.originCell.xyz);
     if(lane==0u) { occupied=0u; localCount=0u; }
     barrier();
@@ -150,11 +149,23 @@ void main() {
     }
     // A surface visible to a receiver can reflect skylight while in direct sun
     // shadow. Trace the sky at the emitter so a sealed roof still blocks it.
-    const vec3 skyDirections[3]=vec3[3](vec3(0.6,0.8,0.0),vec3(-0.3,0.8,0.51961524),vec3(-0.3,0.8,-0.51961524));
-    float skyVisibility=0.0;
-    for(int i=0;i<3;++i) skyVisibility+=voxelVisibility(surface,normal,skyDirections[i]);
-    // Only the collimated source is incident irradiance. The sky term
-    // already includes the Lambert normalization used by the surface BRDF.
-    vec3 diffuse = light * 0.31830988618 + dynamicSkyHemisphereAmbient(normal) * (skyVisibility / 3.0);
+    // The bisector lies inside both hemispheres. Its horizontal tangent
+    // and two side lobes stay above the horizon and outside the surface.
+    vec3 ambient = vec3(0);
+    if (normal.y > -0.9999) {
+        vec3 up = vec3(0,1,0);
+        vec3 axis = normalize(up + normal);
+        vec3 side = abs(normal.y) < 0.9999 ? normalize(cross(normal,up)) : vec3(1,0,0);
+        vec3 forward = cross(axis,side);
+        // Limit elevation spread at grazing angles. A down-facing emitter
+        // sees no direct sky. Ground bounce comes from occupied voxels.
+        float spread = min(0.60, 0.78*axis.y);
+        vec3 lobe = 0.8*axis;
+        float skyVisibility = voxelVisibility(surface,normal,normalize(lobe+spread*forward))
+            + voxelVisibility(surface,normal,normalize(lobe-0.5*spread*forward+0.51961524*side))
+            + voxelVisibility(surface,normal,normalize(lobe-0.5*spread*forward-0.51961524*side));
+        ambient = dynamicSkyDome(normal.y) * ((0.5 + 0.5*normal.y) * skyVisibility / 3.0);
+    }
+    vec3 diffuse = light * 0.31830988618 + ambient;
     imageStore(radiance,p,vec4(albedo * diffuse * coverage, coverage));
 }

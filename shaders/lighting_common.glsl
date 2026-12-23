@@ -57,6 +57,7 @@ layout(set=LIGHTING_SET,binding=LIGHTING_BINDING,std140) uniform Lighting {
 #ifdef NANE_SNOW_PARTICLES
     layout(offset=2096) vec4 snowFlakes;
 #endif
+    layout(offset=2112) vec4 clusterLog;
 } lighting;
 vec3 dynamicSkyBackground(vec3 direction) {
     float elevation=sqrt(clamp(direction.y,0.0,1.0));
@@ -64,10 +65,10 @@ vec3 dynamicSkyBackground(vec3 direction) {
     color*=mix(0.12,1.0,smoothstep(-0.3,0.02,direction.y));
     return color;
 }
-vec3 dynamicSkyHemisphereAmbient(vec3 normal) {
+vec3 dynamicSkyDome(float normalY) {
     // The diffuse BRDF consumes E / pi. For the sqrt(elevation) sky gradient
     // the cosine-weighted zenith fraction is 4/5 facing up, about 0.61 on a wall.
-    float up = clamp(normal.y, -1.0, 1.0);
+    float up = clamp(normalY, -1.0, 1.0);
     float zenith = 0.61 + 0.19 * max(up, 0.0);
     vec3 dome = mix(lighting.skyHorizon.rgb, lighting.skyZenith.rgb, zenith);
     float daylight = smoothstep(0.05, 1.0, lighting.sunDirectionIntensity.w);
@@ -75,6 +76,12 @@ vec3 dynamicSkyHemisphereAmbient(vec3 normal) {
     // horizon supplies a broader fill on upright surfaces in daylight.
     float horizon = 1.0 - max(up, 0.0);
     vec3 sky = dome * ((0.255 + 0.19 * daylight * horizon) * lighting.skyZenith.w);
+    return sky;
+}
+vec3 dynamicSkyHemisphereAmbient(vec3 normal) {
+    float up = clamp(normal.y, -1.0, 1.0);
+    float daylight = smoothstep(0.05, 1.0, lighting.sunDirectionIntensity.w);
+    vec3 sky = dynamicSkyDome(up);
     // A lower hemisphere approximates diffuse ground return in directions
     // that escape the traced volume, and supplies the same open-air light without GI.
     float projectedSun = max(lighting.sunDirectionIntensity.y, 0.0)
@@ -145,8 +152,12 @@ float cascadeSample(sampler2DShadow atlas,vec3 position,vec3 normal,vec3 lightDi
     visibility+=highWeight.x*highWeight.y*textureLod(atlas,vec3(highUv,depth),0);
     return visibility*(1.0/16.0);
 }
+float cameraDepth(vec3 position) {
+    vec4 z = vec4(lighting.cameraView[0].z, lighting.cameraView[1].z, lighting.cameraView[2].z, lighting.cameraView[3].z);
+    return -dot(z, vec4(position,1));
+}
 float cascadedVisibility(sampler2DShadow atlas,vec3 position,vec3 normal,vec3 lightDirection) {
-    float depth=-(lighting.cameraView*vec4(position,1)).z;
+    float depth=cameraDepth(position);
     int cascade=depth<lighting.shadowSplits.x?0:depth<lighting.shadowSplits.y?1:depth<lighting.shadowSplits.z?2:3;
     if(depth>lighting.shadowSplits.w) return 1;
     float value=cascadeSample(atlas,position,normal,lightDirection,cascade);

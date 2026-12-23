@@ -1,5 +1,7 @@
 #pragma once
 #include "nane_services.h"
+#include <filesystem>
+#include <string_view>
 #if defined(_WIN32) && defined(NANE_TEST_HOST)
 #include "gameplay_session.hpp"
 #include "input_actions.hpp"
@@ -24,12 +26,15 @@ class ProviderProject {
 #endif
 public:
     NaneServices services{};
-    ProviderProject([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+    ProviderProject(int argc, char** argv)
+        : ProviderProject(argc == 3 && std::string_view(argv[1]) == "--plugins" ?
+                          std::filesystem::path(argv[2]) : std::filesystem::path{}) {}
+    explicit ProviderProject([[maybe_unused]] const std::filesystem::path& plugins) {
 #if defined(_WIN32) && defined(NANE_TEST_HOST)
-        if (argc == 3 && std::string_view(argv[1]) == "--plugins") {
+        if (!plugins.empty()) {
             fixture_ = std::make_unique<Fixture>();
             auto& f = *fixture_;
-            f.host.load(std::filesystem::canonical(argv[2]), f.frame, false);
+            f.host.load(std::filesystem::canonical(plugins), f.frame, false);
             services = f.host.services();
             if (!services.find) throw std::runtime_error("No active providers");
         }

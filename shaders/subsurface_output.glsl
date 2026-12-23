@@ -6,15 +6,11 @@ layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outSubsurfaceBase;
 #ifdef NANE_SSS_TEMPORAL
 layout(location = 2) out vec2 outMotionVector;
-layout(location = 3) out float outDepth;
-#else
-layout(location = 2) out float outDepth;
 #endif
 #else
 layout(location = 0) out vec4 outColor;
 #ifdef NANE_SSS_TEMPORAL
 layout(location = 1) out vec2 outMotionVector;
-layout(location = 2) out float outDepth;
 #endif
 #endif
 

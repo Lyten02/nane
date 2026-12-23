@@ -10,14 +10,20 @@ vec4 decodeModelDirection(uint value)
 void main()
 {
     uint lane = gl_LocalInvocationIndex;
+#ifdef NANE_TASK_PAYLOAD
+    uint instanceIndex = batch.instanceIndex;
+    uint h = batch.headers[gl_WorkGroupID.x];
+#else
     uint lod = meshDraw.firstLod + gl_DrawIDARB;
     uint instanceIndex = meshDraw.firstInstance + lod * meshDraw.instanceStride + gl_WorkGroupID.y;
     uint h = meshDraw.firstMeshletWords[lod] + gl_WorkGroupID.x * 8u;
+#endif
     uint vertexOffset = meshDraw.topology.data[h];
     uint triangleOffset = meshDraw.topology.data[h + 1u];
     uint vertexCount = meshDraw.topology.data[h + 2u];
     uint triangleCount = meshDraw.topology.data[h + 3u];
     bool outside = false;
+#ifndef NANE_TASK_PAYLOAD
     if (any(notEqual(meshDraw.frustumAddress, uvec2(0)))) {
         const EditorInstanceData instance = instances[lodSource(visibleIndices[instanceIndex])];
         if (instance.shadingModel != 4u) {
@@ -35,6 +41,7 @@ void main()
             }
         }
     }
+#endif
     SetMeshOutputsEXT(outside ? 0u : vertexCount, outside ? 0u : triangleCount);
     if (outside) return;
     if (lane < vertexCount) {

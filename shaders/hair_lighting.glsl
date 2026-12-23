@@ -218,7 +218,7 @@ PbrLightingComponents evaluateHairSurfaceComponents(
             const uvec2 dimensions = lighting.clusterDimensions.xy;
             const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
             const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
-            const float depth = -(lighting.cameraView * vec4(worldPosition, 1.0)).z;
+            const float depth = cameraDepth(worldPosition);
             const uint slice = punctualDepthSlice(depth);
             const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
             const uint header = cluster * 2u;
@@ -260,10 +260,9 @@ PbrLightingComponents evaluateHairSurfaceComponents(
     const vec3 anisoNormal = (dot(tanBinorm, tanBinorm) > 1.0e-8)
         ? normalize(mix(normalize(tanBinorm), cylinderNormal, 0.35))
         : cylinderNormal;
-    const float exposure = drySkyExposure(skyVisibility, sunVis, dot(cylinderNormal, lightDirection));
     const float envRoughness = clamp(roughness * 0.85, 0.14, 0.78);
     const vec3 envSpec = sampleEnvironment(anisoNormal, viewDirection, envRoughness)
-        * (frame.skyAmbient.a * skyVisibility * exposure);
+        * (frame.skyAmbient.a * skyVisibility);
     // A broad fiber lobe cannot reflect a sharp white rim at grazing angles.
     const float fresEnv = fresnelSchlickRoughness(dot(anisoNormal, viewDirection), vec3(0.0465), envRoughness).x;
 

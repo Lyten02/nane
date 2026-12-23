@@ -59,9 +59,6 @@ void main() {
 #ifdef NANE_SSS_TEMPORAL
     writeTemporalSurfaceOutputs(currentClip+currentRay*z,previousClip+previousRay*z);
 #endif
-#if defined(NANE_SSS_TEMPORAL) || defined(NANE_SSS_OUTPUT)
-    outDepth=gl_FragDepth;
-#endif
 #endif
 #ifdef NANE_SELECTION
     selected = selectionTag;

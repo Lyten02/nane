@@ -1,0 +1,41 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D sceneColor;
+layout(set=0,binding=6,std430) readonly buffer Exposure { layout(offset=1040) float exposure; } meter;
+layout(set=0,binding=23,rgba16f) uniform writeonly image2D levels;
+layout(push_constant) uniform Bloom { vec2 extent; float fixedExposure; float gain; } bloom;
+shared vec4 values[64];
+void main() {
+    float exposure = bloom.fixedExposure > 0.0 ? bloom.fixedExposure : meter.exposure;
+    float threshold = exposure > 0.0 && !isinf(exposure) ? 1.0/exposure : 1.0;
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=ivec2(bloom.extent);
+    ivec2 start=pixel*4;
+    vec4 value=vec4(0);
+    for(int y=0;y<4 && start.y+y<size.y;++y)
+        for(int x=0;x<4 && start.x+x<size.x;++x) {
+            vec3 hdr=max(texelFetch(sceneColor,start+ivec2(x,y),0).rgb,vec3(0));
+            float peak=max(hdr.r,max(hdr.g,hdr.b));
+            value+=vec4(hdr*(max(peak-threshold,0.0)/max(peak,1e-8)),1);
+        }
+    // Four disjoint rectangles share one scratch image. Use texel counts
+    // to weight partial blocks at odd extents. No cross-workgroup reads.
+    uint lane=gl_LocalInvocationIndex;
+    values[lane]=value;
+    int row=0;
+    for(int level=0;level<4;++level) {
+        int stepSize=1<<level;
+        if (lane%uint(stepSize)==0u && int(gl_LocalInvocationID.y)%stepSize==0 && value.w>0.0) {
+            ivec2 dst=ivec2(pixel/stepSize)+ivec2(0,row);
+            if(dst.y<size.y) imageStore(levels,dst,vec4(value.rgb/value.w,0));
+        }
+        row+=(size.y+4*stepSize-1)/(4*stepSize);
+        if(level==3) break;
+        barrier();
+        if (all(equal(ivec2(gl_LocalInvocationID.xy)%(stepSize*2),ivec2(0)))) {
+            uint d=uint(stepSize);
+            value+=values[lane+d]+values[lane+8u*d]+values[lane+9u*d];
+            values[lane]=value;
+        }
+    }
+}

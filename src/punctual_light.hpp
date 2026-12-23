@@ -104,6 +104,10 @@ struct alignas(16) GpuPunctualLight {
     // Authored: XY spot angular scale/offset, Z night-only, W zero or -2 for a shadow candidate (CPU).
     // Runtime: X near plane, Y scattering, Z zero, W cube index + 1 or -1 without a cube.
     glm::vec4 spot_scale_offset{};
+
+    [[nodiscard]] bool contributes_to_voxel_gi() const noexcept {
+        return direction_type.w >= 0.F && direction_type.w <= 1.F && color_intensity.w > 0.F;
+    }
 };
 
 static_assert(sizeof(GpuPunctualLight) == 64U);

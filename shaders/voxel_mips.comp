@@ -1,0 +1,20 @@
+#version 450
+// A tile is two complete reductions of the base volume. Using a single-level
+// view keeps the sampled range disjoint from both storage destinations.
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(set=0,binding=1) uniform sampler3D source;
+layout(set=0,binding=6,rgba16f) uniform writeonly image3D halfVolume;
+layout(set=0,binding=17,rgba16f) uniform writeonly image3D quarterVolume;
+shared vec4 tile[64];
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    vec4 value = textureLod(source, (vec3(p)+0.5)/vec3(imageSize(halfVolume)), 0.0);
+    imageStore(halfVolume,p,value);
+    uint i = gl_LocalInvocationIndex;
+    tile[i] = value;
+    barrier();
+    if ((i & 21u) == 0u) {
+        vec4 sum = tile[i]+tile[i+1]+tile[i+4]+tile[i+5]+tile[i+16]+tile[i+17]+tile[i+20]+tile[i+21];
+        imageStore(quarterVolume,p/2,sum*0.125);
+    }
+}

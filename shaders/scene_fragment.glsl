@@ -8,7 +8,6 @@ layout(early_fragment_tests) in;
 layout(location = 0) in vec3 inWorldNormal;
 layout(location = 1) in vec4 inBaseColor;
 layout(location = 2) flat in uint inInstanceIndex;
-layout(location = 3) in vec4 inShadowPosition;
 #ifdef NANE_SSS_TEMPORAL
 layout(location = 4) in vec4 inCurrentClip;
 layout(location = 5) in vec4 inPreviousClip;

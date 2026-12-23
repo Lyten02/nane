@@ -11,6 +11,8 @@ struct MeshShaderStats {
     MeshShaderMode mode = MeshShaderMode::off;
     std::uint32_t draw_commands = 0, terrain_commands = 0;
     bool enabled = false;
+    bool tasks = false;
+    std::uint32_t static_batches = 0, static_groups = 0, hiz_dispatches = 0;
 };
 
 [[nodiscard]] constexpr std::optional<MeshShaderMode> parse_mesh_shader_mode(std::string_view mode) noexcept {

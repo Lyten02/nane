@@ -5,7 +5,8 @@
 #include "ocean_surface.glsl"
 
 layout(location = 0) out vec4 outColor;
-layout(set = 0, binding = 5) uniform sampler2D hdrCopy;
+layout(set = 0, binding = 0) uniform sampler2D hdrInput;
+layout(set = 0, binding = 14) uniform sampler2D nearTiles;
 layout(set = 0, binding = 18) uniform sampler2D sceneDepth;
 layout(push_constant) uniform Lens {
     vec4 extentNearFar;
@@ -16,7 +17,7 @@ layout(push_constant) uniform Lens {
 
 vec2 sampleUv(vec2 pixel) {
     // FSR can render into a subrectangle of a larger allocation.
-    return clamp(pixel, vec2(0.5), lens.extentNearFar.xy - 0.5) / vec2(textureSize(hdrCopy, 0));
+    return clamp(pixel, vec2(0.5), lens.extentNearFar.xy - 0.5) / vec2(textureSize(hdrInput, 0));
 }
 
 float viewDepth(vec2 uv) {
@@ -79,7 +80,7 @@ vec3 shorelineReflection(vec2 pixel, vec3 color) {
             vec2 edge = min(uv, 1.0 - uv);
             float fade = smoothstep(0.0, 0.05, min(edge.x, edge.y));
             float fresnel = 0.0204 + 0.9796 * pow(1.0 - max(dot(-incident, normal), 0.0), 5.0);
-            return mix(color, textureLod(hdrCopy, hit, 0).rgb, lens.time.y * fade * fresnel);
+            return mix(color, textureLod(hdrInput, hit, 0).rgb, lens.time.y * fade * fresnel);
         }
         previousClip = clip;
         stepLength *= 1.17;
@@ -90,7 +91,7 @@ vec3 shorelineReflection(vec2 pixel, vec3 color) {
 void main() {
     vec2 pixel = gl_FragCoord.xy;
     vec2 uv = sampleUv(pixel);
-    vec4 center = textureLod(hdrCopy, uv, 0);
+    vec4 center = textureLod(hdrInput, uv, 0);
     float z = viewDepth(uv);
     vec3 transmission = vec3(1);
     if (lens.focusRadiusBloomWater.w > 0.0) {
@@ -104,34 +105,40 @@ void main() {
         pixel += wave * min(2.8, waterDistance * 0.45);
         transmission = exp(-min(waterDistance, 150.0) * vec3(0.15, 0.055, 0.032));
     }
-    vec3 color = textureLod(hdrCopy, sampleUv(pixel), 0).rgb;
+    vec3 color = lens.focusRadiusBloomWater.w > 0.0
+        ? textureLod(hdrInput, sampleUv(pixel), 0).rgb : center.rgb;
     if (lens.time.y > 0.0) color = shorelineReflection(pixel, color);
-    float radius = clamp(lens.focusRadiusBloomWater.y *
-        abs(1.0 - lens.focusRadiusBloomWater.x / z), 0.0, 12.0);
-    if (radius >= 0.5) {
-        float weight = 1.0;
-        for (int i = 0; i < 16; ++i) {
-            float angle = float(i) * 2.399963;
-            vec2 tap = sampleUv(pixel + vec2(cos(angle), sin(angle)) *
-                (radius * sqrt((float(i) + 0.5) / 16.0)));
-            float w = smoothstep(0.75 * z, z, viewDepth(tap));
-            color += w * textureLod(hdrCopy, tap, 0).rgb;
-            weight += w;
-        }
-        color /= weight;
-    }
-    if (lens.focusRadiusBloomWater.z > 0.0) {
-        vec3 glow = vec3(0);
-        for (int y = -2; y <= 2; ++y) {
-            for (int x = -2; x <= 2; ++x) {
-                vec2 offset = vec2(x, y);
-                vec3 hdr = textureLod(hdrCopy, sampleUv(pixel + offset * 2.0), 0).rgb;
-                float brightness = max(max(hdr.r, hdr.g), hdr.b);
-                glow += hdr * (max(brightness - 1.0, 0.0) / max(brightness, 0.001)) *
-                    exp(-0.5 * dot(offset, offset));
+    if (lens.focusRadiusBloomWater.y > 0.0) {
+        float focus = lens.focusRadiusBloomWater.x;
+        float scale = lens.focusRadiusBloomWater.y;
+        float radius = min(scale * abs(1.0 - focus / z), 12.0);
+        // One conservative foreground bound per tile, including neighbours
+        // up to the full 12 pixel radius outside the tile.
+        ivec2 tile = ivec2(clamp(pixel, vec2(0.5), lens.extentNearFar.xy - 0.5)) / 16;
+        float gather = max(radius, texelFetch(nearTiles, tile, 0).r);
+        if (gather >= 0.5) {
+            float phase = 6.2831853 * fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            vec3 sum = color;
+            float weight = 1.0;
+            vec3 foreground = vec3(0.0);
+            float coverage = 0.0;
+            for (int i = 0; i < 16; ++i) {
+                float angle = phase + float(i) * 2.399963;
+                float distance = gather * sqrt((float(i) + 0.5) / 16.0);
+                vec2 tap = sampleUv(pixel + vec2(cos(angle), sin(angle)) * distance);
+                float tapZ = viewDepth(tap);
+                vec3 source = textureLod(hdrInput, tap, 0).rgb;
+                float sameOrFarther = smoothstep(0.75 * z, z, tapZ);
+                float w = sameOrFarther * smoothstep(distance - 0.5, distance + 0.5, radius);
+                sum += w * source;
+                weight += w;
+                float nearRadius = min(scale * (focus / tapZ - 1.0), 12.0);
+                float cover = (1.0 - sameOrFarther) * smoothstep(distance - 0.5, distance + 0.5, nearRadius);
+                foreground += source * cover;
+                coverage += cover;
             }
+            color = (sum / weight) * (1.0 - coverage / 16.0) + foreground / 16.0;
         }
-        color += glow * 0.035;
     }
     outColor = vec4(mix(lens.waterTintLevel.rgb, color, transmission), center.a);
 }

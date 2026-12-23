@@ -217,6 +217,8 @@ struct BenchmarkResult {
     std::string model_vertex_format_actual = "float";
     std::string mesh_shaders = "off";
     std::uint32_t mesh_shader_draws = 0, mesh_shader_terrain_draws = 0;
+    std::uint32_t static_batches = 0, static_groups = 0, hiz_dispatches = 0;
+    bool mesh_tasks = false;
     std::uint32_t gpu_grass_instances = 0;
     float gpu_grass_wind_seconds = 0.0F;
     std::string lod_fade_requested = "off";

@@ -3,12 +3,10 @@
 #include "spot_depth.glsl"
 
 layout(location = 0) in vec3 position;
-layout(push_constant) uniform SpotCaster {
-    vec4 lampInvSlope;
-    vec4 row0;
-    vec4 row1;
-    vec4 row2;
-};
+layout(location = 1) in vec4 row0;
+layout(location = 2) in vec4 row1;
+layout(location = 3) in vec4 row2;
+layout(push_constant) uniform SpotCaster { vec4 lampInvSlope; };
 
 void main() {
     vec4 p = vec4(position, 1.0);

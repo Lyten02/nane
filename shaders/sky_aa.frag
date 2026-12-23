@@ -73,5 +73,4 @@ void main()
         if (here.w > .0001 && last.w > .0001)
             outMotionVector = mix(outMotionVector, last.xy / last.w - here.xy / here.w, planeWeight);
     }
-    outDepth = gl_FragCoord.z;
 }

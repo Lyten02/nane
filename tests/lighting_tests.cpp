@@ -239,14 +239,22 @@ int main(int argc, char** argv) {
         expect(!set_punctual_light_pose(gpu, {9, 8, 7}, {0, 0, 0}) && gpu.position_range.x == 1,
                "a degenerate light pose preserves the last valid light");
         expect(gpu.spot_scale_offset.w == 0.F, "ordinary spot does not request a shadow map");
+        expect(gpu.contributes_to_voxel_gi(), "an active indirect spot changes cached radiance");
+        gpu.color_intensity.w = 0.F;
+        expect(!gpu.contributes_to_voxel_gi(), "an extinguished spot has no incident flux");
         spot.cast_shadows = true;
         spot.voxel_gi = false;
         spot.night_only = true;
         expect(make_gpu_punctual_light(spot,PunctualLightType::spot,world,gpu) &&
                gpu.spot_scale_offset.w == -2.F && gpu.spot_scale_offset.z == 1.F && gpu.direction_type.w == 2.F,
                "spot shadows are independent of GI and night settings");
+        expect(!gpu.contributes_to_voxel_gi(), "direct-only spots do not invalidate voxel lighting");
         expect(make_gpu_punctual_light(spot,PunctualLightType::point,world,gpu) &&
                gpu.spot_scale_offset.w == 0.F && gpu.direction_type.w == -1.F, "direct-only point retains its type and cannot request a spot map");
+        expect(!gpu.contributes_to_voxel_gi(), "direct-only points do not invalidate voxel lighting");
+        spot.voxel_gi = true;
+        expect(make_gpu_punctual_light(spot, PunctualLightType::point, world, gpu) &&
+               gpu.contributes_to_voxel_gi(), "opting a point back into GI changes cached radiance");
         spot.outer_cone_degrees = spot.inner_cone_degrees;
         expect(!valid_punctual_light(spot, PunctualLightType::spot) &&
                    !make_gpu_punctual_light(spot, PunctualLightType::spot, world, gpu),

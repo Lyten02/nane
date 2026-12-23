@@ -52,8 +52,16 @@ PreparedMeshlets prepare_meshlets(const CookedModelAsset& model, MeshShaderMode 
             data.words.resize(first_word + total * 8U);
             for (std::size_t i = 0; i < total; ++i) {
                 const auto& m = meshlets.at(i);
-                if (std::size_t{m.vertex_count} + m.triangle_count > max_words - data.words.size()) return {};
+                if (1U + std::size_t{m.vertex_count} + m.triangle_count > max_words - data.words.size()) return {};
                 const auto header = first_word + i * 8U;
+                // Keep the eight-word topology ABI. A signed conservative cone
+                // precedes each vertex list, including for the indexed fallback.
+                const auto cone = meshopt_computeMeshletBounds(vertices.data() + m.vertex_offset,
+                    triangles.data() + m.triangle_offset, m.triangle_count, &model.vertices.front().position[0],
+                    model.vertices.size(), sizeof(CookedModelVertex));
+                const auto octet = [](signed char v) { return static_cast<unsigned>(v) & 255U; };
+                data.words.push_back(octet(cone.cone_axis_s8[0]) | (octet(cone.cone_axis_s8[1]) << 8) |
+                    (octet(cone.cone_axis_s8[2]) << 16) | (octet(cone.cone_cutoff_s8) << 24));
                 data.words.at(header) = static_cast<unsigned>(data.words.size());
                 data.words.at(header + 1) = static_cast<unsigned>(data.words.size() + m.vertex_count);
                 data.words.at(header + 2) = m.vertex_count;

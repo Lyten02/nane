@@ -1704,6 +1704,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
     case McpCommandType::debug_get_state: {
         const auto hair = renderer_.hair_render_settings();
         const auto hair_draws = renderer_.hair_draw_stats();
+        const auto mesh = renderer_.mesh_shader_stats();
         int window_width = 0;
         int window_height = 0;
         SDL_GetWindowSize(
@@ -1847,10 +1848,12 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"textures_reduced", renderer_.reduced_textures()},
                      {"visibility_backend", renderer_.visibility_backend()},
                      {"wireframe", renderer_.wireframe()},
-                     {"mesh_shaders", to_token(renderer_.mesh_shader_stats().mode)},
-                     {"mesh_shaders_enabled", renderer_.mesh_shader_stats().enabled},
-                     {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},
-                     {"mesh_shader_terrain_draws", renderer_.mesh_shader_stats().terrain_commands},
+                     {"mesh_shaders", to_token(mesh.mode)},
+                     {"mesh_shaders_enabled", mesh.enabled},
+                     {"mesh_shader_draws", mesh.draw_commands},
+                     {"mesh_shader_terrain_draws", mesh.terrain_commands},
+                     {"task_shader_draws", mesh.tasks ? mesh.draw_commands : 0U},
+                     {"hiz_dispatches", mesh.hiz_dispatches},
                      {"snow_grid_triangles", renderer_.snow_grid_triangles()},
                      {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
                      {"impostor_type", impostor_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_type)]},
@@ -2660,6 +2663,10 @@ void Application::finish_benchmark() {
     result.mesh_shaders = to_token(mesh.mode);
     result.mesh_shader_draws = mesh.draw_commands;
     result.mesh_shader_terrain_draws = mesh.terrain_commands;
+    result.static_batches = mesh.static_batches;
+    result.static_groups = mesh.static_groups;
+    result.hiz_dispatches = mesh.hiz_dispatches;
+    result.mesh_tasks = mesh.tasks;
     result.gpu_grass_instances = renderer_.gpu_grass_instances();
     result.gpu_grass_wind_seconds = renderer_.gpu_grass_wind_seconds();
     result.lighting = renderer_.lighting_settings();

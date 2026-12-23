@@ -57,7 +57,4 @@ void main()
         outputSky=addMoon(outputSky,outputSky,viewDirection);
     }
     writeOpaqueSurface(outputSky,1.0);
-#ifdef NANE_SSS_OUTPUT
-    outDepth = gl_FragCoord.z;
-#endif
 }

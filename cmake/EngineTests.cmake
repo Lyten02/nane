@@ -344,7 +344,7 @@ if(TARGET nane)
 endif()
 
 if(WIN32 AND NANE_HAS_gameplay)
-    foreach(t IN ITEMS nane_core_tests nane_lighting_tests)
+    foreach(t IN ITEMS nane_core_tests nane_lighting_tests nane_groom_benchmark)
         if(TARGET ${t})
             target_compile_definitions(${t} PRIVATE NANE_TEST_HOST)
         endif()

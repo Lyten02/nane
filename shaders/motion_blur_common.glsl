@@ -35,6 +35,8 @@ layout(set = 0, binding = 13, std140) uniform MotionFrameUniforms
     vec4 shadowMapParameters;
     mat4 unjitteredViewProjection;
     mat4 previousUnjitteredViewProjection;
+    layout(offset=15920) mat4 previousFromRaster;
+    vec4 jitter;
 } motionFrame;
 
 bool finiteVector(vec2 value)
@@ -57,18 +59,9 @@ vec2 cameraMotionAt(vec2 uv, float reverseDeviceDepth, vec2 totalMotion)
     if (reverseDeviceDepth <= 1.0e-7) return totalMotion;
 
     const vec2 jitteredNdc = uv * 2.0 - 1.0;
-    const vec4 worldHomogeneous = motionFrame.inverseViewProjection *
-        vec4(jitteredNdc, reverseDeviceDepth, 1.0);
-    if (abs(worldHomogeneous.w) <= 1.0e-7) return totalMotion;
-    const vec4 world = vec4(
-        worldHomogeneous.xyz / worldHomogeneous.w, 1.0);
-    const vec4 currentClip = motionFrame.unjitteredViewProjection * world;
-    const vec4 previousClip =
-        motionFrame.previousUnjitteredViewProjection * world;
-    if (abs(currentClip.w) <= 1.0e-7 ||
-        abs(previousClip.w) <= 1.0e-7) return totalMotion;
-    const vec2 result = previousClip.xy / previousClip.w -
-        currentClip.xy / currentClip.w;
+    const vec4 previousClip = motionFrame.previousFromRaster * vec4(jitteredNdc, reverseDeviceDepth, 1.0);
+    if (abs(previousClip.w) <= 1.0e-7) return totalMotion;
+    const vec2 result = previousClip.xy / previousClip.w - (jitteredNdc + motionFrame.jitter.xy);
     return finiteVector(result) ? result : totalMotion;
 }
 
@@ -82,15 +75,18 @@ vec2 effectiveMotionAt(ivec2 pixel, out float linearDepth)
     linearDepth = viewDepth(reverseDeviceDepth);
     if (!finiteVector(totalMotion)) totalMotion = vec2(0.0);
 
-    vec2 cameraMotion = cameraMotionAt(uv, reverseDeviceDepth, totalMotion);
+    if ((postProcess.motionBlurFlags & 3u) == 3u && postProcess.cameraFadeEnd <= postProcess.cameraFadeStart)
+        return totalMotion;
+    // Range fade affects the camera term only, never the object residual.
+    const vec2 camera = cameraMotionAt(uv, reverseDeviceDepth, totalMotion);
+    vec2 cameraMotion = camera;
     if (postProcess.cameraFadeEnd > postProcess.cameraFadeStart) {
         cameraMotion *= 1.0 - smoothstep(
             postProcess.cameraFadeStart,
             postProcess.cameraFadeEnd,
             linearDepth);
     }
-    const vec2 objectMotion = totalMotion -
-        cameraMotionAt(uv, reverseDeviceDepth, totalMotion);
+    const vec2 objectMotion = totalMotion - camera;
     vec2 result = vec2(0.0);
     if ((postProcess.motionBlurFlags & 1u) != 0u) result += cameraMotion;
     if ((postProcess.motionBlurFlags & 2u) != 0u) result += objectMotion;

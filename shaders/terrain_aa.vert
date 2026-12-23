@@ -24,7 +24,6 @@ layout(location = 1) in vec2 inNormalXZ;
 layout(location = 0) out vec3 outWorldNormal;
 layout(location = 1) out vec4 outBaseColor;
 layout(location = 2) flat out uint outInstanceIndex;
-layout(location = 3) out vec4 outShadowPosition;
 layout(location = 4) out vec4 outCurrentClip;
 layout(location = 5) out vec4 outPreviousClip;
 layout(location = 6) out vec3 outWorldPosition;
@@ -114,7 +113,6 @@ void main()
     outSubsurfaceProfile = 0u;
     outSubsurfaceStrength = 0.0;
 #endif
-    outShadowPosition = frame.lightViewProjection * world;
     outCurrentClip = frame.unjitteredViewProjection * world;
     outPreviousClip = frame.previousUnjitteredViewProjection * world;
     outWorldPosition = inPosition;

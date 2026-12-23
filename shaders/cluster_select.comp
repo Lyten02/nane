@@ -15,6 +15,9 @@ layout(set=0,binding=0,std140) uniform View {
     vec4 planes[6], cameraPixels, guardError, hizParams;
     uvec4 flags;
 } view;
+layout(set=0,binding=7) uniform sampler2D hizPyramid;
+#define NANE_HIZ_INTERVAL
+#include "hiz_occlusion.glsl"
 #endif
 struct Instance { vec4 row0, row1, row2, material[6]; };
 struct Draw { uint count, instances, first; int vertex; uint base; };
@@ -29,15 +32,21 @@ layout(set=1,binding=2,std430) buffer Cut { uint words[]; };
 layout(push_constant) uniform Parameters { uint sources, groups, cascade; float errorPixels; } config;
 
 void main() {
-    uint id = gl_GlobalInvocationID.x;
+    // Split a balanced binary hierarchy at up to three branch
+    // points. Each lane then walks a disjoint contiguous subtree.
+    uint width = config.cascade >> 2u;
+    uint lane = gl_GlobalInvocationID.x & (width - 1u);
+    uint id = gl_GlobalInvocationID.x >> findLSB(width);
+    uint cascade = config.cascade & 3u;
     if (id >= config.sources) return;
     uint group = sourceGroup(sources[id]);
     uvec4 range = groups[group];
     if (range.x == 0xffffffffu) return;
     uint ordinal = id - range.y;
-    Draw coarse = draws[(config.cascade * config.groups + group) * kModelLods];
+    Draw coarse = draws[(cascade * config.groups + group) * kModelLods];
     if (ordinal >= coarse.instances) return;
     if (range.w == 0u) {
+        if (lane != 0u) return;
 #ifndef NANE_CLUSTER_SHADOW
         atomicAdd(words[config.groups], 1u);
         atomicAdd(words[config.groups+1u], 1u);
@@ -61,22 +70,39 @@ void main() {
         if (view.flags.y != 0u)
 #endif
         for (uint p = 0u; p < 6u; ++p) {
-            vec4 plane = view.planes[6u * config.cascade + p];
+            vec4 plane = view.planes[6u * cascade + p];
             if (dot(plane.xyz, center) + plane.w + dot(abs(plane.xyz), extent) < -1e-4) { outside = true; break; }
         }
+#ifndef NANE_CLUSTER_SHADOW
+        // Source motion invalidates the previous projection. Never cull
+        // the shadow cut or displaced meshes using the camera pyramid.
+        if (!outside && width == 1u && i != range.x && (view.flags.z & 2u) != 0u &&
+            instance.row0 == instance.material[3] && instance.row1 == instance.material[4] &&
+            instance.row2 == instance.material[5])
+            outside = occludedBounds(center,extent,view.hizVp,view.hizParams,view.guardError.xy);
+#endif
         if (outside) { i = n.end; continue; }
         bool leaf = n.leaves == 1u;
         bool accept = leaf;
         if (!leaf && config.errorPixels > 0.0 && n.count != 0u) {
 #ifdef NANE_CLUSTER_SHADOW
-            accept = n.centerError.w * scale * view.pixels[config.cascade] <= config.errorPixels;
+            accept = n.centerError.w * scale * view.pixels[cascade] <= config.errorPixels;
 #else
             vec4 rowW = vec4(view.vp[0].w, view.vp[1].w, view.vp[2].w, view.vp[3].w);
             float depth = dot(rowW, vec4(center, 1)) - dot(abs(rowW.xyz), extent);
             accept = depth > 0.0 && n.centerError.w * scale * view.cameraPixels.w <= config.errorPixels * depth;
 #endif
         }
-        if (!accept) { ++i; continue; }
+        if (!accept) {
+            ++i;
+            if (width > 1u) {
+                width >>= 1u;
+                if ((lane & width) != 0u) i = nodes[i].end;
+                end = nodes[i].end;
+            }
+            continue;
+        }
+        if (width > 1u && (lane % width) != 0u) break;
         uint dst = config.groups + 2u + 5u * (range.z + atomicAdd(words[group], 1u));
         words[dst] = n.count;
         words[dst+1u] = 1u;
@@ -90,7 +116,7 @@ void main() {
     }
 #ifndef NANE_CLUSTER_SHADOW
     // Replace the outer visibility pass's LOD0 triangle estimate with the actual cut.
-    atomicAdd(counters[3], triangles - coarse.count / 3u);
+    atomicAdd(counters[3], triangles - (lane == 0u ? coarse.count / 3u : 0u));
     atomicAdd(words[config.groups], selected);
     atomicAdd(words[config.groups+1u], leaves);
 #endif

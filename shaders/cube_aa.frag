@@ -80,5 +80,4 @@ void main()
     outMotionVector =
         inPreviousClip.xy / inPreviousClip.w
         - inCurrentClip.xy / inCurrentClip.w;
-    outDepth = gl_FragCoord.z;
 }

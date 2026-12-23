@@ -41,20 +41,15 @@ shared uint appendedCountShared;
 uint depthSlice(float depth)
 {
     const float nearPlane = lighting.clusterProjection.z;
-    const float farPlane = lighting.clusterProjection.w;
-    const float slices = float(lighting.clusterDimensions.z);
-    const float normalized = log2(max(depth, nearPlane) / nearPlane)
-        / log2(farPlane / nearPlane);
-    return min(uint(max(floor(normalized * slices), 0.0)),
+    const float slice = log2(max(depth, nearPlane)) * lighting.clusterLog.x + lighting.clusterLog.y;
+    return min(uint(max(floor(slice), 0.0)),
                lighting.clusterDimensions.z - 1u);
 }
 
 float sliceDepth(uint slice)
 {
     const float nearPlane = lighting.clusterProjection.z;
-    const float farPlane = lighting.clusterProjection.w;
-    const float slices = float(lighting.clusterDimensions.z);
-    return nearPlane * exp2(log2(farPlane / nearPlane) * (float(slice) / slices));
+    return nearPlane * exp2(lighting.clusterLog.z * float(slice));
 }
 
 bool sphereIntersectsAabb(vec3 center, float radius, vec3 aabbMin, vec3 aabbMax)

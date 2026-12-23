@@ -5,6 +5,8 @@
 #include "scene_document.hpp"
 #include "png_encoder.hpp"
 #include "exposure.hpp"
+#include "nane_weather.hpp"
+#include "provider_project.hpp"
 
 #include <SDL3/SDL.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -76,10 +78,16 @@ Json run(int argc, char** argv) {
     std::unique_ptr<SDL_Window,decltype(&SDL_DestroyWindow)> window(SDL_CreateWindow(
         "Nane groom benchmark",resolution*16/9,resolution,Renderer::window_flags()|SDL_WINDOW_HIDDEN),SDL_DestroyWindow);
     if (!window) throw std::runtime_error(SDL_GetError());
+    const bool cloud_bake=enabled("NANE_BENCH_CLOUD_BAKE");
+    const char* app_root=cloud_bake ? SDL_GetBasePath() : nullptr;
+    check(!cloud_bake || app_root,"Cannot resolve the benchmark plugin directory");
+    const ProviderProject providers(app_root ? std::filesystem::path(app_root)/"plugins" : std::filesystem::path{});
     Renderer renderer;
     LightingSettings lights{};
-    lights.dynamic=false;
-    lights.voxel_gi=false;
+    const bool relight=cloud_bake || enabled("NANE_BENCH_RELIGHT");
+    lights.dynamic=relight;
+    lights.voxel_gi=relight;
+    if (relight) lights.gi_update_hz=120.F;
     lights.cycle=false;
     lights.hour=13.;
     AntiAliasingSettings aa{.method=AntiAliasingMethod::smaa,.smaa_quality=SmaaQuality::medium};
@@ -98,6 +106,13 @@ Json run(int argc, char** argv) {
         aa,
         capture,false,true,lights,RenderFixture::none,format);
     const auto device=renderer.device_info();
+    if (cloud_bake) {
+        check(providers.services.find,"Cloud test needs the standard weather and clouds plugins");
+        renderer.bind_project_services(providers.services);
+        renderer.reset_weather(WeatherSettings{});
+    }
+    if (relight) check(renderer.set_local_light_backend(LocalLightBackend::clustered),
+                       "Clustered lights unavailable");
     if (const auto* custom=SDL_getenv("NANE_BENCH_FIBER_FRACTION")) {
         auto settings=renderer.hair_render_settings();
         settings.fiber_fraction=std::stof(custom);
@@ -115,6 +130,7 @@ Json run(int argc, char** argv) {
         SubsurfaceMode::off : SubsurfaceMode::full_resolution));
     renderer.set_vertical_fov_degrees(34.F);
     SceneDocument scene;
+    if (relight) static_cast<void>(scene.create_node("Sun",SceneNodeKind::directional_light));
     auto light=[&](glm::vec3 position,glm::vec3 color,float intensity) {
         const auto id=scene.create_node("Light",SceneNodeKind::point_light);
         auto& n=scene.node(id)->get();
@@ -154,6 +170,7 @@ Json run(int argc, char** argv) {
     std::vector<SceneModelInstance> models;
     std::vector<ScenePunctualLight> lamps;
     auto view=scene.build_render_view(cubes,models,lamps);
+    check(!relight || view.sun_visible,"Relight benchmark requires a visible sun");
     view.diagnostic_hud=false;
     auto visibility=renderer.visibility_settings();
     if (enabled("NANE_BENCH_GPU")) visibility.backend=VisibilitySettings::Backend::gpu;
@@ -200,6 +217,18 @@ Json run(int argc, char** argv) {
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {}
         const float phase=float(i%120)*(6.283185307F/120.F);
+        if (cloud_bake) {
+            WeatherSettings weather{};
+            weather.clouds.enabled=true;
+            weather.clouds.wind_speed=0.F;
+            weather.clouds.coverage=.55F+.2F*std::sin(phase);
+            renderer.set_weather(weather);
+        }
+        if (relight) {
+            // Match the sun to the input pose rather than the measured FPS.
+            lights.hour=13.+.75*std::sin(phase);
+            check(renderer.set_lighting_settings(lights),"Cannot update the sun");
+        }
         const float turn_angle=head_only?.57F*std::sin(phase)+.12F*std::sin(phase*3.F):.26F*std::sin(float(i)*.041F);
         const float angle=frozen?0.F:direction*turn_angle;
         const glm::vec3 axis=nod?glm::vec3(1,0,0):lean?glm::vec3(0,0,1):glm::vec3(0,1,0);
@@ -218,9 +247,16 @@ Json run(int argc, char** argv) {
     };
     constexpr int warm=120;
     for (int i=-warm;i<0;++i) draw(i);
+    const auto warm_stats=renderer.lighting_statistics();
     check(renderer.skinning_active_node_count()==actors.size(),"Insufficient skinned actor capacity");
     std::vector<FrameTimings> frames(static_cast<std::size_t>(count));
     for (int i=0;i<count;++i) frames[i]=draw(i);
+    const auto measured=renderer.lighting_statistics();
+    const auto measured_updates=measured.radiance_updates-warm_stats.radiance_updates;
+    const auto density=measured.cloud_density_bakes-warm_stats.cloud_density_bakes;
+    const auto shadows=measured.cloud_shadow_bakes-warm_stats.cloud_shadow_bakes;
+    check(!relight || measured_updates>0,"No GI relighting in the measurement window");
+    check(!cloud_bake || (density>0 && shadows>0),"Cloud caches were not rebuilt in the measurement window");
     if (capture) {
         // Readback and PNG writing are outside the measured interval. A
         // sequence samples the fixed 60 Hz input every third submission.
@@ -266,6 +302,12 @@ Json run(int argc, char** argv) {
         auto& levels=report["lod_triangles"][part.name];
         for (const auto n:part.lod_count) levels.push_back(n/3);
     }
+    report["relight"] = relight;
+    report["radiance_updates"] = renderer.lighting_statistics().radiance_updates;
+    report["measured_radiance_updates"] = measured_updates;
+    report["measured_cloud_density_bakes"] = density;
+    report["measured_cloud_shadow_bakes"] = shadows;
+    report["local_light_backend"] = to_token(renderer.local_light_backend_actual());
     report["bindings"]=tfx.bindings.size();
     report["contacts"]=tfx.contacts.size();
     report["head_only"]=head_only;
@@ -297,6 +339,9 @@ Json run(int argc, char** argv) {
     measure("gpu_ms",&FrameTimings::gpu_frame_ms);
     measure("hair_color_ms",&FrameTimings::gpu_hair_color_ms);
     measure("tressfx_ms",&FrameTimings::gpu_tressfx_ms);
+    measure("voxel_light_ms",&FrameTimings::gpu_voxel_light_ms);
+    measure("light_culling_ms",&FrameTimings::gpu_light_culling_ms);
+    measure("shadow_ms",&FrameTimings::gpu_shadow_ms);
     measure("record_ms",&FrameTimings::command_record_ms);
     measure("submit_ms",&FrameTimings::queue_submit_ms);
     measure("fence_ms",&FrameTimings::fence_wait_ms);

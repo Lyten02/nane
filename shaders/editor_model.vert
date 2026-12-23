@@ -16,6 +16,13 @@
 #define MODEL_CLIP gl_Position
 #define MODEL_INSTANCE gl_InstanceIndex
 #endif
+#ifdef NANE_STATIC_BATCH
+layout(set=3,binding=6,std430) readonly buffer StaticLookup {
+    uvec4 entries[256], batches[128];
+    uint materials[];
+};
+layout(location=3) flat out uint materialSlot;
+#endif
 #include "visibility_layout.glsl"
 #include "pbr_material.glsl"
 #include "lod_fade.glsl"
@@ -55,12 +62,17 @@ layout(location = 3) in vec4 inTangent;
 MODEL_VARYING(0) vec3 outWorldNormal;
 MODEL_VARYING(1) vec4 outBaseColor;
 MODEL_FLAT_VARYING(2) uint outInstanceIndex;
-MODEL_VARYING(3) vec4 outShadowPosition;
+#ifdef NANE_MESH_STAGE
+vec4 outShadowPosition;
+#endif
 MODEL_VARYING(4) vec3 outWorldPosition;
 MODEL_VARYING(5) vec4 outMaterialParameters;
 MODEL_VARYING(6) vec2 outUv;
-MODEL_VARYING(7) vec3 outWorldTangent;
-MODEL_VARYING(8) vec3 outWorldBitangent;
+#ifdef NANE_MESH_STAGE
+vec3 outWorldTangent, outWorldBitangent;
+#else
+MODEL_VARYING(7) vec4 outTangentSign;
+#endif
 
 vec3 safeNormalize(vec3 value, vec3 fallback)
 {
@@ -92,6 +104,9 @@ void main()
     const uint token = frame.globalRotation.x > 0.5
         ? visibleIndices[MODEL_INSTANCE] : MODEL_INSTANCE;
     const uint sourceIndex = lodSource(token);
+#ifdef NANE_STATIC_BATCH
+    materialSlot = materials[sourceIndex];
+#endif
     const EditorInstanceData instance = instances[sourceIndex];
     outLodToken = modelCoverageToken(token, instance.materialParameters.w);
     const bool isGpuGrass = NANE_ENABLE_GPU_GRASS;
@@ -185,12 +200,6 @@ void main()
             vec3(1.0, 0.0, 0.0)));
     const float tangentHandedness =
         (sourceTangent.w < 0.0 ? -1.0 : 1.0) * orientation;
-    const vec3 worldBitangent =
-        safeNormalize(
-            cross(worldNormal, worldTangent),
-            vec3(0.0, 0.0, 1.0))
-        * tangentHandedness;
-
     vec4 vertexBaseColor = instance.baseColor;
     vec4 vertexMaterialParameters = materialParameters;
     MODEL_CLIP =
@@ -286,8 +295,6 @@ void main()
     outWorldNormal = worldNormal;
     outBaseColor = vertexBaseColor;
     outInstanceIndex = uint(instance.materialParameters.w);
-    outShadowPosition =
-        frame.lightViewProjection * vec4(worldPosition, 1.0);
     outWorldPosition = worldPosition;
     outMaterialParameters = vertexMaterialParameters;
     float f0 = materialDielectricF0(instance.indexOfRefraction);
@@ -301,15 +308,29 @@ void main()
     // boundary. Keeping the cooked UV and tangent basis unchanged also keeps
     // imported tangent-space normal maps in their authored orientation.
     outUv = surfaceUv;
+#ifdef NANE_MESH_STAGE
     outWorldTangent = worldTangent;
-    outWorldBitangent = worldBitangent;
+    outWorldBitangent = safeNormalize(cross(worldNormal, worldTangent),vec3(0,0,1))*tangentHandedness;
+#else
+    outTangentSign = vec4(worldTangent, tangentHandedness);
+#endif
     if (grassWind.impostorRadii.w != 0.0) {
         // Object-space normals use the inverse transpose even with non-uniform
         // or reflected instances. Its common scale cancels on normalization.
+#ifdef NANE_MESH_STAGE
         outWorldTangent = cross(column1, column2) * orientation;
         outWorldBitangent = cross(column2, column0) * orientation;
         outWorldNormal = cross(column0, column1) * orientation;
         outShadowPosition = impostorDepthRay;
+#else
+        // Shell materials are instance-constant. Repurpose their varyings
+        // for the full depth ray and inverse-transpose basis, including shear.
+        outBaseColor.rgb = impostorDepthRay.xyz;
+        outInstanceIndex = sourceIndex;
+        outTangentSign = vec4(cross(column1, column2) * orientation, 1);
+        outMaterialParameters = vec4(cross(column2,column0)*orientation,impostorDepthRay.w);
+        outWorldNormal = cross(column0, column1) * orientation;
+#endif
     }
 #ifdef NANE_MESH_STAGE
     gl_MeshVerticesEXT[lane].gl_Position = clipPosition;

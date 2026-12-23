@@ -1,0 +1,41 @@
+#version 450
+// Commands are compacted in submission order, including sparse LODs.
+// Keeping order stable protects equal-depth coverage at coplanar seams.
+layout(local_size_x=64) in;
+struct Draw { uint count, instances, first; int vertex; uint base; };
+layout(set=0,binding=6,std430) readonly buffer StaticLookup { uvec4 entries[256], batches[128]; };
+layout(set=0,binding=7,std430) readonly buffer Visibility { Draw draws[]; };
+layout(set=0,binding=8,std430) writeonly buffer Packed { uint counts[128]; Draw result[]; };
+shared uint prefix[64];
+void main() {
+    uint group = gl_WorkGroupID.x;
+    uvec4 batch = batches[group];
+    uint lane = gl_LocalInvocationIndex;
+    uvec4 entry = lane < batch.y ? entries[batch.x+lane] : uvec4(0);
+    uint mask = 0u;
+    if (lane < batch.y) {
+        for (uint j=0; j<6; ++j) {
+            Draw src = draws[entry.x+j];
+            if (src.count != 0u && src.instances != 0u) mask |= 1u << j;
+        }
+    }
+    uint sum = bitCount(mask);
+    prefix[lane] = sum;
+    barrier();
+    for (uint delta=1u; delta<64u; delta*=2u) {
+        uint part = lane >= delta ? prefix[lane-delta] : 0;
+        barrier();
+        sum += part;
+        prefix[lane] = sum;
+        barrier();
+    }
+    if (lane == 63u) counts[group] = sum;
+    uint dst = batch.x*6u + sum - bitCount(mask);
+    while (mask != 0u) {
+        Draw src = draws[entry.x + findLSB(mask)];
+        src.first += entry.y;
+        src.vertex += int(entry.z);
+        result[dst++] = src;
+        mask &= mask-1u;
+    }
+}

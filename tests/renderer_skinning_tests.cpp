@@ -1382,6 +1382,14 @@ void run() {
                     "dielectric glass contributes cyan-blue tint/reflection over background");
             require(m_glass.mean_neighbor_diff < 6.0,
                     "transparent glass blends smoothly without Bayer screen-door checkerboard");
+            if (is_gpu && renderer.fsr3_available()) {
+                require(renderer.set_anti_aliasing(nane::AntiAliasingMethod::fsr3), "activate scaled FSR");
+                render_frames(6);
+                const auto scaled = measure_center_patch(capture_frame());
+                require(scaled.mean_r > 35.0 && scaled.mean_g > m_bg.mean_g + 8.0,
+                        "scaled FSR keeps the textured surface behind glass");
+                require(renderer.set_anti_aliasing(nane::AntiAliasingMethod::off), "restore native rendering");
+            }
 
             // Test a material that does not use the strand lighting model.
             // The texture alpha alone is above the cutoff in the hole, but
@@ -1431,6 +1439,84 @@ void run() {
             require(renderer.set_depth_prepass(initial,false),"restore depth mode");
             require(renderer.set_runtime_lights({},1.F),"clear point shadow atlas");
         }
+    }
+
+    // A flat surface reflects a light at (0, 0, -6) near (0, -1, -3).
+    // No volume, GI, visible light mesh or moving wave can account for this highlight.
+    for (const auto kind : {nane::SceneNodeKind::ocean, nane::SceneNodeKind::lake}) {
+        renderer.set_lighting_paused(true);
+        renderer.invalidate_editor_scene();
+        nane::SceneDocument water;
+        auto& surface = water.node(water.create_node("Water", kind))->get();
+        surface.transform.translation = {0.F, -1.F, -4.F};
+        surface.ocean.wave_height = 0.F;
+        surface.ocean.foam = 0.F;
+        surface.ocean.transparency = 0.F;
+        surface.ocean.width = surface.ocean.length = 20.F;
+        std::string error;
+        const auto view = water.build_render_view(cube_instances, model_instances, light_instances);
+        require(renderer.update_editor_scene(view, temp_assets.path(), error), "load water: " + error);
+        const std::array lamp{nane::RuntimePointLight{
+            .position = {0.F, 0.F, -6.F}, .range = 8.F, .color = {1.F, 0.F, 0.F},
+            .intensity_candela = 250.F, .source_radius = nane::RuntimePointLight::unshadowed,
+            .voxel_gi = false}};
+        render_frames(3);
+        const auto baseline = capture_frame();
+        const auto red_changes = [&](const nane::ScreenshotCapture& shot) {
+            require(shot.width == baseline.width && shot.height == baseline.height, "water capture extents");
+            unsigned changed = 0;
+            for (auto y = shot.height / 2; y < shot.height; ++y) {
+                for (auto x = shot.width / 4; x < 3 * shot.width / 4; ++x) {
+                    const auto offset = (std::size_t(y) * shot.width + x) * 4;
+                    if (shot.rgba[offset] > baseline.rgba[offset] + 12) ++changed;
+                }
+            }
+            return changed;
+        };
+        for (const auto backend : {nane::LocalLightBackend::forward, nane::LocalLightBackend::clustered}) {
+            require(renderer.set_local_light_backend(backend), "choose water light backend");
+            require(renderer.set_runtime_lights(lamp, 1.F), "enable reflected lamp");
+            render_frames(3);
+            const auto lit = capture_frame();
+            require(red_changes(lit) > 15, "water reflects the red point light");
+            if (renderer.set_bloom_enabled(true)) {
+                render_frames(3);
+                require(red_changes(capture_frame()) > red_changes(lit), "bloom spreads the reflected highlight");
+                if (kind == nane::SceneNodeKind::ocean && backend == nane::LocalLightBackend::clustered) {
+                    auto reflective = surface.ocean;
+                    reflective.shore_reflections = 0.8F;
+                    renderer.set_ocean_surface(reflective);
+                    renderer.set_camera_focus_state({.active = true, .focus_distance_meters = 2.F});
+                    require(renderer.set_exposure_settings({.mode = nane::ExposureMode::automatic}),
+                            "meter the scene before bloom");
+                    render_frames(4);
+                    const auto combined = capture_frame();
+                    require(combined.width == lit.width && combined.height == lit.height &&
+                            renderer.exposure_state().invalid_sample_count == 0,
+                            "shore reflections, focus and bloom preserve finite HDR input");
+                    require(renderer.set_smaa_mode(nane::SmaaMode::t2x) &&
+                            renderer.set_anti_aliasing(nane::AntiAliasingMethod::smaa), "enable temporal SMAA");
+                    render_frames(5);
+                    require(capture_frame().width == lit.width, "bloom scratch can be reused by temporal SMAA");
+                    if (renderer.fsr3_available()) {
+                        require(renderer.set_anti_aliasing(nane::AntiAliasingMethod::fsr3), "switch bloom to FSR");
+                        render_frames(5);
+                        require(capture_frame().height == lit.height, "FSR reconstructs after bloom");
+                    }
+                    require(renderer.set_anti_aliasing(nane::AntiAliasingMethod::off) &&
+                            renderer.set_smaa_mode(nane::SmaaMode::x1), "restore AA after bloom");
+                    require(renderer.set_exposure_settings({}), "restore fixed exposure");
+                    renderer.set_camera_focus_state({});
+                    renderer.set_ocean_surface(surface.ocean);
+                }
+                require(renderer.set_bloom_enabled(false), "disable bloom");
+            }
+            require(renderer.set_runtime_lights({}, 1.F), "remove reflected lamp");
+            render_frames(3);
+            require(red_changes(capture_frame()) == 0, "removing the lamp clears the highlight");
+        }
+        require(renderer.set_local_light_backend(nane::LocalLightBackend::forward), "restore forward lighting");
+        renderer.set_lighting_paused(false);
     }
 
     {

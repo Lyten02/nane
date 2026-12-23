@@ -1,0 +1,85 @@
+#version 450
+#extension GL_GOOGLE_include_directive:require
+layout(local_size_x=128) in;
+layout(set=0,binding=0) uniform sampler2D srcDepth;
+layout(set=0,binding=1,r32f) uniform writeonly image2D outputs[6];
+layout(push_constant) uniform Push { uvec2 src; uint levels; uint unused; } pc;
+void storeDepth(uint level,ivec2 p,float v) {
+    // Literal descriptor indices don't need dynamic indexing features.
+    if(level==0u) imageStore(outputs[0],p,vec4(v));
+    else if(level==1u) imageStore(outputs[1],p,vec4(v));
+    else if(level==2u) imageStore(outputs[2],p,vec4(v));
+    else if(level==3u) imageStore(outputs[3],p,vec4(v));
+    else if(level==4u) imageStore(outputs[4],p,vec4(v));
+    else imageStore(outputs[5],p,vec4(v));
+}
+#include "hiz_first.glsl"
+// Six reductions of a non-power-of-two axis can require up to 31
+// extra first-level texels. Fuse the first pair in registers and keep
+// only levels 1..4 in LDS (31^2 + 15^2 + 7^2 + 3^2, 4976 bytes).
+shared float tile[1244];
+ivec2 footprint(ivec2 n, ivec2 origin, int width, uint remaining) {
+    // An odd step adds a tap at that level, i.e. 2^step input texels.
+    // Do not include low bits from levels built in a later dispatch.
+    int mask = (1 << remaining) - 1;
+    return clamp(n - origin, ivec2(0), width + (n & ivec2(mask)));
+}
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    ivec2 n = max(ivec2(pc.src)/2, ivec2(1));
+    ivec2 origin = ivec2(gl_WorkGroupID.xy)*32;
+    ivec2 e = footprint(n,origin,32,pc.levels-1);
+    if (pc.levels == 1u) {
+        for (int i=int(lane); i<e.x*e.y; i+=128) {
+            ivec2 p=origin+ivec2(i%e.x,i/e.x);
+            storeDepth(0,p,firstLevel(p));
+        }
+        return;
+    }
+    ivec2 pairs = (e+1)/2;
+    ivec2 taps = min(n,2+(n&ivec2(1)));
+    n = max(n/2,ivec2(1));
+    ivec2 next = footprint(n,origin/2,16,pc.levels-2);
+    // Keep orphan edge texels in level zero even if this group has
+    // no output in the next mip. Only the owner writes a boundary.
+    for (int i=int(lane);i<pairs.x*pairs.y;i+=128) {
+        ivec2 p=ivec2(i%pairs.x,i/pairs.x);
+        bool emitPair=all(lessThan(p,next));
+        ivec2 span=emitPair ? taps : min(ivec2(2),e-2*p);
+        float v=1;
+        for (int y=0;y<span.y;++y)
+            for (int x=0;x<span.x;++x) {
+                ivec2 q=2*p+ivec2(x,y);
+                float d=firstLevel(origin+q);
+                v=min(v,d);
+                if (x<2 && y<2 && all(lessThan(q,ivec2(32)))) storeDepth(0,origin+q,d);
+            }
+        if (emitPair) {
+            tile[p.y*31+p.x]=v;
+            if (all(lessThan(p,ivec2(16)))) storeDepth(1,origin/2+p,v);
+        }
+    }
+    origin/=2;
+    int offset=0, stride=31;
+    for (uint level=2u;level<pc.levels;++level) {
+        barrier();
+        int width=32>>level;
+        taps=min(n,2+(n&ivec2(1)));
+        n=max(n/2,ivec2(1));
+        origin/=2;
+        next=footprint(n,origin,width,pc.levels-level-1);
+        int dst=offset+stride*stride;
+        for(int i=int(lane);i<next.x*next.y;i+=128) {
+            ivec2 p=ivec2(i%next.x,i/next.x);
+            int base=offset+2*(p.y*stride+p.x);
+            float d=1;
+            for(int y=0;y<taps.y;++y)
+                for(int x=0;x<taps.x;++x)
+                    d=min(d,tile[base+y*stride+x]);
+            if (level+1<pc.levels) tile[dst+p.y*(stride/2)+p.x]=d;
+            if(all(lessThan(p,ivec2(width)))) storeDepth(level,origin+p,d);
+        }
+        offset=dst;
+        stride/=2;
+    }
+}

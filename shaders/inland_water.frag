@@ -52,7 +52,4 @@ void main() {
     vec4 prev = frame.previousUnjitteredViewProjection * vec4(world.x,previousHeight,world.z,1);
     outMotionVector = prev.xy/prev.w - curr.xy/curr.w;
 #endif
-#if defined(NANE_SSS_TEMPORAL) || defined(NANE_SSS_OUTPUT)
-    outDepth = gl_FragCoord.z;
-#endif
 }

@@ -451,7 +451,7 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
             });
     };
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
-    mesh_shaders_enabled_ = false;
+    mesh_shaders_enabled_ = task_shaders_ = false;
     if (request_mesh_shaders && has_extension(VK_EXT_MESH_SHADER_EXTENSION_NAME) && supported12.bufferDeviceAddress) {
         VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mesh_features};
         vkGetPhysicalDeviceFeatures2(physical_device_, &query);
@@ -467,6 +467,15 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
             mesh_limits_.maxMeshWorkGroupSize[0] >= 64 && mesh_limits_.maxMeshOutputVertices >= 64 &&
             mesh_limits_.maxMeshOutputPrimitives >= 96 && mesh_limits_.maxMeshOutputComponents >= output_components &&
             mesh_limits_.maxMeshOutputMemorySize >= output_bytes && mesh_limits_.maxMeshPayloadAndOutputMemorySize >= output_bytes;
+        // editor_model.task: padded mat3, translation/scale, local camera, flags and counter.
+        constexpr unsigned task_shared_bytes = 96;
+        task_shaders_ = mesh_shaders_enabled_ && mesh_features.taskShader &&
+            mesh_limits_.maxTaskWorkGroupInvocations >= 32 && mesh_limits_.maxTaskWorkGroupSize[0] >= 32 &&
+            mesh_limits_.maxTaskPayloadSize >= 132 && mesh_limits_.maxTaskSharedMemorySize >= task_shared_bytes &&
+            mesh_limits_.maxTaskPayloadAndSharedMemorySize >= 132 + task_shared_bytes &&
+            mesh_limits_.maxMeshPayloadAndSharedMemorySize >= 132 &&
+            mesh_limits_.maxMeshWorkGroupCount[0] >= 32 && mesh_limits_.maxMeshWorkGroupTotalCount >= 32 &&
+            mesh_limits_.maxMeshPayloadAndOutputMemorySize >= output_bytes + 132;
     }
     if (request_mesh_shaders && !mesh_shaders_enabled_)
         std::cout << "Mesh shading unavailable on this device, using indexed geometry.\n";
@@ -554,6 +563,19 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
                            properties_.limits.maxDrawIndirectCount >= model_lod_count;
     indirect_count_ = multi_draw_indirect_ && supported12.drawIndirectCount;
     features12.drawIndirectCount = indirect_count_;
+    const auto& limits = properties_.limits;
+    indexed_materials_ = indirect_count_ && indirect_first_instance_ && supported12.descriptorIndexing &&
+        supported12.shaderSampledImageArrayNonUniformIndexing &&
+        supported12.descriptorBindingPartiallyBound && limits.maxBoundDescriptorSets >= 4 &&
+        limits.maxDrawIndirectCount >= 384 && limits.maxPerStageResources >= 1408 &&
+        limits.maxPerStageDescriptorSamplers >= 1088 && limits.maxDescriptorSetSamplers >= 1088 &&
+        limits.maxPerStageDescriptorSampledImages >= 1088 && limits.maxDescriptorSetSampledImages >= 1088 &&
+        limits.maxPerStageDescriptorStorageBuffers >= 16 && limits.maxDescriptorSetStorageBuffers >= 16;
+    if (indexed_materials_) {
+        features12.descriptorIndexing = VK_TRUE;
+        features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        features12.descriptorBindingPartiallyBound = VK_TRUE;
+    }
     fill_mode_non_solid_ = supported2.features.fillModeNonSolid == VK_TRUE;
     features2.features.fillModeNonSolid = fill_mode_non_solid_;
     features2.features.multiDrawIndirect = multi_draw_indirect_ ? VK_TRUE : VK_FALSE;
@@ -579,6 +601,7 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
         enabled_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         mesh_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
         mesh_features.meshShader = VK_TRUE;
+        mesh_features.taskShader = task_shaders_;
         features13.pNext = &mesh_features;
         features12.bufferDeviceAddress = VK_TRUE;
         features11.shaderDrawParameters = VK_TRUE;

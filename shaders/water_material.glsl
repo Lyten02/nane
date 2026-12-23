@@ -1,3 +1,6 @@
+#include "pbr_lighting.glsl"
+#include "punctual_lighting.glsl"
+
 layout(set = 0, binding = 3) uniform sampler2D skyTexture;
 layout(set = 0, binding = 4) uniform sampler2DShadow sunAtlas;
 
@@ -68,7 +71,8 @@ vec4 shadeWater(vec3 position, vec3 ray, float distanceToWater, vec3 normal,
 
     vec3 light = normalize(frame.sunDirectionIntensity.xyz);
     float nDotL = max(dot(normal, light), 0.0);
-    vec3 halfVector = normalize(light + view);
+    vec3 halfSum = light + view;
+    vec3 halfVector = halfSum * inversesqrt(max(dot(halfSum, halfSum), 1.0e-8));
     float nDotH = max(dot(normal, halfVector), 0.0);
     float vDotH = max(dot(view, halfVector), 0.0);
     float alpha = roughness * roughness;
@@ -84,6 +88,10 @@ vec4 shadeWater(vec3 position, vec3 ray, float distanceToWater, vec3 normal,
         sun *= cascadedVisibility(sunAtlas, position, normal, light);
     vec3 glint = sun * distribution * visibility * sunFresnel
         / max(4.0 * nDotV, 0.001);
+    // Black albedo isolates the interface reflection. Use the same light
+    // lists, cone falloff and shadow lookups as the opaque surface path.
+    glint += evaluatePunctualLighting(vec3(0.0), vec3(0.0, roughness, 1.0),
+                                     normal, view, position, 0.0204);
     vec3 ambient = lighting.options.x > 0.5
         ? lighting.skyHorizon.rgb * lighting.skyZenith.w : frame.skyAmbient.rgb;
     float opticalDepth = tintDepth.a / max(abs(ray.y), 0.15);

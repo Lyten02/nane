@@ -60,6 +60,10 @@ struct GpuVisibilityFrame {
     GpuBuffer visible, indirect, metadata, groups, uniform, staging, readback;
     GpuBuffer shadow_indirect, shadow_uniform;
     GpuBuffer cluster_nodes, cluster_groups;
+    GpuBuffer batch_vertices, batch_indices, batch_lookup, batch_commands;
+    VkDescriptorSet batch_set = VK_NULL_HANDLE;
+    VkBuffer batch_vb = VK_NULL_HANDLE, batch_ib = VK_NULL_HANDLE;
+    std::uint64_t batch_revision = 0;
     std::array<GpuBuffer, 5> cluster_outputs;
     std::array<VkDescriptorSet, 5> cluster_sets{};
     VkDescriptorSet descriptor = VK_NULL_HANDLE;

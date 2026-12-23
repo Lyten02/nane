@@ -139,6 +139,7 @@ struct alignas(16) LightingUniforms {
     StarSkyUniforms stars{};
     std::array<glm::vec4, gi_cascade_count> gi_grids{}; // Probe origin and cell size, zero until published.
     glm::vec4 snow_flakes{1.F, 1.F, 1.F, 0.F}; // Diameter scale, size spread, turbulence, reserved
+    glm::vec4 cluster_log{}; // log2 depth to slice scale, bias and inverse scale
 };
 static_assert(offsetof(LightingUniforms, snow_motion) == 1872);
 static_assert(offsetof(LightingUniforms, gi_focus) == 1072);
@@ -148,7 +149,7 @@ static_assert(offsetof(LightingUniforms, moon) == 1904);
 static_assert(offsetof(LightingUniforms, stars) == 1968);
 static_assert(offsetof(LightingUniforms, gi_grids) == 2016);
 static_assert(offsetof(LightingUniforms, snow_flakes) == 2096);
-static_assert(gi_cascade_count == 5 && sizeof(LightingUniforms) == 2112);
+static_assert(gi_cascade_count == 5 && sizeof(LightingUniforms) == 2128);
 static_assert(sizeof(GiTriangle) == 48);
 [[nodiscard]] SunState evaluate_sun(double hour, const SolarOrbit& orbit,
                                     const LightingUniforms& weather, glm::vec3 eye) noexcept;

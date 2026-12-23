@@ -69,43 +69,12 @@ bool occludedGrid(vec3 center,vec3 extent) {
     }
     return true;
 }
+#include "hiz_occlusion.glsl"
 bool occludedHiz(Instance instance,vec3 center,vec3 extent) {
     if (instance.row0!=instance.previous0 || instance.row1!=instance.previous1 || instance.row2!=instance.previous2) {
         return false;
     }
-    vec3 paddedExtent=extent+vec3(config.hizParams.w*2.0);
-    vec2 low=vec2(1e30),high=vec2(-1e30);
-    float nearDepth=0.0;
-    for (uint i=0u;i<8u;++i) {
-        vec3 sign=vec3((i&1u)!=0u ? 1.0:-1.0,(i&2u)!=0u ? 1.0:-1.0,(i&4u)!=0u ? 1.0:-1.0);
-        vec4 clip=config.hizViewProjection*vec4(center+paddedExtent*sign,1.0);
-        if (clip.w<=1e-5 || clip.z>=clip.w || clip.z<=0.0 || any(isnan(clip)) || any(isinf(clip))) return false;
-        vec3 ndc=clip.xyz/clip.w;
-        vec2 point=ndc.xy*0.5+0.5;
-        low=min(low,point); high=max(high,point); nearDepth=max(nearDepth,ndc.z);
-    }
-    vec2 uvPad=config.guardError.xy+vec2(config.hizParams.w*0.25);
-    low-=uvPad; high+=uvPad;
-    if (any(lessThan(low,vec2(0.0))) || any(greaterThanEqual(high,vec2(1.0)))) return false;
-    uvec2 mip0Size=max(uvec2(1u),uvec2(config.hizParams.xy));
-    uint maxMip=uint(config.hizParams.z);
-    vec2 span=max((high-low)*vec2(mip0Size),vec2(1e-6));
-    uint mip=uint(clamp(ceil(log2(max(span.x,span.y))),0.0,float(maxMip)));
-    uvec2 mipSize=max(uvec2(1u),mip0Size>>mip);
-    uvec2 first=uvec2(floor(low*vec2(mipSize)));
-    uvec2 last=min(uvec2(floor(high*vec2(mipSize))),mipSize-1u);
-    while (any(greaterThan(last-first,uvec2(1u))) && mip<maxMip) {
-        ++mip;
-        mipSize=max(uvec2(1u),mip0Size>>mip);
-        first=uvec2(floor(low*vec2(mipSize)));
-        last=min(uvec2(floor(high*vec2(mipSize))),mipSize-1u);
-    }
-    for (uint y=first.y;y<=last.y;++y) {
-        for (uint x=first.x;x<=last.x;++x) {
-            if (texelFetch(hizPyramid,ivec2(x,y),int(mip)).r<=nearDepth+1e-5) return false;
-        }
-    }
-    return true;
+    return occludedBounds(center,extent,config.hizViewProjection,config.hizParams,config.guardError.xy);
 }
 #include "visibility_bins_common.glsl"
 

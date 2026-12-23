@@ -98,7 +98,8 @@ public:
     void set_mesh_shader_drawing(bool enabled) noexcept { mesh_drawing_enabled_ = enabled; }
     [[nodiscard]] unsigned snow_grid_triangles() const noexcept { return snow_surface_.grid_triangles(); }
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept {
-        return {mesh_shader_mode_, mesh_draws_, mesh_terrain_draws_, mesh_shader_mode_ != MeshShaderMode::off && mesh_drawing_enabled_};
+        return {mesh_shader_mode_, mesh_draws_, mesh_terrain_draws_, mesh_shader_mode_ != MeshShaderMode::off && mesh_drawing_enabled_,
+                use_tasks_ && mesh_draws_ != 0, static_batches_, static_groups_, hiz_dispatches_};
     }
     [[nodiscard]] ModelVertexFormat model_vertex_format_actual() const noexcept {
         return model_vertex_format_actual_;
@@ -132,6 +133,8 @@ public:
             backend != LocalLightBackend::clustered && backend != LocalLightBackend::automatic)
             return false;
         if (local_light_backend_ != backend) {
+            if (backend == LocalLightBackend::off || local_light_backend_ == LocalLightBackend::off)
+                gi_local_dirty_ = true;
             local_light_backend_ = backend;
             ++local_light_revision_;
             if (local_light_revision_ == 0U) ++local_light_revision_;
@@ -663,9 +666,20 @@ private:
         GpuTexture subsurface_base{};
         GpuTexture subsurface_ping{};
         GpuTexture motion_vectors{};
-        GpuTexture depth{};
+        GpuTexture lens_target{};
+        VkImageLayout lens_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkDescriptorSet lens_set = VK_NULL_HANDLE;
+        bool lens_swapped = false;
+        bool effects_open = false;
+        void swap_lens() noexcept {
+            std::swap(color, lens_target);
+            std::swap(color_layout, lens_layout);
+            std::swap(descriptor_set, lens_set);
+            lens_swapped = !lens_swapped;
+        }
         GpuTexture depth_attachment{};
         GpuTexture smaa_edges{};
+        GpuTexture post_stencil{};
         GpuTexture smaa_weights{};
         GpuTexture fsr_output{};
         GpuTexture motion_tile_max{};
@@ -679,7 +693,6 @@ private:
         VkImageLayout subsurface_base_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageLayout subsurface_ping_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageLayout motion_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageLayout depth_attachment_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageLayout edges_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageLayout weights_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -712,6 +725,10 @@ private:
         std::uint32_t first_index = 0U;
         std::uint32_t index_count = 0U;
         std::uint32_t spot_first = 0U, spot_count = 0U;
+        bool closed_shadow_shell = false;
+        bool default_bindings = false;
+        std::array<unsigned,4> sampled_maps{};
+        unsigned material_record = 0;
         // Rest-pose center and radius for distance LOD, independent of animated culling bounds.
         glm::vec4 lod_sphere{};
         // Positive radius for source parts, negative for the single far shell.
@@ -848,6 +865,10 @@ private:
     void prepare_scene_packet(const glm::mat4 &view_projection, glm::vec3 camera,
                               VkExtent2D extent);
     void create_gpu_visibility();
+    void create_static_batches();
+    void build_static_batches();
+    void prepare_static_batches(VkCommandBuffer command, GpuVisibilityFrame& frame);
+    void compact_static_draws(VkCommandBuffer command, GpuVisibilityFrame& frame);
     void create_cluster_pipelines();
     void build_cluster_scene();
     void upload_cluster_scene(GpuVisibilityFrame& frame);
@@ -898,6 +919,7 @@ private:
     void destroy_anti_aliasing_targets() noexcept;
     void create_display_mapping_resources();
     void destroy_display_mapping_resources() noexcept;
+    void record_bloom_upsample(VkCommandBuffer command, VkExtent2D extent);
     void record_depth_effect(VkCommandBuffer command_buffer, AntiAliasingFrameResources& resources,
         VkExtent2D extent, GraphicsPipeline* pipeline, std::span<const std::byte> constants, bool sample_color,
         std::uint32_t vertices = 3, std::uint32_t instances = 1, bool keep_color_attachment = false,
@@ -1073,12 +1095,21 @@ private:
     bool mesh_drawing_enabled_ = true;
     std::uint32_t mesh_draws_ = 0, mesh_terrain_draws_ = 0;
     MeshShaderMode mesh_shader_mode_ = MeshShaderMode::off;
+    bool use_tasks_ = false;
+    unsigned static_batches_ = 0, static_groups_ = 0, hiz_dispatches_ = 0;
+    [[nodiscard]] VkShaderStageFlags mesh_stages() const noexcept {
+        if (mesh_shader_mode_ == MeshShaderMode::off) return 0;
+        return VK_SHADER_STAGE_MESH_BIT_EXT | (use_tasks_ ? VkShaderStageFlags{VK_SHADER_STAGE_TASK_BIT_EXT} : 0U);
+    }
+    [[nodiscard]] VkPipelineStageFlags2 hiz_readers() const noexcept {
+        return VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | (use_tasks_ ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT : 0ULL);
+    }
     [[nodiscard]] VkPipelineStageFlags2 model_shader_stages() const noexcept {
-        return VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+        return VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | (use_tasks_ ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT : 0ULL) |
                (mesh_shader_mode_ != MeshShaderMode::off ? VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT : 0ULL);
     }
     [[nodiscard]] VkPipelineStageFlags2 instance_shader_stages() const noexcept {
-        return model_shader_stages() | (mesh_shader_mode_ != MeshShaderMode::off ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0ULL);
+        return model_shader_stages() | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     }
     bool has_local_aa_draws_ = false;
     std::uint32_t foliage_card_instances_ = 0;
@@ -1089,6 +1120,7 @@ private:
     bool fog_supported_ = false;
     bool lens_supported_ = false;
     bool bloom_enabled_ = false;
+    bool post_stencil_supported_ = false;
     bool hiz_supported_ = false;
     bool hiz_msaa_min_resolve_ = false;
     LightingStatistics lighting_statistics_{};
@@ -1109,19 +1141,24 @@ private:
     DeviceObject<VkPipeline> voxel_geometry_pipeline_{}, voxel_light_pipeline_{}, voxel_probe_pipeline_{};
     DeviceObject<VkPipeline> local_light_cluster_pipeline_{};
     DeviceObject<VkImageView> voxel_storage_view_{};
+    std::array<DeviceObject<VkImageView>, 2> radiance_mips_{};
+    DeviceObject<VkPipeline> voxel_mip_pipeline_{};
+    VkDescriptorSet voxel_mip_set_ = VK_NULL_HANDLE;
     DeviceObject<VkImageView> spot_fallback_view_{};
-    GraphicsPipeline* tonemap_pipeline_{};
+    GraphicsPipeline* tonemap_pipeline_{}, *detail_tonemap_{};
     GraphicsPipeline* fog_pipeline_{};
     GraphicsPipeline* fog_trace_pipeline_{};
     GraphicsPipeline* fog_resolve_pipeline_{};
     GraphicsPipeline* lens_pipeline_{};
+    VkPipeline bloom_pyramid_pipeline_{};
+    VkPipeline bloom_upsample_pipeline_{};
+    VkPipeline focus_tiles_pipeline_{};
+    GraphicsPipeline* bloom_resolve_pipeline_{};
     DeviceObject<VkPipeline> exposure_histogram_pipeline_{};
     DeviceObject<VkPipeline> exposure_adapt_pipeline_{};
     GraphicsPipeline* subsurface_horizontal_pipeline_{};
     GraphicsPipeline* subsurface_vertical_pipeline_{};
-    GpuBuffer exposure_state_buffer_{};
-    GpuTexture exposure_value_{};
-    VkImageLayout exposure_value_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    unsigned last_exposure_frame_ = max_frames_in_flight;
     GpuTexture grading_lut_32_{};
     GpuTexture grading_lut_64_{};
     bool exposure_reset_pending_ = true;
@@ -1152,8 +1189,7 @@ private:
     std::vector<GpuPunctualLight> local_lights_{};
     std::vector<GpuPunctualLight> local_lights_upload_{};
     std::uint32_t runtime_light_count_ = 0;
-    std::uint64_t gi_local_revision_ = 0;
-    std::uint32_t gi_local_light_count_ = 0;
+    bool gi_local_dirty_ = true;
     bool gi_local_night_ = false;
     std::uint32_t runtime_shadow_count_ = 0;
     float runtime_emission_ = 0.F;
@@ -1327,6 +1363,16 @@ private:
     SkyPanorama sky_panorama_{};
     GpuTexture sky_texture_{};
     GpuTexture shadow_map_{};
+    GpuTexture shadow_peer_{};
+    VkImageLayout peer_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::array<unsigned, max_frames_in_flight> pending_cascades_{};
+    unsigned peer_clean_mask_ = 0;
+    [[nodiscard]] const GpuTexture& shadow_for(std::size_t index) const noexcept {
+        return index && shadow_peer_ ? shadow_peer_ : shadow_map_;
+    }
+    [[nodiscard]] VkImageLayout& live_shadow_layout() noexcept {
+        return frame_index_ && shadow_peer_ ? peer_shadow_layout_ : shadow_layout_;
+    }
     // A fixed grid of six adjacent faces per point emitter. The depth atlas
     // persists between frames. Only tiles with moving casters are refreshed.
     static constexpr unsigned point_shadow_grid = 24;
@@ -1360,7 +1406,6 @@ private:
     bool enable_skin_ranges_ = true;
     bool enable_spom_visibility_ = true;
     static constexpr auto spom_visibility_format = VK_FORMAT_R32G32B32A32_UINT;
-    GpuTexture spom_visibility_{};
     GraphicsPipeline* spom_visibility_depth_ = nullptr;
     void prepare_spom_visibility(FrameContext& frame);
     void allocate_static_shadows(std::uint32_t resolution);
@@ -1508,6 +1553,25 @@ private:
     std::vector<ClusterLodNode> cluster_nodes_;
     // First node, first source, output command offset, maximum emitted commands.
     std::vector<glm::uvec4> cluster_groups_;
+    // Scene revisions build this immutable draw plan. A batch covers a
+    // contiguous run in the sorted opaque list with identical raster state.
+    static constexpr unsigned batch_capacity = 256, max_batches = 128;
+    struct StaticLookup {
+        std::array<glm::uvec4, batch_capacity> entries{};
+        std::array<glm::uvec4, max_batches> batches{};
+    };
+    struct StaticAsset { unsigned index; VkDeviceSize vertices, indices; };
+    StaticLookup batch_lookup_{};
+    std::vector<StaticAsset> batch_assets_{};
+    std::vector<unsigned> draw_batches_{};
+    std::vector<unsigned> batch_materials_{};
+    VkDeviceSize batch_vertex_bytes_ = 0, batch_index_bytes_ = 0;
+    unsigned batch_count_ = 0, batch_entries_ = 0;
+    DeviceObject<VkDescriptorSetLayout> batch_layout_{};
+    DeviceObject<VkDescriptorPool> batch_pool_{};
+    DeviceObject<VkPipelineLayout> batch_compute_layout_{};
+    DeviceObject<VkPipeline> batch_compute_{};
+    unsigned cluster_lanes_ = 1;
     std::uint32_t cluster_stride_words_ = 0, cluster_group_count_ = 0;
     std::vector<VisibilitySource> visibility_sources_;
     std::vector<VisibilityGroup> visibility_groups_;
@@ -1526,7 +1590,16 @@ private:
     DeviceObject<VkPipeline> shadow_init_pipeline_;
     DeviceObject<VkPipeline> shadow_visibility_pipeline_;
     static constexpr std::size_t max_hiz_mips = 16U;
+    // Read the latest completed command stream's pyramid and build into
+    // its peer. Stationary frames retain the last producer across both slots.
     GpuTexture hiz_pyramid_{};
+    GpuTexture hiz_next_{};
+    VkImageLayout hiz_next_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::array<DeviceObject<VkImageView>, max_hiz_mips> hiz_next_views_{};
+    std::array<VkDescriptorSet, max_frames_in_flight> hiz_next_first_{};
+    std::array<VkDescriptorSet, max_hiz_mips> hiz_next_sets_{};
+    std::array<VkImageView, max_frames_in_flight> hiz_bound_{};
+    unsigned hiz_batch_ = 1;
     GpuTexture hiz_fallback_{};
     VkImageLayout hiz_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageLayout hiz_fallback_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1535,7 +1608,7 @@ private:
     DeviceObject<VkDescriptorSetLayout> hiz_downsample_layout_;
     DeviceObject<VkPipelineLayout> hiz_downsample_pipeline_layout_;
     DeviceObject<VkDescriptorPool> hiz_downsample_pool_;
-    DeviceObject<VkPipeline> hiz_downsample_pipeline_;
+    DeviceObject<VkPipeline> hiz_downsample_pipeline_, hiz_front_pipeline_;
     std::array<VkDescriptorSet, max_frames_in_flight> hiz_first_pass_sets_{};
     std::array<VkDescriptorSet, max_hiz_mips> hiz_mip_sets_{};
     bool hiz_valid_ = false;
@@ -1580,6 +1653,10 @@ private:
         float impostor_scale;
     };
     std::vector<PointCaster> point_casters_{};
+    std::vector<std::uint32_t> moving_point_draws_{};
+    std::size_t rigid_point_count_ = 0;
+    bool point_partition_valid_ = false;
+    std::uint64_t caster_revision_ = 0;
     std::vector<std::uint32_t> point_candidates_{};
     std::vector<std::uint32_t> shadow_model_draw_order_{};
     std::vector<std::uint32_t> opaque_model_draw_order_{};

@@ -1,4 +1,7 @@
 #version 450
+#ifdef NANE_QUAD
+#extension GL_KHR_shader_subgroup_quad : require
+#endif
 #extension GL_GOOGLE_include_directive:require
 #include "display_mapping.glsl"
 layout(location=0) in vec2 inUv;
@@ -13,6 +16,12 @@ vec3 displayColor(vec3 color) {
 // Exchange display-linear energy across detail edges. Applying the tone curve
 // after this exchange spreads an HDR sky highlight into a dark leaf.
 vec3 resolveDetail(vec4 center, vec3 mappedCenter) {
+#ifdef NANE_QUAD
+    // All invocations participate before any edge or contrast test diverges.
+    vec3 across = subgroupQuadSwapHorizontal(mappedCenter);
+    vec3 down = subgroupQuadSwapVertical(mappedCenter);
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+#endif
     const vec2 stepUv = postProcess.inverseResolution;
     if (center.a >= 0.0) {
         const vec4 a = textureGather(sceneColor, inUv - 0.5 * stepUv, 3);
@@ -28,8 +37,15 @@ vec3 resolveDetail(vec4 center, vec3 mappedCenter) {
         if (min(center.a, neighbor.a) < 0.0) {
             const float ny = dot(neighbor.rgb, luma);
             const float contrast = abs(y - ny) / max(max(y, ny), 0.015);
-            if (contrast > 0.08)
-                color += (displayColor(neighbor.rgb) - mappedCenter) * (0.155 * smoothstep(0.08, 0.45, contrast));
+            if (contrast > 0.08) {
+#ifdef NANE_QUAD
+                bool pair = ((pixel[i >> 1] ^ i) & 1) != 0;
+                vec3 mapped = pair ? (i < 2 ? across : down) : displayColor(neighbor.rgb);
+#else
+                vec3 mapped = displayColor(neighbor.rgb);
+#endif
+                color += (mapped - mappedCenter) * (0.155 * smoothstep(0.08, 0.45, contrast));
+            }
         }
     }
     return color;

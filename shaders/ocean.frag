@@ -240,7 +240,4 @@ void main()
     vec4 previousClip = frame.previousUnjitteredViewProjection * vec4(position.x,level+previousHeight,position.z,1.0);
     outMotionVector = previousClip.xy / previousClip.w - currentClip.xy / currentClip.w;
 #endif
-#if defined(NANE_SSS_TEMPORAL) || defined(NANE_SSS_OUTPUT)
-    outDepth = depth;
-#endif
 }

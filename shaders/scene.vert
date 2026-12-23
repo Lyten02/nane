@@ -46,7 +46,6 @@ layout(location = 1) in vec3 inNormal;
 layout(location = 0) out vec3 outWorldNormal;
 layout(location = 1) out vec4 outBaseColor;
 layout(location = 2) flat out uint outInstanceIndex;
-layout(location = 3) out vec4 outShadowPosition;
 layout(location = 4) out vec3 outWorldPosition;
 layout(location = 5) out vec4 outMaterialParameters;
 
@@ -85,8 +84,6 @@ void main()
         rotateByQuaternion(inNormal / instance.scale.xyz, rotation));
     outBaseColor = instance.baseColor;
     outInstanceIndex = gl_InstanceIndex;
-    outShadowPosition =
-        frame.lightViewProjection * vec4(worldPosition, 1.0);
     outWorldPosition = worldPosition;
     outMaterialParameters = instance.materialParameters;
     outDielectricF0 = materialDielectricF0(instance.indexOfRefraction);

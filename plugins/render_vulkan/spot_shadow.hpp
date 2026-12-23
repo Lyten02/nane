@@ -13,6 +13,7 @@ struct SpotShadowFrame {
     static constexpr unsigned max_parts = SpotShadowSet::max_parts, max_triangles = SpotShadowSet::max_triangles;
     SpotShadowSet spots;
     SpotDepthCache depth_cache;
+    std::array<std::uint64_t, 4> versions{};
     bool recorded = false;
     GpuTexture depth;
     unsigned allocated_layers = 0;
@@ -34,7 +35,8 @@ struct SpotShadowPipeline {
         unsigned first, count;
         Bounds bounds;
         std::int32_t offset;
-        std::array<glm::vec4, 3> rows;
+        unsigned source;
+        bool closed;
     };
     std::array<RasterDraw, SpotShadowFrame::max_parts> raster_draws{};
     std::array<SpotDepthCache::Caster, SpotShadowFrame::max_parts> casters{};

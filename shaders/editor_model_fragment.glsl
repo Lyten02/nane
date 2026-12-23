@@ -36,31 +36,30 @@ layout(early_fragment_tests) in;
 
 layout(constant_id = 8) const bool useAlphaToCoverage = false;
 
-#ifdef NANE_MESH_FRAGMENT
 #include "model_instance_data.glsl"
+#ifdef NANE_MESH_FRAGMENT
 #include "model_mesh_surface.glsl"
 vec4 inBaseColor;
 #else
 // Locations 0..5 (non-temporal) and 0..7 (temporal) intentionally match
 // scene.frag / scene_aa.frag's vertex interface.
 layout(location = 0) in vec3 inWorldNormal;
-layout(location = 1) in vec4 inBaseColor;
-layout(location = 2) flat in uint inInstanceIndex;
-layout(location = 3) in vec4 inShadowPosition;
+layout(location = 1) in vec4 vertexColor;
+vec4 inBaseColor;
+layout(location = 2) flat in uint vertexInstance;
+#define inWorldTangent tangentSign.xyz
 #ifdef NANE_SSS_TEMPORAL
 layout(location = 4) in vec4 inCurrentClip;
 layout(location = 5) in vec4 inPreviousClip;
 layout(location = 6) in vec3 inWorldPosition;
-layout(location = 7) in vec4 inMaterialParameters;
+layout(location = 7) in vec4 vertexMaterial;
 layout(location = 8) in vec2 inUv;
-layout(location = 9) in vec3 inWorldTangent;
-layout(location = 10) in vec3 inWorldBitangent;
+layout(location = 9) in vec4 tangentSign;
 #else
 layout(location = 4) in vec3 inWorldPosition;
-layout(location = 5) in vec4 inMaterialParameters;
+layout(location = 5) in vec4 vertexMaterial;
 layout(location = 6) in vec2 inUv;
-layout(location = 7) in vec3 inWorldTangent;
-layout(location = 8) in vec3 inWorldBitangent;
+layout(location = 7) in vec4 tangentSign;
 #endif
 
 layout(location = 11) flat in float inDielectricF0;
@@ -70,7 +69,21 @@ layout(location = 14) flat in uint inSubsurfaceProfile;
 layout(location = 15) flat in float inSubsurfaceStrength;
 #endif
 
+#ifdef NANE_STATIC_BATCH
+layout(location=3) flat in uint materialSlot;
+#endif
+#if defined(NANE_STATIC_BATCH) && !defined(NANE_SHARED_MAPS)
+layout(set=3,binding=0) uniform sampler2D baseMaps[256];
+layout(set=3,binding=1) uniform sampler2D normalMaps[256];
+layout(set=3,binding=2) uniform sampler2D surfaceMaps[256];
+layout(set=3,binding=4) uniform sampler2D emissionMaps[256];
+#define materialBaseColorTexture baseMaps[nonuniformEXT(materialSlot & 255u)]
+#define materialNormalTexture normalMaps[nonuniformEXT(materialSlot & 255u)]
+#define materialMetallicRoughnessTexture surfaceMaps[nonuniformEXT(materialSlot & 255u)]
+#define materialEmissiveTexture emissionMaps[nonuniformEXT(materialSlot & 255u)]
+#else
 layout(set = 1, binding = 0) uniform sampler2D materialBaseColorTexture;
+#endif
 #ifdef NANE_SPOM
 #ifdef NANE_SPOM_RESOLVE
 // Same invariant shell as the reverse-Z visibility pass. Covered fragments
@@ -89,10 +102,25 @@ layout(location = 17) in vec4 inPreviousLayerClip;
 
 // Base color uses an sRGB image view so Vulkan performs the transfer-function
 // decode. Normal maps use linear views, including signed BC5.
+#if !defined(NANE_STATIC_BATCH) || defined(NANE_SHARED_MAPS)
 layout(set = 1, binding = 1) uniform sampler2D materialNormalTexture;
 // Linear glTF data: G roughness, B metallic; white preserves scalar factors.
 layout(set = 1, binding = 2) uniform sampler2D materialMetallicRoughnessTexture;
 layout(set = 1, binding = 4) uniform sampler2D materialEmissiveTexture;
+#endif
+#ifdef NANE_STATIC_BATCH
+struct BatchMaterial {
+    vec3 emissiveFactor;
+    float normalXYEncoding;
+    float runtimeEmission;
+};
+layout(set=3,binding=5,std430) readonly buffer MaterialRecords { vec4 records[]; };
+BatchMaterial batchMaterial() {
+    uint base = materialSlot >> 8u;
+    return BatchMaterial(records[base].rgb,records[base].w,records[base+5u].x);
+}
+#define materialEmission batchMaterial()
+#else
 layout(set = 1, binding = 5, std140) uniform MaterialEmission
 {
     vec3 emissiveFactor;
@@ -102,6 +130,7 @@ layout(set = 1, binding = 5, std140) uniform MaterialEmission
     float surfaceLayer;
 #endif
 } materialEmission;
+#endif
 
 vec3 safeNormalize(vec3 value, vec3 fallback)
 {
@@ -138,7 +167,11 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
     }
     const vec3 unorientedBitangent = cross(geometricNormal, tangent);
     const vec3 bitangent =
+#ifdef NANE_MESH_FRAGMENT
         dot(unorientedBitangent, inWorldBitangent) < 0.0
+#else
+        tangentSign.w < 0.0
+#endif
         ? -unorientedBitangent
         : unorientedBitangent;
     const vec3 sampleValue = textureGrad(materialNormalTexture, materialSampleUv, uvDx, uvDy).xyz;
@@ -181,6 +214,25 @@ void main()
     const vec4 inMaterialParameters = shellDepth ? material : vec4(material.x, meshAux.yzw);
     inBaseColor = vec4(color.rgb, shellDepth ? color.a : meshAux.x);
     const uint inInstanceIndex = uint(material.w);
+#else
+    vec4 inMaterialParameters = vertexMaterial;
+    inBaseColor = vertexColor;
+    uint inInstanceIndex = vertexInstance;
+    const vec3 inWorldBitangent = vertexMaterial.xyz;
+    vec4 inShadowPosition = vec4(vertexColor.rgb,vertexMaterial.w);
+#ifndef NANE_SPOM
+    if (opaqueSkinClass == 0u && (pushConstants.padding & 16384u) != 0u) {
+        inMaterialParameters = instances[vertexInstance].materialParameters;
+        inBaseColor = instances[vertexInstance].baseColor;
+        inInstanceIndex = uint(inMaterialParameters.w);
+    }
+#ifdef NANE_FIBER_DETAIL
+    if (inMaterialModel == 4u && tangentSign.w > 1.5) {
+        inShadowPosition = vertexMaterial;
+        inMaterialParameters = vec4(1,.94,1,tangentSign.w);
+    }
+#endif
+#endif
 #endif
 #ifdef NANE_COVERAGE_CLASS
     // Match VulkanRenderer::OpaqueSurface. The covered variants specialize
@@ -229,8 +281,8 @@ void main()
     // holds the detail tile. Binding 5 holds U repeats, fade start/end and V repeats.
     const uint landscapeDetailBit = 128u;
     if (opaqueSkinClass == 0u && (pushConstants.padding & landscapeDetailBit) != 0u) {
-        vec2 dx = dFdx(inUv);
-        vec2 dy = dFdy(inUv);
+        vec2 dx = dFdx(inUv) * frame.materialGradientScale.x;
+        vec2 dy = dFdy(inUv) * frame.materialGradientScale.y;
 #ifndef NANE_OPAQUE_EARLY_Z
         if (!lodKeep(inLodToken, uvec2(gl_FragCoord.xy))) discard;
 #endif
@@ -359,6 +411,23 @@ void main()
         + dFdy(inPreviousClip) * hit.pixelOffset.y - inPreviousLayerClip * hit.depth;
 #endif
 #endif
+    // Reconstruct material detail at display resolution. Keep visibility,
+    // relief tracing and masked atlas coverage at the raster footprint so
+    // the equal-depth pass and shadow cutouts still agree.
+    // Alpha cards skip UV wrap correction, so the raster derivatives
+    // are exactly rawUvDx/Dy. Consume them before normal mapping.
+    vec4 sampledBaseColor;
+    {
+        const bool adjust = model != 4u && !litImpostor &&
+            any(notEqual(frame.materialGradientScale, vec2(1)));
+        if (adjust) {
+            uvDx *= frame.materialGradientScale.x;
+            uvDy *= frame.materialGradientScale.y;
+        }
+        sampledBaseColor = textureGrad(materialBaseColorTexture, materialSampleUv, uvDx, uvDy);
+        if (adjust && (pushConstants.padding & (kMaterialAlphaMaskBit | kFoliageCardBit)) != 0u)
+            sampledBaseColor.a = textureGrad(materialBaseColorTexture, materialSampleUv, rawUvDx, rawUvDy).a;
+    }
     float subsurfaceStrength = inSubsurfaceStrength;
     vec3 surfaceNormal = geomNormal;
     float normVar = 0.0;
@@ -393,8 +462,6 @@ void main()
         }
     }
 
-    const vec4 sampledBaseColor =
-        textureGrad(materialBaseColorTexture, materialSampleUv, uvDx, uvDy);
 #ifdef NANE_SPOM
     if (!hit.visible) discard;
 #endif
@@ -623,9 +690,6 @@ void main()
 #endif
 #else
     writeNonTemporalSurfaceOutputs();
-#endif
-#if defined(NANE_SPOM) && (defined(NANE_SSS_TEMPORAL) || defined(NANE_SSS_OUTPUT))
-    outDepth = gl_FragDepth;
 #endif
 }
 
