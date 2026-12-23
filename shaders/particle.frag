@@ -49,7 +49,10 @@ void main() {
         vec3 eyePoint = (lighting.cameraView * vec4(worldCenter,1)).xyz;
         vec3 light = mat3(lighting.cameraView) * lighting.sunDirectionIntensity.xyz;
         float forward = max(dot(eyePoint,light) / max(length(eyePoint),.001),0.0);
-        float visibility = -eyePoint.z < lighting.shadowSplits.w ? sunlightInMedium(worldCenter,-eyePoint.z) : 1.0;
+        float deckVis = cloudDeckBlocksReceiver(worldCenter.y, lighting.sunDirectionIntensity.xyz)
+            ? (1.0 - lighting.cloudWindShadow.z) : 1.0;
+        float visibility = (deckVis > 0.0 && -eyePoint.z < lighting.shadowSplits.w)
+            ? sunlightInMedium(worldCenter,-eyePoint.z) * deckVis : deckVis;
         if(fx.projection.w>1.5) {
             vec3 sky=dynamicSkyHemisphereAmbient(vec3(0,1,0));
             vec3 direct=lighting.sunColor.rgb*max(0.,lighting.sunDirectionIntensity.w)*visibility;

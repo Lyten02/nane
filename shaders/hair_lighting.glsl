@@ -198,14 +198,21 @@ PbrLightingComponents evaluateHairSurfaceComponents(
     float sunVis = 1.0;
     if (frame.sunDirectionIntensity.w > 0.0)
     {
-        sunVis = sunVisibilityAt(worldPosition, cylinderNormal, lightDirection);
-        const vec3 sunRadiance = frame.sunColorSkyYaw.rgb * frame.sunDirectionIntensity.w
-            * cloudSunVisibility(worldPosition, lightDirection);
-        const PbrLightingComponents sunHair = evaluateHairDirectLight(
-            clampedBaseColor, roughness, ao, fiberTangent, cylinderNormal,
-            viewDirection, lightDirection, sunRadiance, sunVis, tanVar, shaftId);
-        total.diffuse += sunHair.diffuse;
-        total.specular += sunHair.specular;
+        const float cloudVis = cloudSunVisibility(worldPosition, lightDirection);
+        if (cloudVis > 0.0)
+        {
+            sunVis = sunVisibilityAt(worldPosition, cylinderNormal, lightDirection);
+            const vec3 sunRadiance = frame.sunColorSkyYaw.rgb * (frame.sunDirectionIntensity.w * cloudVis);
+            const PbrLightingComponents sunHair = evaluateHairDirectLight(
+                clampedBaseColor, roughness, ao, fiberTangent, cylinderNormal,
+                viewDirection, lightDirection, sunRadiance, sunVis, tanVar, shaftId);
+            total.diffuse += sunHair.diffuse;
+            total.specular += sunHair.specular;
+        }
+        else
+        {
+            sunVis = 0.0;
+        }
     }
 
     // Punctual lights (clustered or looped)

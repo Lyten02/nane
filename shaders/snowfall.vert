@@ -37,8 +37,11 @@ vec3 incident(vec3 p, vec3 ray, vec4 clip, float day, float facet) {
     vec3 light = dynamicSkyHemisphereAmbient(vec3(0,1,0));
     if (lighting.sunDirectionIntensity.w > 0.) {
         vec3 sun = lighting.sunDirectionIntensity.xyz;
-        float visible = lighting.options.y > .5 ? cascadedVisibility(sunAtlas,p,sun,sun) : 1.;
-        light += lighting.sunColor.rgb * (lighting.sunDirectionIntensity.w*visible*(.23+.13*phaseHG(dot(ray,sun))));
+        float deckVis = cloudDeckBlocksReceiver(p.y, sun) ? (1.0 - lighting.cloudWindShadow.z) : 1.0;
+        if (deckVis > 0.0) {
+            float visible = lighting.options.y > .5 ? cascadedVisibility(sunAtlas,p,sun,sun) : 1.;
+            light += lighting.sunColor.rgb * (lighting.sunDirectionIntensity.w*visible*deckVis*(.23+.13*phaseHG(dot(ray,sun))));
+        }
     }
     // Airborne crystals also scatter light from the horizon. Distribute
     // projected facet areas per flake so some read against bright haze and

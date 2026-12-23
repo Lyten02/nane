@@ -154,6 +154,11 @@ static_assert(sizeof(GiTriangle) == 48);
 [[nodiscard]] SunState evaluate_sun(double hour, const SolarOrbit& orbit,
                                     const LightingUniforms& weather, glm::vec3 eye) noexcept;
 [[nodiscard]] glm::vec3 fog_illumination(const LightingUniforms& lighting) noexcept;
+// True when the continuous overcast cloud deck analytically extinguishes
+// direct sunlight/moonlight (optical depth > 6.22 -> transmittance == 0)
+// for every receiver in [min_y, max_y].
+[[nodiscard]] bool cloud_deck_blocks_range(const LightingUniforms& lighting,
+                                           float min_y, float max_y) noexcept;
 struct LightingStatistics {
     std::uint64_t shadow_passes = 0, shadow_tiles = 0;
     std::uint32_t last_shadow_mask = 0;

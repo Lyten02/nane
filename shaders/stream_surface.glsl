@@ -37,7 +37,8 @@ vec4 flowingStream(vec3 p, vec3 surface, vec3 along, vec2 channelUv) {
     vec3 view=normalize(frame.cameraPosition.xyz-p), sun=normalize(frame.sunDirectionIntensity.xyz);
     float facing=clamp(dot(n,view),0.0,1.0);
     float fresnel=.024+.95*pow(1.0-facing,5.0);
-    float direct=sunVisibilityAt(p,n,sun);
+    float cloudVis=frame.sunDirectionIntensity.w>0.0 ? cloudSunVisibility(p,sun) : 0.0;
+    float direct=cloudVis>0.0 ? sunVisibilityAt(p,n,sun)*cloudVis : 0.0;
     vec3 env=sampleEnvironment(n,view,.20+rough*.26);
     vec3 light=frame.sunColorSkyYaw.rgb*frame.sunDirectionIntensity.w*direct;
     bool localBanks = (pushConstants.padding & 2048u) != 0u;

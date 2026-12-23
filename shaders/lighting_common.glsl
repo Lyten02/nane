@@ -59,6 +59,17 @@ layout(set=LIGHTING_SET,binding=LIGHTING_BINDING,std140) uniform Lighting {
 #endif
     layout(offset=2112) vec4 clusterLog;
 } lighting;
+// Analytic lower bound of the continuous overcast deck in cloud_density.glsl:
+// baseH in [0.30, 0.90], triangular area 2 * 0.30 * 1.50 * 0.5 = 0.45 -> 0.45 * 12 = 5.4.
+bool cloudDeckBlocksReceiver(float receiverY, vec3 sun) {
+    if (lighting.cloudWindShadow.w <= 0.5 || lighting.cloudLayer.z <= 0.92 ||
+        lighting.cloudGradient.w > 0.0 || sun.y <= 0.0) return false;
+    float deckBottom = lighting.cloudLayer.x + 0.30 * lighting.cloudLayer.y;
+    float deckTop = lighting.cloudLayer.x + 0.90 * lighting.cloudLayer.y;
+    if (receiverY > deckBottom || receiverY + 150000.0 * sun.y < deckTop) return false;
+    float deckWeight = smoothstep(0.92, 1.0, lighting.cloudLayer.z);
+    return (5.4 * lighting.cloudLayer.w * deckWeight) > 6.22 * sun.y;
+}
 vec3 dynamicSkyBackground(vec3 direction) {
     float elevation=sqrt(clamp(direction.y,0.0,1.0));
     vec3 color=mix(lighting.skyHorizon.rgb,lighting.skyZenith.rgb,elevation);

@@ -240,6 +240,22 @@ glm::vec3 fog_illumination(const LightingUniforms& lighting) noexcept {
                       key * (0.55F * lighting.sun_direction_intensity.w), 0.0F, 1.0F);
 }
 
+bool cloud_deck_blocks_range(const LightingUniforms& lighting, float min_y, float max_y) noexcept {
+    const float sun_y = lighting.sun_direction_intensity.y;
+    if (lighting.cloud_wind_shadow.w <= 0.5F || lighting.cloud_layer.z <= 0.92F ||
+        lighting.cloud_gradient.w > 0.0F || sun_y <= 0.0F || min_y > max_y) {
+        return false;
+    }
+    const float deck_bottom = lighting.cloud_layer.x + 0.30F * lighting.cloud_layer.y;
+    const float deck_top = lighting.cloud_layer.x + 0.90F * lighting.cloud_layer.y;
+    if (max_y > deck_bottom || min_y + 150000.0F * sun_y < deck_top) {
+        return false;
+    }
+    const float deck_weight = glm::smoothstep(0.92F, 1.0F, lighting.cloud_layer.z);
+    // cloudDeckIntegral area = 2 * 0.30 * 1.50 * 0.5 = 0.45; extinction factor = 12 * 0.45 = 5.4.
+    return (5.4F * lighting.cloud_layer.w * deck_weight) > 6.22F * sun_y;
+}
+
 void DirtyVoxelBricks::reset(glm::vec3 origin, float cell) noexcept {
     origin_ = origin;
     cell_ = cell;

@@ -270,6 +270,7 @@ layout(set=LIGHTING_SET,binding=CLOUD_SHADOW_BINDING) uniform sampler2D cloudSha
 float cloudSunVisibility(vec3 origin, vec3 sun) {
     if (lighting.cloudLayer.z <= 0.0 || sun.y <= 0.0 || lighting.cloudWindShadow.z <= 0.0 ||
         origin.y >= lighting.cloudVariation.w) return 1.0;
+    if (cloudDeckBlocksReceiver(origin.y, sun)) return 1.0 - lighting.cloudWindShadow.z;
     float planeY = lighting.cloudCache.w;
     float height = (origin.y - planeY) / cloudShadowHeightStep();
     bool below = origin.y <= lighting.cloudVariation.z;

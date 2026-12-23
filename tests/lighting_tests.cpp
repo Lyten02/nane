@@ -1239,5 +1239,40 @@ int main(int argc, char** argv) {
         snow.configure({.size={-1.F,1.F}},true);
         expect(snow.height({0,0})==rest,"invalid bed preserves authored surface");
     }
+    {
+        LightingUniforms overcast{};
+        overcast.cloud_layer = {3930.0F, 1100.0F, 1.0F, 4.0F};
+        overcast.cloud_wind_shadow = {0.0F, 0.0F, 1.0F, 1.0F};
+        overcast.cloud_gradient = {0.0F, 0.0F, 0.0F, 0.0F};
+        overcast.sun_direction_intensity = {0.0F, 0.35F, 0.9367F, 0.045F};
+        expect(cloud_deck_blocks_range(overcast, -200.0F, 200.0F),
+               "opaque continuous overcast blocks direct light below the deck");
+        // Independence from variation_chance / variation margin.
+        overcast.cloud_variation = {0.75F, 0.5F, 3380.0F, 5580.0F};
+        expect(cloud_deck_blocks_range(overcast, -200.0F, 200.0F),
+               "overcast deck lower bound is independent of variation margin");
+        overcast.cloud_variation = {};
+        auto case_u = overcast;
+        case_u.cloud_wind_shadow.w = 0.0F;
+        expect(!cloud_deck_blocks_range(case_u, -200.0F, 200.0F), "disabled clouds never block");
+        case_u = overcast;
+        case_u.cloud_layer.z = 0.92F;
+        expect(!cloud_deck_blocks_range(case_u, -200.0F, 200.0F), "coverage <= 0.92 never blocks");
+        case_u = overcast;
+        case_u.cloud_gradient.w = 0.5F;
+        expect(!cloud_deck_blocks_range(case_u, -200.0F, 200.0F), "cloud front gradient disables early-out");
+        case_u = overcast;
+        case_u.cloud_layer.w = 0.3F; // 5.4 * 0.3 = 1.62 <= 6.22 * 0.35 = 2.177
+        expect(!cloud_deck_blocks_range(case_u, -200.0F, 200.0F), "thin overcast still transmits direct light");
+        case_u = overcast;
+        case_u.sun_direction_intensity.y = 0.0F;
+        expect(!cloud_deck_blocks_range(case_u, -200.0F, 200.0F), "sun/moon at horizon does not trigger block");
+        case_u = overcast;
+        expect(!cloud_deck_blocks_range(case_u, -200.0F, 4300.0F), "receiver inside or above deck bottom not blocked");
+        case_u = overcast;
+        case_u.sun_direction_intensity.y = 0.02F; // -200 + 150000*0.02 = 2800 < deck_top (4920)
+        expect(!cloud_deck_blocks_range(case_u, -200.0F, 200.0F), "grazing ray below deck top not blocked");
+        expect(!cloud_deck_blocks_range(overcast, 300.0F, 100.0F), "inverted range rejected");
+    }
     std::puts("Lighting invariants passed");
 }

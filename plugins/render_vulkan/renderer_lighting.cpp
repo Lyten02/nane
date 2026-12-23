@@ -1032,6 +1032,11 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         local_light_cluster_x, local_light_cluster_y, local_light_cluster_z,
         local_light_cluster_capacity);
     if (!lighting_settings_.dynamic) {
+        if (directional_shadows_occluded_by_clouds_) {
+            directional_shadows_occluded_by_clouds_ = false;
+            shadow_dirty_ = true;
+            static_shadow_valid_ = static_shadow_seen_ = static_shadow_clean_live_mask_ = 0;
+        }
         voxel_light_due_ = false;
         voxel_job_finishes_ = false;
         const glm::vec3 sun = glm::normalize(glm::vec3(sun_direction_x, sun_direction_y, sun_direction_z));
@@ -1082,6 +1087,16 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         // Reuse the directional path for clouds, water, surfaces and GI at night.
         u.sun_direction_intensity = glm::vec4(glm::vec3(u.moon.direction_radius), 0.045F * moonlight);
         u.sun_color = glm::vec4(glm::vec3(u.moon.radiance_sun_height), 1.0F);
+    }
+    const bool was_occluded = directional_shadows_occluded_by_clouds_;
+    const float shadow_reach = u.shadow_splits.w;
+    directional_shadows_occluded_by_clouds_ =
+        u.sun_direction_intensity.w > 0.0F &&
+        u.cloud_wind_shadow.z >= 1.0F &&
+        cloud_deck_blocks_range(u, eye.y - shadow_reach, eye.y + shadow_reach);
+    if (was_occluded && !directional_shadows_occluded_by_clouds_) {
+        shadow_dirty_ = true;
+        static_shadow_valid_ = static_shadow_seen_ = static_shadow_clean_live_mask_ = 0;
     }
     const double shadow_hour = std::floor(lighting_settings_.hour * 3600.0) / 3600.0;
     const float shadow_phase = moonlight > 0 ? weather_.moon().phase : -1.0F;
@@ -1274,7 +1289,16 @@ void VulkanRenderer::prepare_voxel_cascades(FrameContext &frame, glm::vec3 camer
     const auto travel = glm::vec2(gi_last_cloud_wind_ - u.cloud_wind_shadow);
     const float threshold = u.cloud_cache.z / cloud_shadow_size *
         glm::mix(0.25F, 0.03125F, glm::clamp(u.cloud_wind_shadow.z, 0.F, 1.F));
-    const bool advected = u.cloud_wind_shadow.z > 0 && u.cloud_wind_shadow.w > 0 &&
+    float gi_min_y = std::numeric_limits<float>::infinity();
+    float gi_max_y = -std::numeric_limits<float>::infinity();
+    for (unsigned i = 0; i < levels; ++i) {
+        const auto &grid = voxel_cascades_[i].grid;
+        if (grid.w <= 0.0F) continue;
+        gi_min_y = std::min(gi_min_y, grid.y - 16.0F * grid.w);
+        gi_max_y = std::max(gi_max_y, grid.y + static_cast<float>(gi_radiance_resolution - 16U) * grid.w);
+    }
+    const bool gi_cloud_black = gi_min_y <= gi_max_y && cloud_deck_blocks_range(u, gi_min_y, gi_max_y);
+    const bool advected = !gi_cloud_black && u.cloud_wind_shadow.z > 0 && u.cloud_wind_shadow.w > 0 &&
         u.sun_direction_intensity.y > 0 && glm::dot(travel, travel) > threshold * threshold;
     const bool clouds_changed = gi_last_cloud_layer_ != u.cloud_layer ||
         (u.cloud_layer.z > 0.0F && (advected || gi_last_cloud_wind_.z != u.cloud_wind_shadow.z ||
@@ -1387,8 +1411,7 @@ void VulkanRenderer::record_cloud_cache(VkCommandBuffer command, FrameContext& f
         // exceeds the shader's 6.22 cutoff, hence every cached channel is zero
         // regardless of solar motion. Re-bake immediately on leaving this case.
         const float step = std::clamp(.025F * u.cloud_layer.y, 12.F, 160.F);
-        const bool black = u.cloud_storm.w > 0.F && u.cloud_cache.w + step < u.cloud_variation.z &&
-                           sun.y * 150000.F > u.cloud_layer.y + 1.F;
+        const bool black = cloud_deck_blocks_range(u, u.cloud_cache.w - step, u.cloud_cache.w + step);
         shadow_dirty = !cloud_shadow_valid_ || density_dirty || black != (baked_shadow_sun_.z > 0.F) ||
             (!black && (layer != baked_shadow_layer_ ||
              glm::length(slope - glm::vec2(baked_shadow_sun_)) * height > 0.25F * u.cloud_cache.z / cloud_shadow_size));

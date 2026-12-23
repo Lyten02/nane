@@ -46,6 +46,12 @@ vec3 skinDiffuseCosine(SkinSurface skin, float surfaceCosine, float meshCosine)
 PbrLightingComponents evaluateSkinDirect(SkinSurface skin, vec3 normal, vec3 meshNormal,
                                          vec3 view, vec3 light, vec3 incident)
 {
+    if (max(incident.r, max(incident.g, incident.b)) <= 0.0) {
+        PbrLightingComponents zero;
+        zero.diffuse = vec3(0.0);
+        zero.specular = vec3(0.0);
+        return zero;
+    }
     float nDotL = dot(normal, light);
     float nDotV = max(dot(normal, view), 0.0001);
     vec3 h = view + light;

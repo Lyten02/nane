@@ -83,8 +83,9 @@ vec4 shadeWater(vec3 position, vec3 ray, float distanceToWater, vec3 normal,
     float visibility = (nDotV / (nDotV * (1.0 - k) + k))
         * (nDotL / (nDotL * (1.0 - k) + k));
     float sunFresnel = 0.0204 + 0.9796 * pow(1.0 - vDotH, 5.0);
-    vec3 sun = frame.sunColorSkyYaw.rgb * frame.sunDirectionIntensity.w * cloudSunVisibility(position, light);
-    if (shoreShadow > 0.0 && lighting.options.x > 0.5)
+    float cloudVis = frame.sunDirectionIntensity.w > 0.0 ? cloudSunVisibility(position, light) : 0.0;
+    vec3 sun = frame.sunColorSkyYaw.rgb * (frame.sunDirectionIntensity.w * cloudVis);
+    if (shoreShadow > 0.0 && lighting.options.x > 0.5 && cloudVis > 0.0)
         sun *= cascadedVisibility(sunAtlas, position, normal, light);
     vec3 glint = sun * distribution * visibility * sunFresnel
         / max(4.0 * nDotV, 0.001);

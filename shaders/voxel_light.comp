@@ -134,10 +134,10 @@ void main() {
     vec3 sun=lighting.sunDirectionIntensity.xyz;
     float visibility=0.0;
     if(dot(normal,sun)>0 && lighting.sunDirectionIntensity.w>0) {
-        visibility=voxelVisibility(surface,normal,sun);
-    }
-    if (visibility > 0.0) {
-        visibility *= cloudSunVisibility(world, sun);
+        float cloudVis = cloudSunVisibility(world, sun);
+        if (cloudVis > 0.0) {
+            visibility = voxelVisibility(surface,normal,sun) * cloudVis;
+        }
     }
     vec3 light=lighting.sunColor.rgb*lighting.sunDirectionIntensity.w*max(dot(normal,sun),0)*visibility;
     bool fallback=localCount>indices.length();

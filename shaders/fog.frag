@@ -56,6 +56,10 @@ float fogCloudVisibility(vec3 direction, float start, float distance, float opti
         weightedSpan = min(weightedSpan, uniformSpan + 2.0 / slope);
     vec3 p = frame.cameraPosition.xyz + direction * start;
     vec3 delta = direction * weightedSpan;
+    float minY = min(p.y, p.y + delta.y);
+    float maxY = max(p.y, p.y + delta.y);
+    if (cloudDeckBlocksReceiver(maxY, sun) && cloudDeckBlocksReceiver(minY, sun))
+        return 1.0 - lighting.cloudWindShadow.z;
     float center = cloudSunVisibility(p + delta * 0.5, sun);
     // Nearly parallel view and light rays project onto the same shadow texel.
     if (weightedSpan < 16.0 || dot(direction, sun) > 0.9998) return center;
@@ -206,17 +210,19 @@ void main()
         outColor.a = 1.0 - residual * weatherSurfaceWeight(rayLength, transmission);
     }
     if (fog.viewportOpacity.w > 0.0 && lighting.sunDirectionIntensity.w > 0.0 && opacity > 0.0001) {
-        // Henyey-Greenstein, normalized to unit mean. The CPU limits g to
-        // 0.90 so the denominator is positive even looking into the sun.
-        float cosTheta = clamp(dot(direction, lighting.sunDirectionIntensity.xyz), -1.0, 1.0);
-        float inv = inversesqrt(fog.sunPhase.y - fog.sunPhase.z * cosTheta);
-        float phase = fog.sunPhase.x * inv * inv * inv;
-        const float viewCos = -(lighting.cameraView * vec4(direction, 0.0)).z;
-        const float marchEnd = min(distance, lighting.shadowSplits.w / max(0.001, viewCos));
-        float lit = fogSunVisibility(uv, direction, viewCos, start, marchEnd, opacity, pixel);
-        lit *= fogCloudVisibility(direction, start, distance, opticalDepth);
-        outColor.rgb += lighting.sunColor.rgb * lighting.sunDirectionIntensity.w *
-            (fog.viewportOpacity.w * 0.15 * phase * lit);
+        float cloudLit = fogCloudVisibility(direction, start, distance, opticalDepth);
+        if (cloudLit > 0.0) {
+            // Henyey-Greenstein, normalized to unit mean. The CPU limits g to
+            // 0.90 so the denominator is positive even looking into the sun.
+            float cosTheta = clamp(dot(direction, lighting.sunDirectionIntensity.xyz), -1.0, 1.0);
+            float inv = inversesqrt(fog.sunPhase.y - fog.sunPhase.z * cosTheta);
+            float phase = fog.sunPhase.x * inv * inv * inv;
+            const float viewCos = -(lighting.cameraView * vec4(direction, 0.0)).z;
+            const float marchEnd = min(distance, lighting.shadowSplits.w / max(0.001, viewCos));
+            float lit = fogSunVisibility(uv, direction, viewCos, start, marchEnd, opacity, pixel) * cloudLit;
+            outColor.rgb += lighting.sunColor.rgb * lighting.sunDirectionIntensity.w *
+                (fog.viewportOpacity.w * 0.15 * phase * lit);
+        }
     }
 #endif
 }

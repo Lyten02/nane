@@ -139,7 +139,7 @@ PbrLightingComponents evaluatePbrDirectComponents(
         viewDirection + lightDirection;
     const float halfVectorLengthSquared =
         dot(halfVectorUnnormalized, halfVectorUnnormalized);
-    if (normalDotLight > 0.0 &&
+    if (directVisibility > 0.0 && normalDotLight > 0.0 &&
         halfVectorLengthSquared > 1.0e-8)
     {
         const vec3 halfVector =
@@ -279,7 +279,8 @@ PbrLightingComponents evaluatePbrDirectSubsurfaceComponents(
         baseColor, materialParameters, normal, viewDirection, lightDirection,
         directRadiance, directVisibility, dielectricF0);
     const float strength = clamp(subsurfaceStrength, 0.0, 1.0);
-    if (materialModel != 2u || subsurfaceProfile == 0u || subsurfaceProfile > 5u || strength <= 0.0)
+    if (materialModel != 2u || subsurfaceProfile == 0u || subsurfaceProfile > 5u ||
+        strength <= 0.0 || (directVisibility <= 0.0 && transmissionVisibility <= 0.0))
     {
         return direct;
     }

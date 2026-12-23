@@ -1060,6 +1060,7 @@ private:
     float gi_last_gradient_blend_ = 0;
     glm::vec4 baked_shadow_layer_{}, baked_shadow_sun_{};
     bool cloud_shadow_valid_ = false;
+    bool directional_shadows_occluded_by_clouds_ = false;
     void record_cloud_cache(VkCommandBuffer command, FrameContext& frame);
     GraphicsPipeline* cloud_pipeline_{};
     GraphicsPipeline* cloud_trace_pipeline_{};

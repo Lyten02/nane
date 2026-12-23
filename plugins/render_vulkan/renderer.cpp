@@ -2928,7 +2928,7 @@ void VulkanRenderer::record_model_skinning(
         camera_frustum.emplace(frame.rendered_view_projection);
         const bool sun_shadows_inactive =
             (lighting_settings_.dynamic &&
-             lighting_uniforms_.sun_direction_intensity.w <= 0.0F);
+             (lighting_uniforms_.sun_direction_intensity.w <= 0.0F || directional_shadows_occluded_by_clouds_));
         const bool directional_shadows_updated =
             !sun_shadows_inactive &&
             authored_scene_enabled_ &&
@@ -3044,7 +3044,8 @@ void VulkanRenderer::record_model_skinning(
         motion_blur_mode_actual() == MotionBlurMode::off &&
         skinned_node_slots_.size() <= max_skinned_total_bones;
     if (plan) {
-        const auto shadow_mask = lighting_settings_.dynamic && lighting_uniforms_.sun_direction_intensity.w <= 0.F
+        const auto shadow_mask = lighting_settings_.dynamic &&
+            (lighting_uniforms_.sun_direction_intensity.w <= 0.F || directional_shadows_occluded_by_clouds_)
             ? 0U : shadow_update_mask();
         const std::array args{frame.skin_range_count, static_cast<std::uint32_t>(visibility_groups_.size()), shadow_mask};
         vkCmdFillBuffer(command_buffer, frame.skin_dispatches.handle(), 0,
@@ -12680,7 +12681,8 @@ void VulkanRenderer::record_commands(
     }
     record_gpu_visibility(command_buffer, frame);
     if (frame.shadow_gpu_visibility && mode_ != RunMode::instancing &&
-        (!lighting_settings_.dynamic || lighting_uniforms_.sun_direction_intensity.w > 0.F)) {
+        (!lighting_settings_.dynamic ||
+         (lighting_uniforms_.sun_direction_intensity.w > 0.F && !directional_shadows_occluded_by_clouds_))) {
         const auto cascades = lighting_settings_.dynamic ? 4U : 1U;
         record_shadow_visibility(command_buffer, frame, shadow_update_mask(), cascades,
             cascades == 4 ? shadow_map_.width() / 2U : shadow_map_.width());
@@ -12775,7 +12777,8 @@ void VulkanRenderer::record_commands(
 
 #if NANE_EDITOR_ENABLED
     const bool sun_shadows_inactive =
-        (lighting_settings_.dynamic && lighting_uniforms_.sun_direction_intensity.w <= 0.0F);
+        (lighting_settings_.dynamic &&
+         (lighting_uniforms_.sun_direction_intensity.w <= 0.0F || directional_shadows_occluded_by_clouds_));
     if (sun_shadows_inactive) {
         frame.shadow_was_updated = false;
         if (live_shadow_layout() == VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -14703,8 +14706,12 @@ void VulkanRenderer::record_commands(
             const auto constants = std::as_bytes(std::span{&fog_push, 1U});
             const VkExtent2D shadow_extent{(current_render_extent_.width + 3U) / 4U,
                                            (current_render_extent_.height + 3U) / 4U};
+            const bool fog_blocked_by_clouds = lighting_uniforms_.cloud_wind_shadow.z >= 1.0F &&
+                cloud_deck_blocks_range(lighting_uniforms_,
+                    frame.rendered_camera_position.y - fog.maximum_distance,
+                    frame.rendered_camera_position.y + fog.maximum_distance);
             trace_sun = shadow_extent.width >= 2U && shadow_extent.height >= 2U && fog_push.viewport_opacity.w > 0.0F &&
-                lighting_uniforms_.sun_direction_intensity.w > 0.0F;
+                lighting_uniforms_.sun_direction_intensity.w > 0.0F && !fog_blocked_by_clouds;
             if (trace_sun) {
                 record_depth_effect(command_buffer, aa_resources, shadow_extent, fog_trace_pipeline_, constants, false);
             }

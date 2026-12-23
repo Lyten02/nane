@@ -257,7 +257,10 @@ void main()
             float alpha = swashCoverage(inWorldPosition.xz, inUv.x - frame.oceanParameters.x,
                 frame.oceanParameters.y, frame.oceanParameters.z) * inBaseColor.a;
             vec3 sun = normalize(frame.sunDirectionIntensity.xyz);
-            float visible = sunVisibilityAt(inWorldPosition, vec3(0,1,0), sun);
+            float cloudVis = frame.sunDirectionIntensity.w > 0.0
+                ? cloudSunVisibility(inWorldPosition, sun) : 0.0;
+            float visible = cloudVis > 0.0
+                ? sunVisibilityAt(inWorldPosition, vec3(0,1,0), sun) * cloudVis : 0.0;
             vec3 daylight = lighting.skyHorizon.rgb * lighting.skyZenith.w * .34
                 + frame.sunColorSkyYaw.rgb * frame.sunDirectionIntensity.w * (.18 + .48 * max(0.0,sun.y)) * visible;
             water = vec4(inBaseColor.rgb * min(daylight, vec3(2.25)) * alpha, alpha);

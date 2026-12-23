@@ -274,13 +274,14 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
     }
     const vec3 lightDirection =
         normalize(frame.sunDirectionIntensity.xyz);
-    const float rawVisibility = frame.sunDirectionIntensity.w > 0.0
-        ? sunVisibilityAt(worldPosition, geomNormal, lightDirection) : 0.0;
-    const float cloudVis = (lightingFeatureMask & kLightFeatureCloudShadow) != 0u
+    const float cloudVis = (frame.sunDirectionIntensity.w > 0.0 &&
+        (lightingFeatureMask & kLightFeatureCloudShadow) != 0u)
         ? cloudSunVisibility(worldPosition, lightDirection) : 1.0;
+    const float directIntensity = frame.sunDirectionIntensity.w * cloudVis;
+    const float rawVisibility = directIntensity > 0.0
+        ? sunVisibilityAt(worldPosition, geomNormal, lightDirection) : 0.0;
     const vec3 directRadiance =
-        frame.sunColorSkyYaw.rgb
-        * frame.sunDirectionIntensity.w * cloudVis;
+        frame.sunColorSkyYaw.rgb * directIntensity;
     if (usesSkinLighting(materialModel, subsurfaceProfile, subsurfaceStrength)) {
         const float nDotV = max(dot(normal, viewDirection), 0.0);
         const SkinSurface skin = makeSkinSurface(
@@ -312,7 +313,7 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
         return lit;
     }
 
-    const float transmissionVisibility = frame.sunDirectionIntensity.w > 0.0
+    const float transmissionVisibility = directIntensity > 0.0
         ? sunSubsurfaceTransmittanceAt(worldPosition, geomNormal, normal, lightDirection, rawVisibility,
                                       materialModel, subsurfaceProfile, subsurfaceStrength) : 0.0;
     float skyVisibility;
