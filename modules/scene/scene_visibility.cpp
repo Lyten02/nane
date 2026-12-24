@@ -226,22 +226,59 @@ void OcclusionGrid::add_box(const std::array<glm::vec3, 8> &corners, const glm::
 }
 bool OcclusionGrid::occluded(const Bounds &bounds, const glm::mat4 &vp,
                              const glm::vec2 guard) const noexcept {
-    Projection p;
-    if (!project(bounds_corners(bounds), vp, p)) {
+    // Project the 8 AABB corners incrementally in clip space (1 mat4*vec4 + 3 basis
+    // scales instead of 8 full mat4*vec4 products) and avoid storing unused 2D points.
+    const glm::vec4 c0 = vp * glm::vec4(bounds.center - bounds.extent, 1.0F);
+    const glm::vec4 dx = vp[0] * (2.0F * bounds.extent.x);
+    const glm::vec4 dy = vp[1] * (2.0F * bounds.extent.y);
+    const glm::vec4 dz = vp[2] * (2.0F * bounds.extent.z);
+    const glm::vec4 c100 = c0 + dx;
+    const glm::vec4 c010 = c0 + dy;
+    const glm::vec4 c110 = c100 + dy;
+    const std::array<glm::vec4, 8> clips{
+        c0, c100, c010, c110,
+        c0 + dz, c100 + dz, c010 + dz, c110 + dz,
+    };
+
+    const bool non_negative_guard = guard.x >= 0.0F && guard.y >= 0.0F;
+    glm::vec2 low{1.0F};
+    glm::vec2 high{-1.0F};
+    float near_depth = 0.0F;
+    for (const glm::vec4 &clip : clips) {
+        if (!std::isfinite(clip.w) || clip.w <= 1.0e-5F ||
+            clip.z >= clip.w || clip.z <= 0.0F) {
+            return false;
+        }
+        if (non_negative_guard &&
+            (clip.x < -clip.w || clip.x >= clip.w || clip.y < -clip.w || clip.y >= clip.w)) {
+            return false;
+        }
+        const float inv_w = 1.0F / clip.w;
+        const float ndc_x = clip.x * inv_w;
+        const float ndc_y = clip.y * inv_w;
+        const float ndc_z = clip.z * inv_w;
+        if (!std::isfinite(ndc_x) || !std::isfinite(ndc_y) || !std::isfinite(ndc_z)) {
+            return false;
+        }
+        const glm::vec2 uv{ndc_x * 0.5F + 0.5F, ndc_y * 0.5F + 0.5F};
+        low = glm::min(low, uv);
+        high = glm::max(high, uv);
+        near_depth = std::max(near_depth, ndc_z);
+    }
+    low -= guard;
+    high += guard;
+    if (low.x < 0.0F || low.y < 0.0F || high.x >= 1.0F || high.y >= 1.0F) {
         return false;
     }
-    p.low -= guard;
-    p.high += guard;
-    if (p.low.x < 0 || p.low.y < 0 || p.high.x >= 1 || p.high.y >= 1) {
-        return false;
-    }
-    const auto x0 = static_cast<unsigned>(p.low.x * width),
-               x1 = static_cast<unsigned>(p.high.x * width);
-    const auto y0 = static_cast<unsigned>(p.low.y * height),
-               y1 = static_cast<unsigned>(p.high.y * height);
+    const auto x0 = static_cast<unsigned>(low.x * width),
+               x1 = static_cast<unsigned>(high.x * width);
+    const auto y0 = static_cast<unsigned>(low.y * height),
+               y1 = static_cast<unsigned>(high.y * height);
+    const float test_depth = near_depth + 1.0e-5F;
     for (auto y = y0; y <= y1; ++y) {
+        const std::size_t row_offset = std::size_t(y) * width;
         for (auto x = x0; x <= x1; ++x) {
-            if (depths_[std::size_t(y) * width + x] <= p.near_depth + 1.0e-5F) {
+            if (depths_[row_offset + x] <= test_depth) {
                 return false;
             }
         }
