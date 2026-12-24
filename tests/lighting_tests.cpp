@@ -111,6 +111,73 @@ int main(int argc, char** argv) {
         expect(regions[0].right == 512 && regions[1].right == 512, "resource recreation drops history");
     }
     {
+        nane::SpotDirtyRects dirty{};
+        dirty.include({10, 10, 50, 50});
+        dirty.include({3900, 3900, 3950, 3950});
+        std::uint64_t area = 0;
+        for (unsigned i = 0; i < dirty.count; ++i) area += dirty.rects[i].area();
+        expect(dirty.count == 2 && area * 20ULL < 4096ULL * 4096ULL,
+               "disjoint moving casters stay in separate small dirty rects");
+
+        dirty.include({58, 20, 90, 60}); // Within 16 px coalesce_pad of {10,10,50,50}
+        expect(dirty.count == 2, "adjacent dirty rects within pad coalesce into one");
+
+        dirty.clear();
+        std::array<nane::SpotRegion, 24> many{};
+        for (unsigned i = 0; i < many.size(); ++i) {
+            const unsigned x = (i % 6U) * 500U + 10U;
+            const unsigned y = (i / 6U) * 500U + 10U;
+            many[i] = {x, y, x + 40U, y + 40U};
+            dirty.include(many[i]);
+        }
+        expect(dirty.count <= nane::SpotDirtyRects::max_rects, "dirty rect list stays bounded on overflow");
+        for (const auto r : many) {
+            bool covered = false;
+            for (unsigned i = 0; i < dirty.count; ++i) {
+                const auto d = dirty.rects[i];
+                if (d.left <= r.left && d.top <= r.top && d.right >= r.right && d.bottom >= r.bottom) {
+                    covered = true;
+                    break;
+                }
+            }
+            expect(covered, "overflow merge covers every submitted dirty rect");
+        }
+
+        auto history = std::make_unique<nane::SpotDepthCache>();
+        auto spots = std::make_unique<nane::SpotShadowSet>();
+        spots->count = 2;
+        spots->lights[0] = {3, {0, 10, 0, 20}, 1};
+        spots->lights[1] = {5, {100, 10, 0, 20}, 1};
+        std::array<nane::SpotDirtyRects, 2> multi{};
+        std::array<nane::SpotDepthCache::Caster, 3> casters{};
+        casters[0].order = 0;
+        casters[0].bounds = {{-8, 0, -8}, {0.5F, 1.0F, 0.5F}};
+        casters[0].pose = 1;
+        casters[1].order = 1;
+        casters[1].bounds = {{8, 0, 8}, {0.5F, 1.0F, 0.5F}};
+        casters[1].pose = 1;
+        casters[2].order = 2;
+        casters[2].bounds = {{100, 0, 0}, {0.5F, 1.0F, 0.5F}};
+        casters[2].pose = 1;
+
+        history->update(*spots, 4096, 1, casters, multi);
+        expect(multi[0].is_full(4096) && multi[1].is_full(4096), "multi-rect first use fills all layers");
+
+        history->update(*spots, 4096, 1, casters, multi);
+        expect(multi[0].empty() && multi[1].empty(), "multi-rect static scene is clean");
+
+        casters[0].pose = 2;
+        casters[1].bounds.center.x = 8.2F;
+        history->update(*spots, 4096, 1, casters, multi);
+        std::uint64_t lamp0_area = 0;
+        for (unsigned i = 0; i < multi[0].count; ++i) lamp0_area += multi[0].rects[i].area();
+        expect(multi[0].count == 2 && lamp0_area * 20ULL < 4096ULL * 4096ULL && multi[1].empty(),
+               "independent pose and distant mover keep disjoint dirty rects and clean sibling lamp");
+
+        history->update(*spots, 4096, 1, casters, multi, true);
+        expect(multi[0].is_full(4096) && multi[1].is_full(4096), "force_full_reset refreshes all layers");
+    }
+    {
         nane::WeatherSystem empty;
         nane::WeatherSettings all;
         all.clouds.enabled = all.rain.enabled = all.snow.enabled = true;

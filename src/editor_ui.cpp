@@ -14089,6 +14089,32 @@ void EditorUi::build_performance(
                 ? "Run Voxel GI voxelization and probe relighting asynchronously on a dedicated low-priority compute queue."
                 : "Dedicated compute queue family is unavailable on this GPU (or disabled via NANE_BG_GI=0). Voxel GI runs on the graphics queue.");
     }
+    bool bg_clouds = bg_gi_supported && lighting.background_clouds;
+    ImGui::BeginDisabled(!bg_gi_supported);
+    if (ImGui::Checkbox("Background compute clouds", &bg_clouds)) {
+        lighting.background_clouds = bg_clouds;
+        lighting_changed = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            bg_gi_supported
+                ? "Bake cloud density and shadow caches asynchronously on the dedicated low-priority compute queue."
+                : "Dedicated compute queue family is unavailable on this GPU (or disabled via NANE_BG_GI=0). Cloud caches bake on the graphics queue.");
+    }
+    bool bg_snow = bg_gi_supported && lighting.background_snow;
+    ImGui::BeginDisabled(!bg_gi_supported);
+    if (ImGui::Checkbox("Background compute snow", &bg_snow)) {
+        lighting.background_snow = bg_snow;
+        lighting_changed = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            bg_gi_supported
+                ? "Update adaptive snow geometry and contact patches asynchronously on the dedicated low-priority compute queue."
+                : "Dedicated compute queue family is unavailable on this GPU (or disabled via NANE_BG_GI=0). Snow geometry updates on the graphics queue.");
+    }
     if (ImGui::SliderFloat("Indirect intensity", &lighting.gi_strength, 0, 4, "%.2f", ImGuiSliderFlags_AlwaysClamp))
         static_cast<void>(renderer.set_lighting_settings(lighting));
     // Preview through the lighting uniform throughout the drag. Publish one

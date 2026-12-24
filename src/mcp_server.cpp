@@ -628,6 +628,8 @@ void append_performance_tools(Json& tools) {
                  {"cycle", Json{{"type", "boolean"}}},
                  {"gi", Json{{"type", "boolean"}}},
                  {"background_gi", Json{{"type", "boolean"}}},
+                 {"background_clouds", Json{{"type", "boolean"}}},
+                 {"background_snow", Json{{"type", "boolean"}}},
                  {"gi_distance", Json{{"type", "number"}, {"minimum", 0}, {"maximum", gi_max_distance}}},
                  {"gi_strength", Json{{"type", "number"}, {"minimum", 0}, {"maximum", 4}}}},
             Json::array({"hour", "cycle", "gi"})),
@@ -5641,9 +5643,12 @@ void append_performance_tools(Json& tools) {
     }
     if (name == "lighting.set") {
         const bool has_bg_gi = arguments.contains("background_gi");
+        const bool has_bg_clouds = arguments.contains("background_clouds");
+        const bool has_bg_snow = arguments.contains("background_snow");
         const bool has_strength = arguments.contains("gi_strength");
         const bool has_distance = arguments.contains("gi_distance");
-        if (arguments.size() != 3U + has_bg_gi + has_strength + has_distance || !arguments.contains("hour") ||
+        if (arguments.size() != 3U + has_bg_gi + has_bg_clouds + has_bg_snow + has_strength + has_distance ||
+            !arguments.contains("hour") ||
             !arguments["hour"].is_number() || !arguments.contains("cycle") ||
             !arguments["cycle"].is_boolean() || !arguments.contains("gi") ||
             !arguments["gi"].is_boolean()) {
@@ -5666,6 +5671,22 @@ void append_performance_tools(Json& tools) {
             }
             command.background_gi_supplied = true;
             command.lighting.background_gi = arguments["background_gi"].get<bool>();
+        }
+        if (has_bg_clouds) {
+            if (!arguments["background_clouds"].is_boolean()) {
+                error = "background_clouds must be a boolean";
+                return false;
+            }
+            command.background_clouds_supplied = true;
+            command.lighting.background_clouds = arguments["background_clouds"].get<bool>();
+        }
+        if (has_bg_snow) {
+            if (!arguments["background_snow"].is_boolean()) {
+                error = "background_snow must be a boolean";
+                return false;
+            }
+            command.background_snow_supplied = true;
+            command.lighting.background_snow = arguments["background_snow"].get<bool>();
         }
         if (has_distance) {
             const auto distance = get_finite_float(arguments, "gi_distance", 0, gi_max_distance);

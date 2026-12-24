@@ -1192,11 +1192,27 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         std::isfinite(camera_step) && effective_hiz_step <= 5.0F;
     // Optional fading advances without a camera change. It never requires
     // synchronous readback of the active-transition count.
+    const bool scene_reset = gpu_packet_revision_ != gpu_scene_revision_;
+    const bool skin_draws_changed = packet_skinned_draw_revision_ != skinned_draw_revision_;
     const bool skin_changed = packet_skin_palette_revision_ != skin_palette_revision_;
-    if (skin_changed || gpu_packet_revision_ != gpu_scene_revision_) {
-        for (auto& slot : skinned_node_slots_) slot.posed_bounds.reset();
+    const bool full_skin_refresh = scene_reset || skin_draws_changed;
+    if (skin_changed || full_skin_refresh) {
+        for (auto& slot : skinned_node_slots_) {
+            if (full_skin_refresh || slot.bounds_pose_revision != slot.pose_revision) {
+                slot.posed_bounds.reset();
+            }
+        }
         for (const auto draw_index : skinned_bounds_draws_) {
             const auto& draw = editor_model_draws_[draw_index];
+            if (!full_skin_refresh) {
+                if (!draw.uses_skinned_pool) continue;
+                const auto slot_index = find_skinned_slot_index(draw.node_id);
+                if (slot_index &&
+                    skinned_node_slots_[*slot_index].bounds_pose_revision ==
+                        skinned_node_slots_[*slot_index].pose_revision) {
+                    continue;
+                }
+            }
             const Bounds local = posed_submesh_bounds(draw);
             for (auto i = draw.first_instance; i < draw.first_instance + draw.instance_count; ++i) {
                 auto& source = visibility_sources_[i];
@@ -1204,11 +1220,15 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
                 source.extent = glm::vec4(local.extent, source.extent.w);
             }
         }
+        for (auto& slot : skinned_node_slots_) {
+            slot.bounds_pose_revision = slot.pose_revision;
+        }
         packet_skin_palette_revision_ = skin_palette_revision_;
+        packet_skinned_draw_revision_ = skinned_draw_revision_;
     }
-    const bool changed = weather_changed || skin_changed || fade_enabled || reset_lod_history_ ||
+    const bool changed = weather_changed || skin_changed || skin_draws_changed || fade_enabled || reset_lod_history_ ||
                          (hiz_ready != packet_used_hiz_) ||
-                         gpu_packet_revision_ != gpu_scene_revision_ ||
+                         scene_reset ||
                          packet_document_revision_ != editor_scene_revision_ ||
                          packet_runtime_revision_ != runtime_transforms_.revision() ||
                          packet_extent_.width != extent.width ||

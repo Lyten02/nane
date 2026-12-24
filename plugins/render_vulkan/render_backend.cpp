@@ -144,6 +144,14 @@ bool Renderer::background_gi_enabled() const noexcept {
     return state_->renderer.background_gi_enabled();
 }
 
+bool Renderer::background_clouds_enabled() const noexcept {
+    return state_->renderer.background_clouds_enabled();
+}
+
+bool Renderer::background_snow_enabled() const noexcept {
+    return state_->renderer.background_snow_enabled();
+}
+
 std::uint32_t Renderer::gpu_grass_instances() const noexcept {
     return state_->renderer.gpu_grass_instances();
 }

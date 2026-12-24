@@ -536,7 +536,8 @@ std::vector<std::uint32_t> heightfield_strip_indices() {
 }
 
 void draw_snow(VkCommandBuffer cmd, const SnowSurface& snow, VkBuffer standard, const FrameContext& frame,
-               const SnowMesher::Slot& generated) {
+               const SnowMesher& mesher, unsigned index, bool background) {
+    const auto& generated=mesher.draw_slot(index,background);
     if (snow.computed()) generated.draw(cmd);
     constexpr VkDeviceSize offset=0;
     const VkBuffer vertices=frame.snow_vertices.handle();
@@ -552,7 +553,7 @@ void draw_snow(VkCommandBuffer cmd, const SnowSurface& snow, VkBuffer standard, 
         if (batch.size()) vkCmdDrawIndexed(cmd, batch.size()*SnowSurface::patch_stride-1,
                                           1, SnowSurface::patch_first, batch.offset, 0);
     }
-    if(snow.programmed()) generated.patches(cmd,snow);
+    if(snow.programmed()) generated.patches(cmd,background?&mesher.current[index]:nullptr);
 }
 
 float landscape_height(const float x, const float z) noexcept {
@@ -2320,6 +2321,12 @@ void VulkanRenderer::compact_skinned_node_slots() noexcept {
     skinned_bone_matrices_.resize(bone_cursor);
     rebuild_skinned_slot_lookup();
     ++skin_palette_revision_;
+    for (SkinnedNodeSlot& slot : skinned_node_slots_) {
+        if (!slot.initialized_prev_pool) {
+            slot.pose_revision = skin_palette_revision_;
+            slot.bounds_pose_revision = 0U;
+        }
+    }
     bool draws_changed = false;
     for (EditorModelDraw& draw : editor_model_draws_) {
         if (!draw.node_id) {
@@ -2388,6 +2395,7 @@ void VulkanRenderer::set_skinned_model_pose(
                 std::copy_n(skin_matrices.data(), bone_count, dst);
                 slot.dirty_pools_remaining = 2U;
                 ++skin_palette_revision_;
+                slot.pose_revision = skin_palette_revision_;
                 shadow_dirty_ = true;
             }
             return;
@@ -2433,13 +2441,15 @@ void VulkanRenderer::set_skinned_model_pose(
     if (enable_tressfx_ && history <= max_skinned_pool_vertices_ - skinned_pool_vertex_cursor_ - asset.vertex_count)
         new_slot.hair_history_vertices = history;
     skinned_pool_vertex_cursor_ += new_slot.vertex_count + new_slot.hair_history_vertices;
+    ++skin_palette_revision_;
+    new_slot.pose_revision = skin_palette_revision_;
+    new_slot.bounds_pose_revision = 0U;
     skinned_node_slots_.push_back(new_slot);
     assign_skinned_slot_index(node_id, skinned_node_slots_.size() - 1U);
     skinned_bone_matrices_.insert(
         skinned_bone_matrices_.end(),
         skin_matrices.begin(),
         skin_matrices.begin() + bone_count);
-    ++skin_palette_revision_;
     bool draws_changed = false;
     const std::int32_t new_offset = static_cast<std::int32_t>(new_slot.vertex_offset);
     for (EditorModelDraw& draw : editor_model_draws_) {
@@ -6510,6 +6520,7 @@ void VulkanRenderer::destroy_scene_resources() noexcept {
     max_shadow_resolution_ = 0;
     sky_texture_.destroy();
     snow_indices_.destroy();
+    snow_mesher_.wait_idle();
     snow_mesher_={};
     terrain_index_buffer_.destroy();
     terrain_vertex_buffer_.destroy();
@@ -7076,8 +7087,10 @@ void VulkanRenderer::create_anti_aliasing_descriptors() {
         writes[20] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = resources.descriptor_set, .dstBinding = 20U, .descriptorCount = 1U,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &noise};
-        const VkDescriptorImageInfo density{cloud_density_cache_.sampler(), cloud_density_cache_.view(),
+        const auto& cloud_density = cloud_density_caches_[bg_cloud_.published_density_slot];
+        const VkDescriptorImageInfo density{cloud_density.sampler(), cloud_density.view(),
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        resources.bound_cloud_density_slot = bg_cloud_.published_density_slot;
         writes[21] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = resources.descriptor_set, .dstBinding = 21U, .descriptorCount = 1U,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &density};
@@ -7112,8 +7125,10 @@ void VulkanRenderer::create_anti_aliasing_descriptors() {
             const VkDescriptorImageInfo atlas{shadow_for(index).sampler(), shadow_for(index).view(),
                 VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
             // The medium pass samples projected cloud transmission instead of the density volume.
-            const VkDescriptorImageInfo cloud_visibility{cloud_shadow_cache_.sampler(), cloud_shadow_cache_.view(),
+            const auto& cloud_shadow = cloud_shadow_caches_[bg_cloud_.published_shadow_slot];
+            const VkDescriptorImageInfo cloud_visibility{cloud_shadow.sampler(), cloud_shadow.view(),
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            resources.bound_cloud_shadow_slot = bg_cloud_.published_shadow_slot;
             auto cloud_write = writes[21];
             cloud_write.pImageInfo = &cloud_visibility;
             const auto& locals = frames_[index].local_light_buffer;
@@ -7644,7 +7659,7 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                 (!authored_scene_enabled_ || editor_terrain_visible_);
             if (!rigid_only && snow_surface_.drawable()) {
                 terrain_shadow_pipeline_->bind(command_buffer);
-                draw_snow(command_buffer,snow_surface_,snow_indices_.handle(),frame,snow_mesher_.slots[frame_index_]);
+                draw_snow(command_buffer,snow_surface_,snow_indices_.handle(),frame,snow_mesher_,frame_index_,bg_snow_enabled());
             }
             if ((rigid_only || !restored) && render_shadow_terrain) {
                 terrain_shadow_pipeline_->bind(command_buffer);
@@ -12154,19 +12169,31 @@ bool VulkanRenderer::draw_frame(
         completed_graphics_serial_ = frame.submitted_serial;
     }
     sync_bg_gi_mode();
+    sync_bg_cloud_mode();
+    sync_bg_snow_mode();
     poll_bg_gi(false);
+    poll_bg_cloud(false);
     sync_frame_gi_probe_descriptor(frame);
+    sync_frame_cloud_descriptors(frame, frame_index_);
     if (mode_ == RunMode::instancing) {
         const auto capacity = static_cast<std::uint32_t>(instance_buffer_.size() / sizeof(InstanceData));
         if (instancing_count_ > capacity)
             prepare_instance_buffer(std::max(instancing_count_, std::min(max_instance_capacity_, capacity * 2U)));
     }
-    snow_mesher_.slots[frame_index_].collect(snow_surface_);
+    if (bg_snow_enabled()) {
+        snow_mesher_.poll_async(snow_surface_);
+        snow_mesher_.async.frame_bound_slot[frame_index_] = snow_mesher_.async.published_slot;
+    } else {
+        snow_mesher_.slots[frame_index_].collect(snow_surface_);
+    }
     if (snow_surface_.drawable()) {
         if (!lighting_paused_ && !weather_.paused()) {
             const auto revision = snow_surface_.revision();
             snow_surface_.refill(fsr_frame_time_ms_ * 0.000001F * weather_.snowfall() * (1.0F + 6.0F * weather_.snow().blizzard));
             shadow_dirty_ |= snow_surface_.revision() != revision;
+        }
+        if (bg_snow_enabled()) {
+            snow_mesher_.dispatch_async_if_ready(snow_surface_, completed_graphics_serial_);
         }
         std::size_t first = 0;
         const auto dirty = snow_surface_.changed_vertices(frame.snow_revision, first);
@@ -12751,7 +12778,21 @@ void VulkanRenderer::record_commands(
             frame.timestamp_queries,
             timestamp_frame_begin);
     }
-    snow_mesher_.record(command_buffer,frame_index_,snow_surface_,frame.snow_vertices);
+    if (bg_snow_enabled()) {
+        if (!snow_surface_.computed()) {
+            snow_mesher_.wait_idle(&snow_surface_);
+            snow_mesher_.async.initialized = false;
+        } else if (!snow_mesher_.async.initialized) {
+            snow_mesher_.record(command_buffer, 0U, snow_surface_, frame.snow_vertices, SnowMesher::Pass::seed);
+            snow_mesher_.async.published_slot = 0U;
+            snow_mesher_.async.frame_bound_slot[frame_index_] = 0U;
+            snow_mesher_.async.initialized = true;
+            snow_mesher_.async.init_wait_frame = frame_serial_ + 1U;
+        }
+        snow_mesher_.record_moving(command_buffer, frame_index_, snow_surface_);
+    } else {
+        snow_mesher_.record(command_buffer, frame_index_, snow_surface_, frame.snow_vertices);
+    }
 #if NANE_EDITOR_ENABLED
     record_editor_scene_upload(command_buffer, frame);
     if (selection_.visible && frame.selection_revision != selection_.revision) {
@@ -13344,7 +13385,7 @@ void VulkanRenderer::record_commands(
                 if (snow_surface_.drawable()) {
                     // Depth-only and wireframe use their ordinary position-only pipelines.
                     (pipeline->snow ? pipeline->snow : pipeline)->bind(command_buffer);
-                    draw_snow(command_buffer,snow_surface_,snow_indices_.handle(),frame,snow_mesher_.slots[frame_index_]);
+                    draw_snow(command_buffer,snow_surface_,snow_indices_.handle(),frame,snow_mesher_,frame_index_,bg_snow_enabled());
                     if (!editor_terrain_visible_) return;
                 }
                 pipeline->bind(command_buffer);

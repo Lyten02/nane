@@ -1810,6 +1810,10 @@ void Application::execute_mcp_command(const McpCommand& command) {
                            {"background_gi_requested", renderer_.lighting_settings().background_gi},
                            {"background_gi_supported", renderer_.background_gi_supported()},
                            {"background_gi_actual", renderer_.background_gi_enabled()},
+                           {"background_clouds_requested", renderer_.lighting_settings().background_clouds},
+                           {"background_clouds_actual", renderer_.background_clouds_enabled()},
+                           {"background_snow_requested", renderer_.lighting_settings().background_snow},
+                           {"background_snow_actual", renderer_.background_snow_enabled()},
                            {"gi_strength", renderer_.lighting_settings().gi_strength},
                            {"gi_distance", renderer_.lighting_settings().gi_distance},
                            {"gi_effective_distance", gi_effective_distance(renderer_.lighting_settings())},
@@ -2324,6 +2328,8 @@ void Application::execute_mcp_command(const McpCommand& command) {
         settings.cycle = command.lighting.cycle;
         settings.voxel_gi = command.lighting.voxel_gi;
         if (command.background_gi_supplied) settings.background_gi = command.lighting.background_gi;
+        if (command.background_clouds_supplied) settings.background_clouds = command.lighting.background_clouds;
+        if (command.background_snow_supplied) settings.background_snow = command.lighting.background_snow;
         if (command.gi_distance_supplied) settings.gi_distance = command.lighting.gi_distance;
         if (command.gi_strength_supplied) settings.gi_strength = command.lighting.gi_strength;
         settings.dynamic = true;
@@ -2331,7 +2337,10 @@ void Application::execute_mcp_command(const McpCommand& command) {
             fail("GI was not provisioned; restart without --gi off");
             return;
         }
-        succeed("Lighting updated", Json{{"background_gi_actual", renderer_.background_gi_enabled()}});
+        succeed("Lighting updated", Json{
+            {"background_gi_actual", renderer_.background_gi_enabled()},
+            {"background_clouds_actual", renderer_.background_clouds_enabled()},
+            {"background_snow_actual", renderer_.background_snow_enabled()}});
         return;
     }
     case McpCommandType::test_set_roof:

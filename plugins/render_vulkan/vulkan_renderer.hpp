@@ -159,6 +159,8 @@ public:
     [[nodiscard]] bool gi_provisioned() const noexcept { return gi_provisioned_; }
     [[nodiscard]] bool background_gi_supported() const noexcept { return bg_gi_supported(); }
     [[nodiscard]] bool background_gi_enabled() const noexcept { return bg_gi_enabled(); }
+    [[nodiscard]] bool background_clouds_enabled() const noexcept { return bg_cloud_enabled(); }
+    [[nodiscard]] bool background_snow_enabled() const noexcept { return bg_snow_enabled(); }
     [[nodiscard]] std::uint32_t gpu_grass_instances() const noexcept { return gpu_grass_instances_; }
     [[nodiscard]] float gpu_grass_wind_seconds() const noexcept { return glm::abs(gpu_grass_wind_seconds_); }
     [[nodiscard]] bool set_lighting_settings(LightingSettings settings) noexcept;
@@ -674,6 +676,8 @@ private:
         bool lens_swapped = false;
         bool effects_open = false;
         GpuBuffer precipitation{};
+        std::uint32_t bound_cloud_density_slot = 0U;
+        std::uint32_t bound_cloud_shadow_slot = 0U;
         void swap_lens() noexcept {
             std::swap(color, lens_target);
             std::swap(color_layout, lens_layout);
@@ -859,6 +863,23 @@ private:
         return bg_gi_supported() && lighting_settings_.background_gi;
     }
     void sync_bg_gi_mode();
+    [[nodiscard]] bool bg_cloud_supported() const noexcept {
+        return context_ && context_->compute_queue() != VK_NULL_HANDLE &&
+               bg_cloud_.cmd != VK_NULL_HANDLE;
+    }
+    [[nodiscard]] bool bg_cloud_enabled() const noexcept {
+        return bg_cloud_supported() && lighting_settings_.background_clouds;
+    }
+    [[nodiscard]] bool bg_snow_supported() const noexcept;
+    [[nodiscard]] bool bg_snow_enabled() const noexcept {
+        return bg_snow_supported() && lighting_settings_.background_snow;
+    }
+    void poll_bg_cloud(bool wait);
+    void wait_bg_cloud_idle();
+    void sync_bg_cloud_mode();
+    void sync_bg_snow_mode();
+    void sync_frame_cloud_descriptors(FrameContext& frame, std::size_t frame_index);
+    void dispatch_bg_cloud_if_ready(const LightingUniforms& target_u, glm::vec2 target_tile_origin);
     void poll_bg_gi(bool wait);
     void wait_bg_gi_idle();
     void sync_frame_gi_probe_descriptor(FrameContext& frame);
@@ -1066,7 +1087,37 @@ private:
     Thunderstorm thunderstorm_{};
     GpuTexture cloud_noise_{};
     std::array<GpuTexture, 3> snow_maps_{};
-    GpuTexture cloud_density_cache_{}, cloud_shadow_cache_{};
+    std::array<GpuTexture, 2> cloud_density_caches_{}, cloud_shadow_caches_{};
+    GpuTexture spot_fallback_texture_{};
+    struct BgCloudState {
+        DeviceObject<VkCommandPool> pool{};
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        DeviceObject<VkFence> fence{};
+        GpuBuffer lighting_ubo{};
+        std::array<VkDescriptorSet, 2> descriptor_sets{};
+        std::array<VkImageLayout, 2> density_layouts{
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
+        std::array<VkImageLayout, 2> shadow_layouts{
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
+        std::uint32_t published_density_slot = 0U;
+        std::uint32_t published_shadow_slot = 0U;
+        glm::vec2 published_tile_origin{};
+        float published_cache_width = 0.F;
+        float published_cache_y = 0.F;
+        bool in_flight = false;
+        bool pending_density = false;
+        bool pending_shadow = false;
+        std::uint32_t pending_density_slot = 0U;
+        std::uint32_t pending_shadow_slot = 0U;
+        glm::vec2 pending_tile_origin{};
+        float pending_cache_width = 0.F;
+        float pending_cache_y = 0.F;
+        std::array<glm::vec4, 3> pending_cloud_shape{};
+        glm::vec4 pending_shadow_layer{};
+        glm::vec4 pending_shadow_sun{};
+        std::uint64_t init_wait_frame = 0U;
+        bool mode_bound = false;
+    } bg_cloud_{};
     DeviceObject<VkPipeline> cloud_density_bake_{}, cloud_shadow_bake_{};
     bool cloud_cache_layout_ready_ = false;
     glm::vec2 cloud_tile_origin_{};
@@ -1212,6 +1263,7 @@ private:
         std::uint64_t cloud_shadow_wait_frame = 0U;
         std::uint64_t probe_init_wait_frame = 0U;
         std::uint64_t packets_submitted = 0U;
+        std::uint32_t bound_cloud_shadow_slot = 0U;
         bool mode_bound = false;
         std::vector<GpuPunctualLight> local_lights_scratch{};
     } bg_gi_{};
@@ -1733,6 +1785,8 @@ private:
         std::optional<Bounds> posed_bounds{};
         bool initialized_prev_pool = false;
         std::uint8_t dirty_pools_remaining = 2U;
+        std::uint64_t pose_revision = 1U;
+        std::uint64_t bounds_pose_revision = 0U;
     };
     std::vector<SkinnedNodeSlot> skinned_node_slots_{};
     std::vector<std::uint32_t> skinned_slot_by_node_index_{};

@@ -8,7 +8,8 @@ inline void transition_image(const VkCommandBuffer command_buffer, const VkImage
                              const VkAccessFlags2 dst_access,
                              const std::uint32_t base_mip_level = 0U,
                              const std::uint32_t level_count = 1U,
-                             const std::uint32_t layer_count = 1U) {
+                             const std::uint32_t layer_count = 1U,
+                             const std::uint32_t base_layer = 0U) {
     const VkImageMemoryBarrier2 barrier{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = src_stage,
@@ -25,7 +26,7 @@ inline void transition_image(const VkCommandBuffer command_buffer, const VkImage
                 .aspectMask = aspect,
                 .baseMipLevel = base_mip_level,
                 .levelCount = level_count,
-                .baseArrayLayer = 0,
+                .baseArrayLayer = base_layer,
                 .layerCount = layer_count,
             },
     };

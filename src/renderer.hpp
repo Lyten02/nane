@@ -152,6 +152,8 @@ public:
     [[nodiscard]] bool gi_provisioned() const noexcept;
     [[nodiscard]] bool background_gi_supported() const noexcept;
     [[nodiscard]] bool background_gi_enabled() const noexcept;
+    [[nodiscard]] bool background_clouds_enabled() const noexcept;
+    [[nodiscard]] bool background_snow_enabled() const noexcept;
     [[nodiscard]] std::uint32_t gpu_grass_instances() const noexcept;
     [[nodiscard]] float gpu_grass_wind_seconds() const noexcept;
     [[nodiscard]] bool set_lighting_settings(LightingSettings settings) noexcept;

@@ -90,6 +90,8 @@ bool VulkanRenderer::set_lighting_settings(LightingSettings settings) noexcept {
         gi_scene_revision_ = 0;
     if (settings.voxel_gi != lighting_settings_.voxel_gi ||
         (settings.background_gi != lighting_settings_.background_gi && bg_gi_supported()) ||
+        (settings.background_clouds != lighting_settings_.background_clouds && bg_cloud_supported()) ||
+        (settings.background_snow != lighting_settings_.background_snow && bg_snow_supported()) ||
         (settings.voxel_gi && (settings.gi_strength != lighting_settings_.gi_strength ||
                                settings.gi_distance != lighting_settings_.gi_distance ||
                                settings.gi_extent != lighting_settings_.gi_extent)))
@@ -156,10 +158,19 @@ void VulkanRenderer::create_lighting_resources() {
         VK_FILTER_LINEAR, "Cloud density noise", VK_SAMPLER_ADDRESS_MODE_REPEAT, true);
     const auto noise = make_cloud_noise();
     upload_to_device_texture(cloud_noise_, std::as_bytes(std::span{noise}), 4, "Cloud density");
-    cloud_density_cache_.create_storage_volume(*context_, cloud_volume_extent, radiance_format, "Baked cloud density");
-    cloud_shadow_cache_.create_render_target(*context_, cloud_shadow_size, cloud_shadow_size, radiance_format,
+    cloud_density_caches_[0].create_storage_volume(
+        *context_, cloud_volume_extent, radiance_format, "Baked cloud density 0", 0, true);
+    cloud_shadow_caches_[0].create_render_target(
+        *context_, cloud_shadow_size, cloud_shadow_size, radiance_format,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-        VK_FILTER_LINEAR, "Baked cloud sun visibility", 0, true);
+        VK_FILTER_LINEAR, "Baked cloud sun visibility 0", 0, true);
+    {
+        // Dedicated immutable 1x1 fallback so spot_fallback_view_ never aliases cloud_shadow_caches_[0].
+        constexpr std::array<std::uint8_t, 4> zero_pixel{0, 0, 0, 0};
+        spot_fallback_texture_.create(*context_, 1U, 1U, VK_FORMAT_R8G8B8A8_UNORM, "Spot shadow fallback");
+        upload_to_device_texture(spot_fallback_texture_, std::as_bytes(std::span{zero_pixel}), 4U,
+                                 "Spot shadow fallback");
+    }
     constexpr auto host =
         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     voxel_geometry_.create(
@@ -356,6 +367,56 @@ void VulkanRenderer::create_lighting_resources() {
             bg_gi_.local_lights_scratch.reserve(maximum_local_lights);
         }
     }
+    if (context_->compute_queue() != VK_NULL_HANDLE) {
+        const auto dev = context_->device();
+        cloud_density_caches_[1].create_storage_volume(
+            *context_, cloud_volume_extent, radiance_format, "Baked cloud density 1", 0, true);
+        cloud_shadow_caches_[1].create_render_target(
+            *context_, cloud_shadow_size, cloud_shadow_size, radiance_format,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_FILTER_LINEAR, "Baked cloud sun visibility 1", 0, true);
+        const VkCommandPoolCreateInfo pool_info{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = context_->compute_family(),
+        };
+        VK_CHECK(vkCreateCommandPool(
+            dev, &pool_info, nullptr, bg_cloud_.pool.put(dev, vkDestroyCommandPool)));
+        context_->set_debug_name(
+            VK_OBJECT_TYPE_COMMAND_POOL, handle_value(bg_cloud_.pool.get()),
+            "Background cloud compute pool");
+        const VkCommandBufferAllocateInfo cmd_info{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = bg_cloud_.pool.get(),
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1U,
+        };
+        VK_CHECK(vkAllocateCommandBuffers(dev, &cmd_info, &bg_cloud_.cmd));
+        context_->set_debug_name(
+            VK_OBJECT_TYPE_COMMAND_BUFFER, handle_value(bg_cloud_.cmd),
+            "Background cloud compute commands");
+        const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK_CHECK(vkCreateFence(
+            dev, &fence_info, nullptr, bg_cloud_.fence.put(dev, vkDestroyFence)));
+        context_->set_debug_name(
+            VK_OBJECT_TYPE_FENCE, handle_value(bg_cloud_.fence.get()),
+            "Background cloud compute fence");
+        bg_cloud_.lighting_ubo.create(
+            *context_, sizeof(LightingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VMA_MEMORY_USAGE_AUTO, host, "BG cloud lighting uniforms", 0, true);
+        bg_cloud_.density_layouts = {VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
+        bg_cloud_.shadow_layouts = {VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
+        bg_cloud_.published_density_slot = 0U;
+        bg_cloud_.published_shadow_slot = 0U;
+        bg_cloud_.published_tile_origin = {};
+        bg_cloud_.published_cache_width = 0.F;
+        bg_cloud_.published_cache_y = 0.F;
+        bg_cloud_.in_flight = false;
+        bg_cloud_.pending_density = false;
+        bg_cloud_.pending_shadow = false;
+        bg_cloud_.init_wait_frame = 0U;
+        bg_cloud_.mode_bound = false;
+    }
 }
 void VulkanRenderer::create_lighting_descriptor_layout() {
     const std::array bindings{
@@ -406,9 +467,11 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
 }
 void VulkanRenderer::create_lighting_pipelines() {
     const bool has_bg_gi = bg_gi_supported();
+    const bool has_bg_cloud = bg_cloud_supported();
     const bool use_bg_gi = bg_gi_enabled();
     bg_gi_.mode_bound = use_bg_gi;
-    const unsigned sets = (gi_provisioned_ ? 3U : 2U) + (has_bg_gi ? 1U : 0U);
+    bg_cloud_.mode_bound = bg_cloud_enabled();
+    const unsigned sets = (gi_provisioned_ ? 3U : 2U) + (has_bg_gi ? 1U : 0U) + (has_bg_cloud ? 2U : 0U);
     const std::array sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2U * sets},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * (surface_data_.empty() ? 6U : 9U)},
@@ -426,13 +489,13 @@ void VulkanRenderer::create_lighting_pipelines() {
     const auto layout = lighting_layout_.get();
     // The lamp shader requires a 2D array even when the scene has no active lights.
     VkImageViewCreateInfo fallback_view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    fallback_view.image = cloud_shadow_cache_.image();
+    fallback_view.image = spot_fallback_texture_.image();
     fallback_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    fallback_view.format = cloud_shadow_cache_.format();
+    fallback_view.format = spot_fallback_texture_.format();
     fallback_view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VK_CHECK(vkCreateImageView(context_->device(), &fallback_view, nullptr,
                                spot_fallback_view_.put(context_->device(), vkDestroyImageView)));
-    const VkDescriptorImageInfo placeholder{cloud_shadow_cache_.sampler(), spot_fallback_view_.get(),
+    const VkDescriptorImageInfo placeholder{spot_fallback_texture_.sampler(), spot_fallback_view_.get(),
                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     for (auto &frame : frames_) {
         const VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -487,15 +550,17 @@ void VulkanRenderer::create_lighting_pipelines() {
             .dstSet = frame.lighting_descriptor_set, .dstBinding = 18, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &baked_info};
         const std::array cache_images{
-            VkDescriptorImageInfo{cloud_shadow_cache_.sampler(), cloud_shadow_cache_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_density_cache_.view(), VK_IMAGE_LAYOUT_GENERAL},
-            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_shadow_cache_.view(), VK_IMAGE_LAYOUT_GENERAL},
+            VkDescriptorImageInfo{cloud_shadow_caches_[0].sampler(), cloud_shadow_caches_[0].view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_density_caches_[0].view(), VK_IMAGE_LAYOUT_GENERAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_shadow_caches_[0].view(), VK_IMAGE_LAYOUT_GENERAL},
             VkDescriptorImageInfo{
                 use_bg_gi ? bg_gi_.probe_reads[0].sampler() : voxel_probes_.sampler(),
                 use_bg_gi ? bg_gi_.probe_reads[0].view() : voxel_probes_.view(),
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             VkDescriptorImageInfo{VK_NULL_HANDLE, voxel_probes_.view(), VK_IMAGE_LAYOUT_GENERAL}};
         frame.bound_gi_probe_slot = 0U;
+        frame.bound_cloud_density_slot = 0U;
+        frame.bound_cloud_shadow_slot = 0U;
         for (unsigned i = 0; i < cache_images.size(); ++i) {
             const auto& image = cache_images.at(i);
             writes.at(10ULL + i) = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -585,11 +650,12 @@ void VulkanRenderer::create_lighting_pipelines() {
             .dstSet = bg_gi_.descriptor_set, .dstBinding = 18, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &baked_info};
         const std::array cache_images{
-            VkDescriptorImageInfo{cloud_shadow_cache_.sampler(), cloud_shadow_cache_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_density_cache_.view(), VK_IMAGE_LAYOUT_GENERAL},
-            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_shadow_cache_.view(), VK_IMAGE_LAYOUT_GENERAL},
+            VkDescriptorImageInfo{cloud_shadow_caches_[0].sampler(), cloud_shadow_caches_[0].view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_density_caches_[0].view(), VK_IMAGE_LAYOUT_GENERAL},
+            VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_shadow_caches_[0].view(), VK_IMAGE_LAYOUT_GENERAL},
             VkDescriptorImageInfo{bg_gi_.probe_reads[0].sampler(), bg_gi_.probe_reads[0].view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             VkDescriptorImageInfo{VK_NULL_HANDLE, voxel_probes_.view(), VK_IMAGE_LAYOUT_GENERAL}};
+        bg_gi_.bound_cloud_shadow_slot = 0U;
         for (unsigned i = 0; i < cache_images.size(); ++i) {
             const auto& image = cache_images.at(i);
             writes.at(10ULL + i) = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -627,6 +693,39 @@ void VulkanRenderer::create_lighting_pipelines() {
         const VkWriteDescriptorSet fallback{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
             bg_gi_.descriptor_set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &placeholder};
         vkUpdateDescriptorSets(context_->device(), 1, &fallback, 0, nullptr);
+    }
+    if (has_bg_cloud) {
+        for (std::uint32_t s = 0U; s < 2U; ++s) {
+            const VkDescriptorSetAllocateInfo allocation{
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, lighting_pool_.get(), 1U, &layout};
+            VK_CHECK(vkAllocateDescriptorSets(context_->device(), &allocation, &bg_cloud_.descriptor_sets[s]));
+            context_->set_debug_name(
+                VK_OBJECT_TYPE_DESCRIPTOR_SET, handle_value(bg_cloud_.descriptor_sets[s]),
+                s == 0U ? "BG cloud compute descriptors 0" : "BG cloud compute descriptors 1");
+            const VkDescriptorBufferInfo ubo_info{bg_cloud_.lighting_ubo.handle(), 0, sizeof(LightingUniforms)};
+            const VkDescriptorImageInfo noise_info{cloud_noise_.sampler(), cloud_noise_.view(),
+                                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkDescriptorImageInfo density_info{VK_NULL_HANDLE, cloud_density_caches_[s].view(),
+                                                     VK_IMAGE_LAYOUT_GENERAL};
+            const VkDescriptorImageInfo shadow_info{VK_NULL_HANDLE, cloud_shadow_caches_[s].view(),
+                                                    VK_IMAGE_LAYOUT_GENERAL};
+            const std::array writes{
+                VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = bg_cloud_.descriptor_sets[s], .dstBinding = 0U, .descriptorCount = 1U,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ubo_info},
+                VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = bg_cloud_.descriptor_sets[s], .dstBinding = 12U, .descriptorCount = 1U,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &noise_info},
+                VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = bg_cloud_.descriptor_sets[s], .dstBinding = 14U, .descriptorCount = 1U,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &density_info},
+                VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = bg_cloud_.descriptor_sets[s], .dstBinding = 15U, .descriptorCount = 1U,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &shadow_info},
+            };
+            vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(writes.size()),
+                                   writes.data(), 0U, nullptr);
+        }
     }
     const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VoxelPush)};
     const VkPipelineLayoutCreateInfo info{
@@ -1132,11 +1231,14 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
             requests.collect(spot_selector, std::span(local_lights_).first(local_lights_.size() - runtime_light_count_),
                              eye, -rotation[2], night, static_cast<unsigned>(layers));
         }
-        requests.retain_layers(shadows.spots);
+        requests.retain_layers(spot_shadow_->active_spots);
         spot_changed = !shadows.spots.same_layers(requests.selected);
+        spot_shadow_->active_spots.assign(requests.selected);
         shadows.spots.assign(requests.selected);
-        if (shadows.spots.count)
+        if (shadows.spots.count) {
+            spot_shadow_->prepare_static_depth(*context_, size, shadows.spots.count, format);
             shadows.prepare_depth(*context_, frame.lighting_descriptor_set, size, format);
+        }
     }
     const bool local_lights_changed = spot_changed ||
         frame.local_light_revision != local_light_revision_ ||
@@ -1328,7 +1430,16 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         prepare_voxel_cascades(frame, glm::vec3(glm::inverse(view)[3]), dt);
     }
     u.options = glm::vec4(1, lighting_statistics_.ready_cascades ? 1 : 0, lighting_settings_.gi_strength, 1);
+    const glm::vec2 target_tile_origin = cloud_tile_origin_;
+    const LightingUniforms target_cloud_u = u;
+    if (bg_cloud_enabled() && cloud_cache_layout_ready_ &&
+        bg_cloud_.published_cache_width > 0.F && u.cloud_layer.z > 0.F) {
+        const glm::vec2 wind{u.cloud_wind_shadow.x, u.cloud_wind_shadow.y};
+        u.cloud_cache = {bg_cloud_.published_tile_origin + wind,
+                         bg_cloud_.published_cache_width, bg_cloud_.published_cache_y};
+    }
     frame.lighting_uniform_buffer.write(std::as_bytes(std::span{&u, std::size_t{1}}));
+    if (bg_cloud_enabled()) dispatch_bg_cloud_if_ready(target_cloud_u, target_tile_origin);
     if (bg_gi_enabled()) dispatch_bg_gi_if_ready(frame);
 }
 
@@ -1618,19 +1729,32 @@ void VulkanRenderer::record_cloud_cache(VkCommandBuffer command, FrameContext& f
     constexpr auto readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     constexpr auto sampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     constexpr auto read_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bool first_init = false;
     if (!cloud_cache_layout_ready_) {
-        for (auto image : {cloud_density_cache_.image(), cloud_shadow_cache_.image()})
-            transition_image(command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                read_layout, VK_PIPELINE_STAGE_2_NONE, 0, readers, sampled);
+        first_init = true;
+        for (std::size_t s = 0U; s < cloud_density_caches_.size(); ++s) {
+            if (cloud_density_caches_[s].image() != VK_NULL_HANDLE) {
+                transition_image(command, cloud_density_caches_[s].image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, read_layout, VK_PIPELINE_STAGE_2_NONE, 0, readers, sampled);
+                bg_cloud_.density_layouts[s] = read_layout;
+            }
+            if (cloud_shadow_caches_[s].image() != VK_NULL_HANDLE) {
+                transition_image(command, cloud_shadow_caches_[s].image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, read_layout, VK_PIPELINE_STAGE_2_NONE, 0, readers, sampled);
+                bg_cloud_.shadow_layouts[s] = read_layout;
+            }
+        }
         cloud_cache_layout_ready_ = true;
         if (bg_gi_supported()) bg_gi_.cloud_shadow_wait_frame = frame_serial_ + 1U;
+        if (bg_cloud_supported()) bg_cloud_.init_wait_frame = frame_serial_ + 1U;
     }
+    if (!first_init && bg_cloud_enabled()) return;
     const auto& u = lighting_uniforms_;
     if (u.cloud_layer.z <= 0 || u.cloud_cache.z <= 0) return;
     const std::array shape{
         glm::vec4(cloud_tile_origin_, u.cloud_cache.z, u.cloud_layer.z),
         glm::vec4(glm::vec2(u.cloud_variation), u.cloud_storm.z, 0.0F), u.cloud_gradient};
-    const bool density_dirty = shape != baked_cloud_shape_;
+    const bool density_dirty = first_init || shape != baked_cloud_shape_;
     // The normalized density grid is independent of base height, sun, density
     // multiplier and lightning. Ground transmittance additionally depends on
     // layer and receiver heights, optical density and the sun direction.
@@ -1664,9 +1788,12 @@ void VulkanRenderer::record_cloud_cache(VkCommandBuffer command, FrameContext& f
             compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, readers, sampled);
     };
     if (density_dirty) {
-        bake(cloud_density_cache_, cloud_density_bake_.get());
+        bake(cloud_density_caches_[0], cloud_density_bake_.get());
         baked_cloud_shape_ = shape;
         cloud_shadow_valid_ = false;
+        bg_cloud_.published_tile_origin = cloud_tile_origin_;
+        bg_cloud_.published_cache_width = u.cloud_cache.z;
+        bg_cloud_.published_cache_y = u.cloud_cache.w;
         ++lighting_statistics_.cloud_density_bakes;
     }
     if (shadow_dirty) {
@@ -1674,7 +1801,7 @@ void VulkanRenderer::record_cloud_cache(VkCommandBuffer command, FrameContext& f
             wait_bg_gi_idle();
             bg_gi_.cloud_shadow_wait_frame = frame_serial_ + 1U;
         }
-        bake(cloud_shadow_cache_, cloud_shadow_bake_.get());
+        bake(cloud_shadow_caches_[0], cloud_shadow_bake_.get());
         baked_shadow_layer_ = layer;
         cloud_shadow_valid_ = true;
         ++lighting_statistics_.cloud_shadow_bakes;
@@ -1879,6 +2006,300 @@ void VulkanRenderer::record_voxel_light(VkCommandBuffer command, FrameContext &f
         ++lighting_statistics_.radiance_updates;
     }
 }
+bool VulkanRenderer::bg_snow_supported() const noexcept {
+    return context_ && context_->compute_queue() != VK_NULL_HANDLE && snow_mesher_.supported();
+}
+void VulkanRenderer::poll_bg_cloud(bool wait) {
+    if (!bg_cloud_.in_flight) return;
+    const VkFence fence = bg_cloud_.fence.get();
+    if (wait) {
+        VK_CHECK(vkWaitForFences(context_->device(), 1U, &fence, VK_TRUE, UINT64_MAX));
+    } else {
+        const VkResult status = vkGetFenceStatus(context_->device(), fence);
+        if (status == VK_NOT_READY) return;
+        VK_CHECK(status);
+    }
+    bg_cloud_.in_flight = false;
+    if (bg_cloud_.pending_density) {
+        bg_cloud_.published_density_slot = bg_cloud_.pending_density_slot;
+        bg_cloud_.published_tile_origin = bg_cloud_.pending_tile_origin;
+        bg_cloud_.published_cache_width = bg_cloud_.pending_cache_width;
+        bg_cloud_.published_cache_y = bg_cloud_.pending_cache_y;
+        baked_cloud_shape_ = bg_cloud_.pending_cloud_shape;
+        if (!bg_cloud_.pending_shadow) cloud_shadow_valid_ = false;
+        ++lighting_statistics_.cloud_density_bakes;
+        bg_cloud_.pending_density = false;
+    }
+    if (bg_cloud_.pending_shadow) {
+        bg_cloud_.published_shadow_slot = bg_cloud_.pending_shadow_slot;
+        baked_shadow_layer_ = bg_cloud_.pending_shadow_layer;
+        baked_shadow_sun_ = bg_cloud_.pending_shadow_sun;
+        cloud_shadow_valid_ = true;
+        ++lighting_statistics_.cloud_shadow_bakes;
+        bg_cloud_.pending_shadow = false;
+    }
+}
+void VulkanRenderer::wait_bg_cloud_idle() {
+    poll_bg_cloud(true);
+}
+void VulkanRenderer::sync_bg_cloud_mode() {
+    if (!bg_cloud_supported()) return;
+    const bool want = bg_cloud_enabled();
+    if (want == bg_cloud_.mode_bound) return;
+    wait_bg_cloud_idle();
+    wait_bg_gi_idle();
+    std::array<VkFence, max_frames_in_flight> fences{};
+    std::transform(frames_.begin(), frames_.end(), fences.begin(),
+                   [](const FrameContext& f) noexcept { return f.fence; });
+    VK_CHECK(vkWaitForFences(context_->device(), static_cast<std::uint32_t>(fences.size()),
+                             fences.data(), VK_TRUE, UINT64_MAX));
+    for (const auto& f : frames_) {
+        if (f.submitted_serial > completed_graphics_serial_) {
+            completed_graphics_serial_ = f.submitted_serial;
+        }
+    }
+    const VkDescriptorImageInfo density_info{
+        cloud_density_caches_[0].sampler(), cloud_density_caches_[0].view(),
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo shadow_info{
+        cloud_shadow_caches_[0].sampler(), cloud_shadow_caches_[0].view(),
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    std::vector<VkWriteDescriptorSet> writes;
+    writes.reserve(10U);
+    for (auto& f : frames_) {
+        if (f.lighting_descriptor_set != VK_NULL_HANDLE) {
+            writes.push_back(VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = f.lighting_descriptor_set, .dstBinding = 13U, .descriptorCount = 1U,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &shadow_info});
+        }
+        f.bound_cloud_density_slot = 0U;
+        f.bound_cloud_shadow_slot = 0U;
+    }
+    for (auto& aa : anti_aliasing_frames_) {
+        if (aa.descriptor_set != VK_NULL_HANDLE) {
+            writes.push_back(VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = aa.descriptor_set, .dstBinding = 21U, .descriptorCount = 1U,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &density_info});
+        }
+        if (aa.lens_set != VK_NULL_HANDLE) {
+            writes.push_back(VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = aa.lens_set, .dstBinding = 21U, .descriptorCount = 1U,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &density_info});
+        }
+        if (aa.fog_set != VK_NULL_HANDLE) {
+            writes.push_back(VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = aa.fog_set, .dstBinding = 21U, .descriptorCount = 1U,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &shadow_info});
+        }
+        aa.bound_cloud_density_slot = 0U;
+        aa.bound_cloud_shadow_slot = 0U;
+    }
+    if (bg_gi_.descriptor_set != VK_NULL_HANDLE) {
+        writes.push_back(VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = bg_gi_.descriptor_set, .dstBinding = 13U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &shadow_info});
+        bg_gi_.bound_cloud_shadow_slot = 0U;
+    }
+    if (!writes.empty()) {
+        vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(writes.size()),
+                               writes.data(), 0U, nullptr);
+    }
+    bg_cloud_.published_density_slot = 0U;
+    bg_cloud_.published_shadow_slot = 0U;
+    bg_cloud_.published_tile_origin = {};
+    bg_cloud_.published_cache_width = 0.F;
+    bg_cloud_.published_cache_y = 0.F;
+    bg_cloud_.pending_density = false;
+    bg_cloud_.pending_shadow = false;
+    bg_cloud_.init_wait_frame = 0U;
+    cloud_cache_layout_ready_ = false;
+    cloud_shadow_valid_ = false;
+    baked_cloud_shape_ = {};
+    bg_cloud_.mode_bound = want;
+}
+void VulkanRenderer::sync_bg_snow_mode() {
+    if (!bg_snow_supported()) return;
+    const bool want = bg_snow_enabled();
+    if (want == snow_mesher_.async.mode_bound) return;
+    snow_mesher_.wait_idle(&snow_surface_);
+    std::array<VkFence, max_frames_in_flight> fences{};
+    std::transform(frames_.begin(), frames_.end(), fences.begin(),
+                   [](const FrameContext& f) noexcept { return f.fence; });
+    VK_CHECK(vkWaitForFences(context_->device(), static_cast<std::uint32_t>(fences.size()),
+                             fences.data(), VK_TRUE, UINT64_MAX));
+    for (const auto& f : frames_) {
+        if (f.submitted_serial > completed_graphics_serial_) {
+            completed_graphics_serial_ = f.submitted_serial;
+        }
+    }
+    snow_mesher_.async.initialized = false;
+    snow_mesher_.async.published_slot = 0U;
+    snow_mesher_.async.frame_bound_slot = {0U, 0U};
+    snow_mesher_.async.init_wait_frame = 0U;
+    snow_mesher_.async.last_dispatch = {};
+    for (auto& slot : snow_mesher_.slots) {
+        slot.revision = 0U;
+        slot.applied = {};
+        slot.patch_counts = {};
+        slot.pending = false;
+    }
+    for (auto& frame : snow_mesher_.current) {
+        frame.applied = frame.fixed_revision = 0U;
+        frame.count = 0U;
+    }
+    snow_mesher_.async.mode_bound = want;
+}
+void VulkanRenderer::sync_frame_cloud_descriptors(FrameContext& frame, std::size_t frame_index) {
+    if (!bg_cloud_enabled()) return;
+    auto& aa = anti_aliasing_frames_[frame_index];
+    const std::uint32_t d_slot = bg_cloud_.published_density_slot;
+    const std::uint32_t s_slot = bg_cloud_.published_shadow_slot;
+    const VkDescriptorImageInfo density_info{
+        cloud_density_caches_[d_slot].sampler(), cloud_density_caches_[d_slot].view(),
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo shadow_info{
+        cloud_shadow_caches_[s_slot].sampler(), cloud_shadow_caches_[s_slot].view(),
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    std::array<VkWriteDescriptorSet, 4> writes{};
+    std::uint32_t count = 0U;
+    if (frame.bound_cloud_shadow_slot != s_slot) {
+        writes[count++] = VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = frame.lighting_descriptor_set, .dstBinding = 13U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &shadow_info};
+        frame.bound_cloud_shadow_slot = s_slot;
+    }
+    if (aa.descriptor_set != VK_NULL_HANDLE && aa.bound_cloud_density_slot != d_slot) {
+        writes[count++] = VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = aa.descriptor_set, .dstBinding = 21U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &density_info};
+        if (aa.lens_set != VK_NULL_HANDLE) {
+            writes[count++] = VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = aa.lens_set, .dstBinding = 21U, .descriptorCount = 1U,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &density_info};
+        }
+        aa.bound_cloud_density_slot = d_slot;
+    }
+    if (aa.fog_set != VK_NULL_HANDLE && aa.bound_cloud_shadow_slot != s_slot) {
+        writes[count++] = VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = aa.fog_set, .dstBinding = 21U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &shadow_info};
+        aa.bound_cloud_shadow_slot = s_slot;
+    }
+    if (count > 0U) {
+        vkUpdateDescriptorSets(context_->device(), count, writes.data(), 0U, nullptr);
+    }
+}
+void VulkanRenderer::dispatch_bg_cloud_if_ready(const LightingUniforms& target_u, glm::vec2 target_tile_origin) {
+    if (!bg_cloud_enabled() || bg_cloud_.in_flight || !cloud_cache_layout_ready_ ||
+        completed_graphics_serial_ < bg_cloud_.init_wait_frame) {
+        return;
+    }
+    if (target_u.cloud_layer.z <= 0.F || target_u.cloud_cache.z <= 0.F) return;
+    const std::array shape{
+        glm::vec4(target_tile_origin, target_u.cloud_cache.z, target_u.cloud_layer.z),
+        glm::vec4(glm::vec2(target_u.cloud_variation), target_u.cloud_storm.z, 0.0F), target_u.cloud_gradient};
+    const bool density_dirty = shape != baked_cloud_shape_;
+    const glm::vec4 layer{target_u.cloud_layer.x, target_u.cloud_layer.y, target_u.cloud_layer.w, target_u.cloud_cache.w};
+    const glm::vec3 sun{target_u.sun_direction_intensity};
+    bool shadow_dirty = false;
+    glm::vec4 next_shadow_sun = baked_shadow_sun_;
+    if (target_u.cloud_wind_shadow.z > 0.F && sun.y > 0.001F) {
+        const glm::vec2 slope{sun.x / sun.y, sun.z / sun.y};
+        const float height = std::max(target_u.cloud_layer.y, std::abs(target_u.cloud_variation.w - target_u.cloud_cache.w));
+        const float step = std::clamp(.025F * target_u.cloud_layer.y, 12.F, 160.F);
+        const bool black = cloud_deck_blocks_range(target_u, target_u.cloud_cache.w - step, target_u.cloud_cache.w + step);
+        shadow_dirty = !cloud_shadow_valid_ || density_dirty || black != (baked_shadow_sun_.z > 0.F) ||
+            (!black && (layer != baked_shadow_layer_ ||
+             glm::length(slope - glm::vec2(baked_shadow_sun_)) * height > 0.25F * target_u.cloud_cache.z / cloud_shadow_size));
+        if (shadow_dirty) next_shadow_sun = {slope, black ? 1.F : 0.F, 0.F};
+    }
+    if (!density_dirty && !shadow_dirty) return;
+
+    const std::uint32_t write_density = 1U - bg_cloud_.published_density_slot;
+    const std::uint32_t write_shadow = 1U - bg_cloud_.published_shadow_slot;
+    const bool can_write_density =
+        bg_cloud_.density_layouts[write_density] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+        (anti_aliasing_frames_[0].descriptor_set == VK_NULL_HANDLE ||
+         anti_aliasing_frames_[0].bound_cloud_density_slot != write_density) &&
+        (anti_aliasing_frames_[1].descriptor_set == VK_NULL_HANDLE ||
+         anti_aliasing_frames_[1].bound_cloud_density_slot != write_density);
+    const bool can_write_shadow =
+        bg_cloud_.shadow_layouts[write_shadow] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+        frames_[0].bound_cloud_shadow_slot != write_shadow &&
+        frames_[1].bound_cloud_shadow_slot != write_shadow &&
+        (anti_aliasing_frames_[0].fog_set == VK_NULL_HANDLE ||
+         anti_aliasing_frames_[0].bound_cloud_shadow_slot != write_shadow) &&
+        (anti_aliasing_frames_[1].fog_set == VK_NULL_HANDLE ||
+         anti_aliasing_frames_[1].bound_cloud_shadow_slot != write_shadow) &&
+        (!bg_gi_.in_flight || bg_gi_.bound_cloud_shadow_slot != write_shadow);
+    const bool do_density = density_dirty && can_write_density;
+    bool do_shadow = shadow_dirty && can_write_shadow;
+    if (density_dirty && !do_density) do_shadow = false;
+    if (!do_density && !do_shadow) return;
+
+    bg_cloud_.lighting_ubo.write(std::as_bytes(std::span{&target_u, std::size_t{1}}));
+    const auto dev = context_->device();
+    VK_CHECK(vkResetCommandPool(dev, bg_cloud_.pool.get(), 0U));
+    const VkCommandBufferBeginInfo begin_info{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(bg_cloud_.cmd, &begin_info));
+    const auto bake_async = [&](GpuTexture& tex, VkDescriptorSet set, VkPipeline pipeline) {
+        transition_image(bg_cloud_.cmd, tex.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_2_NONE, 0, compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        vkCmdBindDescriptorSets(bg_cloud_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                lighting_compute_layout_.get(), 0U, 1U, &set, 0U, nullptr);
+        vkCmdBindPipeline(bg_cloud_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdDispatch(bg_cloud_.cmd, (tex.width() + 7U) / 8U, (tex.height() + 7U) / 8U, 1U);
+        transition_image(bg_cloud_.cmd, tex.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_NONE, 0);
+    };
+    bg_cloud_.pending_density = do_density;
+    bg_cloud_.pending_shadow = do_shadow;
+    if (do_density) {
+        bake_async(cloud_density_caches_[write_density], bg_cloud_.descriptor_sets[write_density],
+                   cloud_density_bake_.get());
+        bg_cloud_.pending_density_slot = write_density;
+        bg_cloud_.pending_tile_origin = target_tile_origin;
+        bg_cloud_.pending_cache_width = target_u.cloud_cache.z;
+        bg_cloud_.pending_cache_y = target_u.cloud_cache.w;
+        bg_cloud_.pending_cloud_shape = shape;
+    }
+    if (do_shadow) {
+        bake_async(cloud_shadow_caches_[write_shadow], bg_cloud_.descriptor_sets[write_shadow],
+                   cloud_shadow_bake_.get());
+        bg_cloud_.pending_shadow_slot = write_shadow;
+        bg_cloud_.pending_shadow_layer = layer;
+        bg_cloud_.pending_shadow_sun = next_shadow_sun;
+    }
+    VK_CHECK(vkEndCommandBuffer(bg_cloud_.cmd));
+    const VkFence fence = bg_cloud_.fence.get();
+    VK_CHECK(vkResetFences(dev, 1U, &fence));
+    const VkCommandBufferSubmitInfo cmd_info{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = bg_cloud_.cmd,
+    };
+    const VkSubmitInfo2 submit{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1U,
+        .pCommandBufferInfos = &cmd_info,
+    };
+    VK_CHECK(vkQueueSubmit2(context_->compute_queue(), 1U, &submit, fence));
+    bg_cloud_.in_flight = true;
+}
 void VulkanRenderer::poll_bg_gi(bool wait) {
     if (!bg_gi_.in_flight) return;
     const VkFence fence = bg_gi_.fence.get();
@@ -2031,6 +2452,17 @@ void VulkanRenderer::dispatch_bg_gi_if_ready(const FrameContext& frame) {
     }
 
     const auto dev = context_->device();
+    if (bg_cloud_supported() && bg_gi_.bound_cloud_shadow_slot != bg_cloud_.published_shadow_slot) {
+        const auto& shadow = cloud_shadow_caches_[bg_cloud_.published_shadow_slot];
+        const VkDescriptorImageInfo info{
+            shadow.sampler(), shadow.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkWriteDescriptorSet write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = bg_gi_.descriptor_set, .dstBinding = 13U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &info};
+        vkUpdateDescriptorSets(dev, 1U, &write, 0U, nullptr);
+        bg_gi_.bound_cloud_shadow_slot = bg_cloud_.published_shadow_slot;
+    }
     VK_CHECK(vkResetCommandPool(dev, bg_gi_.pool.get(), 0U));
     const VkCommandBufferBeginInfo begin_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -2107,6 +2539,16 @@ void VulkanRenderer::dispatch_bg_gi_if_ready(const FrameContext& frame) {
     ++bg_gi_.packets_submitted;
 }
 void VulkanRenderer::destroy_lighting() noexcept {
+    if (bg_cloud_.in_flight && context_ && context_->device() != VK_NULL_HANDLE &&
+        bg_cloud_.fence.get() != VK_NULL_HANDLE) {
+        const VkFence fence = bg_cloud_.fence.get();
+        (void)vkWaitForFences(context_->device(), 1U, &fence, VK_TRUE, UINT64_MAX);
+        bg_cloud_.in_flight = false;
+    }
+    bg_cloud_.lighting_ubo.destroy();
+    bg_cloud_.fence.reset();
+    bg_cloud_.pool.reset();
+    bg_cloud_ = {};
     if (bg_gi_.in_flight && context_ && context_->device() != VK_NULL_HANDLE &&
         bg_gi_.fence.get() != VK_NULL_HANDLE) {
         const VkFence fence = bg_gi_.fence.get();
@@ -2140,8 +2582,9 @@ void VulkanRenderer::destroy_lighting() noexcept {
     spot_fallback_view_.reset();
     for (auto& map : snow_maps_) map.destroy();
     cloud_noise_.destroy();
-    cloud_density_cache_.destroy();
-    cloud_shadow_cache_.destroy();
+    spot_fallback_texture_.destroy();
+    for (auto& tex : cloud_density_caches_) tex.destroy();
+    for (auto& tex : cloud_shadow_caches_) tex.destroy();
     cloud_cache_layout_ready_ = false;
     cloud_shadow_valid_ = false;
     baked_cloud_shape_ = {};

@@ -562,14 +562,31 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
         }
     }
     if (data_changed || skin_draws_changed || pose_changed) {
-        for (auto& slot : skinned_node_slots_) slot.posed_bounds.reset();
+        const bool full_skin_refresh = data_changed || skin_draws_changed;
+        for (auto& slot : skinned_node_slots_) {
+            if (full_skin_refresh || slot.bounds_pose_revision != slot.pose_revision) {
+                slot.posed_bounds.reset();
+            }
+        }
         for (const auto draw_index : skinned_bounds_draws_) {
             const auto& draw = editor_model_draws_[draw_index];
+            if (!full_skin_refresh) {
+                if (!draw.uses_skinned_pool) continue;
+                const auto slot_index = find_skinned_slot_index(draw.node_id);
+                if (slot_index &&
+                    skinned_node_slots_[*slot_index].bounds_pose_revision ==
+                        skinned_node_slots_[*slot_index].pose_revision) {
+                    continue;
+                }
+            }
             const Bounds local = posed_submesh_bounds(draw);
             for (auto i = draw.first_instance; i < draw.first_instance + draw.instance_count; ++i) {
                 const auto& instance = editor_scene_instances_[i];
                 world_bounds_[i] = transform_bounds(local, instance.model_row_0, instance.model_row_1, instance.model_row_2);
             }
+        }
+        for (auto& slot : skinned_node_slots_) {
+            slot.bounds_pose_revision = slot.pose_revision;
         }
     }
     bounds_hierarchy_active_ = false;
