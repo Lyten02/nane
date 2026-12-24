@@ -6320,6 +6320,7 @@ void VulkanRenderer::destroy_anti_aliasing_targets() noexcept {
 #endif
     destroy_subsurface_targets();
     for (auto& resources : anti_aliasing_frames_) {
+        resources.precipitation.destroy();
         resources.msaa.selection_mask.destroy();
         resources.msaa.depth.destroy();
         resources.msaa.color.destroy();
@@ -6810,6 +6811,12 @@ void VulkanRenderer::create_descriptors() {
 #endif
 }
 
+// This is the existing direct path's maximum candidate count. Keep the
+// dispatch, allocation and direct fallback on exactly the same budget.
+static constexpr std::uint32_t snow_candidate_capacity = 52'000;
+static constexpr VkDeviceSize precipitation_bytes =
+    sizeof(VkDrawIndirectCommand) + VkDeviceSize{64} * snow_candidate_capacity;
+
 void VulkanRenderer::create_anti_aliasing_descriptors() {
     destroy_anti_aliasing_descriptors();
     const std::uint32_t set_count = max_frames_in_flight * (fog_supported_ ? 3U : 1U);
@@ -7090,6 +7097,18 @@ void VulkanRenderer::create_anti_aliasing_descriptors() {
             vkUpdateDescriptorSets(context_->device(), static_cast<unsigned>(alternate.size()), alternate.data(), 0, nullptr);
             // Fog uses a separate set so the post layout stays within its sampler budget.
             resources.fog_set = sets[max_frames_in_flight + index];
+            if (snow_cull_.get()) {
+                auto& output = resources.precipitation;
+                if (!output) output.create(*context_, precipitation_bytes,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0,
+                    "Visible precipitation and indirect command");
+                const VkDescriptorBufferInfo info{output.handle(), 0, output.size()};
+                const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = resources.fog_set, .dstBinding = 25, .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &info};
+                vkUpdateDescriptorSets(context_->device(), 1, &write, 0, nullptr);
+            }
             const VkDescriptorImageInfo atlas{shadow_for(index).sampler(), shadow_for(index).view(),
                 VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
             // The medium pass samples projected cloud transmission instead of the density volume.
@@ -7231,7 +7250,8 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
     constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     constexpr auto read = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
     constexpr auto write = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-    constexpr auto sample = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    constexpr auto sample = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     const bool first = point_shadow_layout_ == VK_IMAGE_LAYOUT_UNDEFINED;
     const VkExtent2D size{point_shadow_map_.width(), point_shadow_map_.height()};
     const auto begin = [&] {
@@ -8650,6 +8670,38 @@ void VulkanRenderer::record_bloom_upsample(VkCommandBuffer command, VkExtent2D e
     }
 }
 
+void VulkanRenderer::record_snow_cull(VkCommandBuffer command, const AntiAliasingFrameResources& resources,
+                                      std::uint32_t candidates) const {
+    const auto buffer = resources.precipitation.handle();
+    const auto publish = [&](VkPipelineStageFlags2 src, VkAccessFlags2 from,
+                             VkPipelineStageFlags2 dst, VkAccessFlags2 to, VkDeviceSize size) {
+        const VkBufferMemoryBarrier2 barrier{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = src, .srcAccessMask = from, .dstStageMask = dst, .dstAccessMask = to,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = buffer, .offset = 0, .size = size};
+        const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &barrier};
+        vkCmdPipelineBarrier2(command, &dependency);
+    };
+    // Frame fences own reuse. Only reset the header, never read the count back.
+    constexpr VkDrawIndirectCommand empty{3, 0, 0, 0};
+    // vkCmdUpdateBuffer executes at CLEAR, not COPY, in synchronization2.
+    vkCmdUpdateBuffer(command, buffer, 0, sizeof(empty), &empty);
+    constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    constexpr auto write = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    publish(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, compute,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | write, sizeof(empty));
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, snow_cull_.get());
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, post_process_pipeline_layout_,
+                            0, 1, &resources.fog_set, 0, nullptr);
+    vkCmdPushConstants(command, post_process_pipeline_layout_,
+        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(candidates), &candidates);
+    vkCmdDispatch(command, (candidates + 63U) / 64U, 1, 1);
+    publish(compute | VK_PIPELINE_STAGE_2_CLEAR_BIT, write | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT, VK_WHOLE_SIZE);
+}
+
 void VulkanRenderer::record_depth_effect(
     const VkCommandBuffer command_buffer,
     AntiAliasingFrameResources& resources,
@@ -8748,11 +8800,14 @@ void VulkanRenderer::record_depth_effect(
         pipeline->bind(command_buffer);
         vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             post_process_pipeline_layout_, 0U, 1U,
-            (pipeline == snow_pipeline_ || pipeline == point_volume_pipeline_ || pipeline == fog_pipeline_ || pipeline == fog_trace_pipeline_ || pipeline == fog_resolve_pipeline_)
+            (pipeline == snow_pipeline_ || pipeline == indirect_snow_pipeline_ || pipeline == point_volume_pipeline_ || pipeline == fog_pipeline_ || pipeline == fog_trace_pipeline_ || pipeline == fog_resolve_pipeline_)
                 ? &resources.fog_set : &input_set, 0U, nullptr);
         if (!constants.empty()) vkCmdPushConstants(command_buffer, post_process_pipeline_layout_,
             VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0U, static_cast<std::uint32_t>(constants.size()), constants.data());
-        vkCmdDraw(command_buffer, vertices, instances, 0U, first_instance);
+        if (pipeline == indirect_snow_pipeline_)
+            vkCmdDrawIndirect(command_buffer, resources.precipitation.handle(), 0, 1, sizeof(VkDrawIndirectCommand));
+        else
+            vkCmdDraw(command_buffer, vertices, instances, 0U, first_instance);
     }
     resources.effects_open = !trace && keep_color_attachment;
     if (!resources.effects_open) vkCmdEndRendering(command_buffer);
@@ -9232,7 +9287,7 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
     input.read(
         reinterpret_cast<char*>(words.data()),
         static_cast<std::streamsize>(byte_count));
-    if (project_surface && !has_shader_main(words, path.stem().extension() == ".vert",path==snow_work_shader)) {
+    if (project_surface && !has_shader_main(words, path.stem().extension() == ".vert", path.stem().extension() == ".comp")) {
         std::cerr << "Invalid project surface shader: " << full_path << '\n';
         fatal("Project surface shader has no matching main entry point.");
     }
@@ -9430,7 +9485,7 @@ void VulkanRenderer::create_pipeline() {
     VK_CHECK(vkCreatePipelineLayout(
         context_->device(), &layout_info, nullptr, &pipeline_layout_));
 
-    std::array<VkDescriptorSetLayoutBinding, 25>
+    std::array<VkDescriptorSetLayoutBinding, 26>
         anti_aliasing_bindings{};
     for (std::size_t binding = 0; binding < 6U; ++binding) {
         anti_aliasing_bindings[binding] =
@@ -9519,6 +9574,10 @@ void VulkanRenderer::create_pipeline() {
     anti_aliasing_bindings[22] = {22U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
     anti_aliasing_bindings[24] = {24U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     anti_aliasing_bindings[23] = {23U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    for (unsigned binding : {4U, 7U, 18U, 19U, 20U, 22U})
+        anti_aliasing_bindings[binding].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+    anti_aliasing_bindings[25] = {25U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+        VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT, nullptr};
     const VkDescriptorSetLayoutCreateInfo
         anti_aliasing_descriptor_info{
             .sType =
@@ -11495,6 +11554,25 @@ void VulkanRenderer::create_pipeline() {
                 cloud_blend, VK_FORMAT_UNDEFINED, "Volumetric clouds");
         snow_pipeline_ = create_fullscreen_pipeline("snowfall.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven snow", cached_shader("snowfall.vert.spv"));
+        const auto force_direct = SDL_getenv("NANE_PRECIPITATION_DIRECT");
+        if (!surface_shader_directory_.empty() && !(force_direct && std::string_view(force_direct) == "1") &&
+            std::filesystem::is_regular_file(surface_shader_directory_ / snowfall_cull) &&
+            std::filesystem::is_regular_file(surface_shader_directory_ / snowfall_draw)) {
+            const auto module = load_shader(snowfall_cull);
+            const VkComputePipelineCreateInfo info{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                          .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module.get(), .pName = "main"},
+                .layout = post_process_pipeline_layout_};
+            VK_CHECK(vkCreateComputePipelines(context_->device(), pipeline_cache_, 1, &info, nullptr,
+                snow_cull_.put(context_->device(), vkDestroyPipeline)));
+            context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(snow_cull_.get()), "Precipitation culling");
+            indirect_snow_pipeline_ = create_fullscreen_pipeline("snowfall.frag.spv", aa_color_format,
+                post_process_pipeline_layout_, fog_blend_attachment, VK_FORMAT_UNDEFINED,
+                "Visible precipitation", cached_shader(snowfall_draw));
+            std::clog << "Project precipitation: compute + indirect draw\n";
+        } else {
+            std::clog << "Project precipitation: direct draw\n";
+        }
         rain_pipeline_ = create_fullscreen_pipeline("rain.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven rain", cached_shader("rain.vert.spv"));
         auto additive = cloud_blend;
@@ -11874,6 +11952,8 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     cloud_trace_pipeline_ = nullptr;
     cloud_resolve_pipeline_ = nullptr;
     rain_pipeline_ = nullptr;
+    snow_cull_.reset();
+    indirect_snow_pipeline_ = nullptr;
     snow_pipeline_ = nullptr;
     point_shadow_pipeline_ = nullptr;
     point_cutout_spom_pipeline_ = nullptr;
@@ -12070,6 +12150,12 @@ bool VulkanRenderer::draw_frame(
     VK_CHECK(vkWaitForFences(
         context_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX));
     timings.fence_wait_ms = milliseconds(begin, Clock::now());
+    if (frame.submitted_serial > completed_graphics_serial_) {
+        completed_graphics_serial_ = frame.submitted_serial;
+    }
+    sync_bg_gi_mode();
+    poll_bg_gi(false);
+    sync_frame_gi_probe_descriptor(frame);
     if (mode_ == RunMode::instancing) {
         const auto capacity = static_cast<std::uint32_t>(instance_buffer_.size() / sizeof(InstanceData));
         if (instancing_count_ > capacity)
@@ -12274,6 +12360,7 @@ bool VulkanRenderer::draw_frame(
     };
     begin = Clock::now();
     VK_CHECK(vkQueueSubmit2(context_->graphics_queue(), 1, &submit_info, frame.fence));
+    frame.submitted_serial = frame_serial_ + 1U;
     timings.queue_submit_ms = milliseconds(begin, Clock::now());
 #if NANE_EDITOR_ENABLED
     if (editor_scene_visible_ && authored_scene_enabled_ && mode_ != RunMode::instancing) {
@@ -12790,7 +12877,8 @@ void VulkanRenderer::record_commands(
                 VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_NONE,
                 VK_ACCESS_2_NONE,
-                VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             live_shadow_layout() = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
         }
@@ -12815,26 +12903,52 @@ void VulkanRenderer::record_commands(
 #endif
     record_point_shadows(command_buffer, frame);
     record_cloud_cache(command_buffer, frame);
-    const bool geometry_update = gi_provisioned_ && lighting_settings_.dynamic && voxel_job_active_ &&
-                                 lighting_settings_.voxel_gi && mode_ != RunMode::instancing;
-    const bool light_update = gi_provisioned_ && voxel_light_due_ && lighting_settings_.voxel_gi &&
-                              mode_ != RunMode::instancing;
-    // ALL_COMMANDS timestamps bracket a pass spanning compute and volume initialization.
-    // No query wait/readback is added; inactive GI records no timestamp commands.
-    if (frame.timestamp_queries && geometry_update)
-        vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                             frame.timestamp_queries, timestamp_voxel_geometry_begin);
-    record_voxel_geometry(command_buffer, frame);
-    if (frame.timestamp_queries && geometry_update)
-        vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                             frame.timestamp_queries, timestamp_voxel_geometry_end);
-    if (frame.timestamp_queries && light_update)
-        vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                             frame.timestamp_queries, timestamp_voxel_light_begin);
-    record_voxel_light(command_buffer, frame);
-    if (frame.timestamp_queries && light_update)
-        vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                             frame.timestamp_queries, timestamp_voxel_light_end);
+    if (bg_gi_enabled()) {
+        if (bg_gi_.probe_read_layouts[0] == VK_IMAGE_LAYOUT_UNDEFINED) {
+            constexpr VkClearColorValue zero{};
+            constexpr VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U};
+            for (std::size_t i = 0; i < bg_gi_.probe_reads.size(); ++i) {
+                auto& tex = bg_gi_.probe_reads[i];
+                transition_image(command_buffer, tex.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_NONE, 0,
+                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                vkCmdClearColorImage(command_buffer, tex.image(),
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1U, &range);
+                transition_image(command_buffer, tex.image(), VK_IMAGE_ASPECT_COLOR_BIT,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                bg_gi_.probe_read_layouts[i] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+            bg_gi_.probe_init_wait_frame = frame_serial_ + 1U;
+        }
+        frame.voxel_geometry_was_updated = false;
+        frame.voxel_light_was_updated = false;
+    } else {
+        const bool geometry_update = gi_provisioned_ && lighting_settings_.dynamic && voxel_job_active_ &&
+                                     lighting_settings_.voxel_gi && mode_ != RunMode::instancing;
+        const bool light_update = gi_provisioned_ && voxel_light_due_ && lighting_settings_.voxel_gi &&
+                                  mode_ != RunMode::instancing;
+        // ALL_COMMANDS timestamps bracket a pass spanning compute and volume initialization.
+        // No query wait/readback is added; inactive GI records no timestamp commands.
+        if (frame.timestamp_queries && geometry_update)
+            vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                 frame.timestamp_queries, timestamp_voxel_geometry_begin);
+        record_voxel_geometry(command_buffer, frame);
+        if (frame.timestamp_queries && geometry_update)
+            vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                 frame.timestamp_queries, timestamp_voxel_geometry_end);
+        if (frame.timestamp_queries && light_update)
+            vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                 frame.timestamp_queries, timestamp_voxel_light_begin);
+        record_voxel_light(command_buffer, frame);
+        if (frame.timestamp_queries && light_update)
+            vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                 frame.timestamp_queries, timestamp_voxel_light_end);
+    }
     const bool cluster_local_lights =
         local_light_backend_actual() == LocalLightBackend::clustered;
     if (cluster_local_lights && frame.timestamp_queries != VK_NULL_HANDLE) {
@@ -14616,7 +14730,10 @@ void VulkanRenderer::record_commands(
                 timestamp_geometry_end);
         }
 
-        if (temporal || subsurface_active || (lens_active && camera_focus_state_.active)) {
+        const auto flakes = snow_active() ? static_cast<std::uint32_t>(
+            snow_candidate_capacity * std::clamp(displayed_weather_.snowfall, 0.F, 1.F)) : 0U;
+        const bool indirect_snow = flakes && snow_cull_.get();
+        if (indirect_snow || temporal || subsurface_active || (lens_active && camera_focus_state_.active)) {
             // The depth attachment already contains displaced surfaces and water.
             transition_tracked_image(command_buffer, aa_resources.depth_attachment,
                 aa_resources.depth_attachment_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -14625,6 +14742,7 @@ void VulkanRenderer::record_commands(
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, previous_read_stages,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
+        if (indirect_snow) record_snow_cull(command_buffer, aa_resources, flakes);
         const bool has_color_depth_effects =
             wboit_recorded || scene_effects_active || clouds_active() ||
             volume_count != 0U || fog_active() || snow_active() || rain_active();
@@ -14737,15 +14855,16 @@ void VulkanRenderer::record_commands(
         // Composite distant snow extinction behind local sources. Otherwise
         // the same shaft disappears exactly at the silhouette of a building
         // against opaque distant haze. Flakes stay in front of the shaft.
-        const bool split_snow = volume_count != 0U && snow_active();
+        const bool split_snow = (indirect_snow || volume_count != 0U) && snow_active();
         if (split_snow)
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 3, 1, true);
         if (volume_count != 0U) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_,
                 point_volume_pipeline_, {}, false, 6, volume_count, true, counts.z - shadowed);
         }
-        if (snow_active()) {
-            const auto flakes = static_cast<std::uint32_t>(52'000.0F * displayed_weather_.snowfall);
+        if (indirect_snow) {
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, indirect_snow_pipeline_, {}, false, 3, 1, true);
+        } else if (snow_active()) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 3, flakes + (split_snow ? 0U : 1U), true, split_snow ? 1U : 0U);
         }
         if (rain_active()) {

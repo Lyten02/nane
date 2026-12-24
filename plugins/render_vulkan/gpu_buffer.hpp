@@ -25,7 +25,8 @@ public:
         VmaMemoryUsage memory_usage,
         VmaAllocationCreateFlags allocation_flags = 0,
         std::string_view debug_name = {},
-        VkDeviceSize min_alignment = 0);
+        VkDeviceSize min_alignment = 0,
+        bool share_compute = false);
     void destroy() noexcept;
 
     void write(std::span<const std::byte> bytes, VkDeviceSize offset = 0);

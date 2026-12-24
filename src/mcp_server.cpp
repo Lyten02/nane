@@ -627,6 +627,7 @@ void append_performance_tools(Json& tools) {
             Json{{"hour", Json{{"type", "number"}, {"minimum", 0}, {"exclusiveMaximum", 24}}},
                  {"cycle", Json{{"type", "boolean"}}},
                  {"gi", Json{{"type", "boolean"}}},
+                 {"background_gi", Json{{"type", "boolean"}}},
                  {"gi_distance", Json{{"type", "number"}, {"minimum", 0}, {"maximum", gi_max_distance}}},
                  {"gi_strength", Json{{"type", "number"}, {"minimum", 0}, {"maximum", 4}}}},
             Json::array({"hour", "cycle", "gi"})),
@@ -5639,9 +5640,10 @@ void append_performance_tools(Json& tools) {
         return true;
     }
     if (name == "lighting.set") {
+        const bool has_bg_gi = arguments.contains("background_gi");
         const bool has_strength = arguments.contains("gi_strength");
         const bool has_distance = arguments.contains("gi_distance");
-        if (arguments.size() != 3U + has_strength + has_distance || !arguments.contains("hour") ||
+        if (arguments.size() != 3U + has_bg_gi + has_strength + has_distance || !arguments.contains("hour") ||
             !arguments["hour"].is_number() || !arguments.contains("cycle") ||
             !arguments["cycle"].is_boolean() || !arguments.contains("gi") ||
             !arguments["gi"].is_boolean()) {
@@ -5657,6 +5659,14 @@ void append_performance_tools(Json& tools) {
         command.lighting.hour = hour;
         command.lighting.cycle = arguments["cycle"].get<bool>();
         command.lighting.voxel_gi = arguments["gi"].get<bool>();
+        if (has_bg_gi) {
+            if (!arguments["background_gi"].is_boolean()) {
+                error = "background_gi must be a boolean";
+                return false;
+            }
+            command.background_gi_supplied = true;
+            command.lighting.background_gi = arguments["background_gi"].get<bool>();
+        }
         if (has_distance) {
             const auto distance = get_finite_float(arguments, "gi_distance", 0, gi_max_distance);
             if (!distance) {

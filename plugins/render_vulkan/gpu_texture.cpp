@@ -173,7 +173,8 @@ void GpuTexture::create_render_target(
     const VkImageUsageFlags usage,
     const VkImageAspectFlags aspect_mask,
     const VkFilter filter,
-    const std::string_view debug_name, const std::uint32_t array_layers) {
+    const std::string_view debug_name, const std::uint32_t array_layers,
+    const bool share_compute) {
     create_impl(
         context,
         width,
@@ -187,7 +188,7 @@ void GpuTexture::create_render_target(
         VK_FALSE,
         VK_COMPARE_OP_ALWAYS,
         VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
-        debug_name, 1U, VK_SAMPLE_COUNT_1_BIT, true, array_layers);
+        debug_name, 1U, VK_SAMPLE_COUNT_1_BIT, true, array_layers, share_compute);
 }
 
 void GpuTexture::create_multisampled_render_target(
@@ -226,16 +227,30 @@ void GpuTexture::create_storage_pyramid(
 }
 
 void GpuTexture::create_storage_volume(VulkanContext& context, VkExtent3D extent,
-                                       VkFormat format, std::string_view name) {
+                                       VkFormat format, std::string_view name,
+                                       VkImageUsageFlags extra_usage,
+                                       bool share_compute) {
     create_impl(context, extent.width, extent.height, 1, format,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | extra_usage,
                 VK_IMAGE_ASPECT_COLOR_BIT, VK_FILTER_LINEAR,
                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_FALSE, VK_COMPARE_OP_ALWAYS,
-                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, name, extent.depth);
+                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, name, extent.depth,
+                VK_SAMPLE_COUNT_1_BIT, true, 0, share_compute);
+}
+
+void GpuTexture::create_probe_read_volume(VulkanContext& context, VkExtent3D extent,
+                                          VkFormat format, std::string_view name,
+                                          bool share_compute) {
+    create_impl(context, extent.width, extent.height, 1, format,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                VK_IMAGE_ASPECT_COLOR_BIT, VK_FILTER_LINEAR,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_FALSE, VK_COMPARE_OP_ALWAYS,
+                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, name, extent.depth,
+                VK_SAMPLE_COUNT_1_BIT, true, 0, share_compute);
 }
 
 void GpuTexture::create_volume(VulkanContext &context, std::uint32_t size, std::uint32_t mips,
-                               VkFormat format, std::string_view name) {
+                               VkFormat format, std::string_view name, bool share_compute) {
     // Use depth >= 2 so the view remains 3D even for the disabled dummy volume.
     if (size < 2 || size > context.properties().limits.maxImageDimension3D)
         fatal("Invalid voxel volume extent");
@@ -244,7 +259,8 @@ void GpuTexture::create_volume(VulkanContext &context, std::uint32_t size, std::
                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT, VK_FILTER_LINEAR,
                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_FALSE, VK_COMPARE_OP_ALWAYS,
-                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, name, size);
+                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, name, size,
+                VK_SAMPLE_COUNT_1_BIT, true, 0, share_compute);
 }
 
 void GpuTexture::create_sampled_volume(
@@ -253,7 +269,8 @@ void GpuTexture::create_sampled_volume(
     const VkFormat format,
     const VkFilter filter,
     const std::string_view debug_name,
-    const VkSamplerAddressMode address_mode) {
+    const VkSamplerAddressMode address_mode,
+    const bool share_compute) {
     if (size < 2U || size > context.properties().limits.maxImageDimension3D) {
         fatal("Invalid sampled volume extent");
     }
@@ -262,7 +279,7 @@ void GpuTexture::create_sampled_volume(
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         VK_IMAGE_ASPECT_COLOR_BIT, filter, address_mode,
         VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
-        debug_name, size);
+        debug_name, size, VK_SAMPLE_COUNT_1_BIT, true, 0, share_compute);
 }
 
 void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
@@ -273,7 +290,8 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
                              const VkCompareOp compare_op, const VkBorderColor border_color,
                              const std::string_view debug_name, const std::uint32_t depth,
                              const VkSampleCountFlagBits samples, const bool linear_mipmaps,
-                             const std::uint32_t array_layers) {
+                             const std::uint32_t array_layers,
+                             const bool share_compute) {
     destroy();
     if (width == 0U || height == 0U || mip_levels == 0U) {
         fatal("Attempted to create a zero-sized GPU texture.");
@@ -302,6 +320,9 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
     const auto layers = array_layers ? array_layers : 1U;
     if (array_layers && (depth != 1 || layers > context.properties().limits.maxImageArrayLayers))
         fatal("Unsupported texture array dimensions");
+    const std::uint32_t families[]{context.queue_families().graphics, context.compute_family()};
+    const bool concurrent = share_compute && context.compute_queue() != VK_NULL_HANDLE &&
+                            context.compute_family() != context.queue_families().graphics;
     const VkImageCreateInfo image_info{
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
@@ -314,9 +335,9 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
         .samples = samples,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
+        .sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrent ? 2U : 0U,
+        .pQueueFamilyIndices = concurrent ? families : nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
     const VmaAllocationCreateInfo allocation_info{

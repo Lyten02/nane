@@ -61,18 +61,26 @@ public:
         VkImageUsageFlags usage,
         VkImageAspectFlags aspect_mask,
         VkFilter filter,
-        std::string_view debug_name, std::uint32_t array_layers = 0);
+        std::string_view debug_name, std::uint32_t array_layers = 0,
+        bool share_compute = false);
     void create_volume(VulkanContext &context, std::uint32_t size, std::uint32_t mips,
-                       VkFormat format, std::string_view debug_name);
+                       VkFormat format, std::string_view debug_name,
+                       bool share_compute = false);
     void create_storage_volume(VulkanContext& context, VkExtent3D extent,
-                               VkFormat format, std::string_view debug_name);
+                               VkFormat format, std::string_view debug_name,
+                               VkImageUsageFlags extra_usage = 0,
+                               bool share_compute = false);
+    void create_probe_read_volume(VulkanContext& context, VkExtent3D extent,
+                                  VkFormat format, std::string_view debug_name,
+                                  bool share_compute = false);
     void create_sampled_volume(
         VulkanContext& context,
         std::uint32_t size,
         VkFormat format,
         VkFilter filter,
         std::string_view debug_name,
-        VkSamplerAddressMode address_mode = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        VkSamplerAddressMode address_mode = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        bool share_compute = false);
     void create_multisampled_render_target(
         VulkanContext& context,
         std::uint32_t width,
@@ -140,7 +148,8 @@ private:
                    std::uint32_t depth = 1,
                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
                    bool linear_mipmaps = true,
-                   std::uint32_t array_layers = 0);
+                   std::uint32_t array_layers = 0,
+                   bool share_compute = false);
 
   VulkanContext *context_ = nullptr;
   VkImage image_ = VK_NULL_HANDLE;

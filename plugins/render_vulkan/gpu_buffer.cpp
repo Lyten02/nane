@@ -37,16 +37,22 @@ void GpuBuffer::create(
     const VmaMemoryUsage memory_usage,
     const VmaAllocationCreateFlags allocation_flags,
     const std::string_view debug_name,
-    const VkDeviceSize min_alignment) {
+    const VkDeviceSize min_alignment,
+    const bool share_compute) {
     destroy();
     context_ = &context;
     size_ = size;
 
+    const std::uint32_t families[]{context.queue_families().graphics, context.compute_family()};
+    const bool concurrent = share_compute && context.compute_queue() != VK_NULL_HANDLE &&
+                            context.compute_family() != context.queue_families().graphics;
     const VkBufferCreateInfo buffer_info{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
         .usage = usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrent ? 2U : 0U,
+        .pQueueFamilyIndices = concurrent ? families : nullptr,
     };
     const VmaAllocationCreateInfo allocation_info{
         .flags = allocation_flags,

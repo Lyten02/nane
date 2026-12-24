@@ -47,6 +47,8 @@ struct FrameContext {
     std::uint64_t baked_probe_samples_revision = 0, baked_probe_pose_revision = 0;
     bool lighting_needs_static_reset = false;
     bool voxel_geometry_was_updated = false, voxel_light_was_updated = false;
+    std::uint32_t bound_gi_probe_slot = 0U;
+    std::uint64_t submitted_serial = 0U;
     GpuBuffer workload_buffer{};
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     VkDescriptorSet scene_descriptor_set = VK_NULL_HANDLE;

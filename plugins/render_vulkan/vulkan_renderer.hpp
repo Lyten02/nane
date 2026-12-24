@@ -157,6 +157,8 @@ public:
         return local_light_statistics_;
     }
     [[nodiscard]] bool gi_provisioned() const noexcept { return gi_provisioned_; }
+    [[nodiscard]] bool background_gi_supported() const noexcept { return bg_gi_supported(); }
+    [[nodiscard]] bool background_gi_enabled() const noexcept { return bg_gi_enabled(); }
     [[nodiscard]] std::uint32_t gpu_grass_instances() const noexcept { return gpu_grass_instances_; }
     [[nodiscard]] float gpu_grass_wind_seconds() const noexcept { return glm::abs(gpu_grass_wind_seconds_); }
     [[nodiscard]] bool set_lighting_settings(LightingSettings settings) noexcept;
@@ -671,6 +673,7 @@ private:
         VkDescriptorSet lens_set = VK_NULL_HANDLE;
         bool lens_swapped = false;
         bool effects_open = false;
+        GpuBuffer precipitation{};
         void swap_lens() noexcept {
             std::swap(color, lens_target);
             std::swap(color_layout, lens_layout);
@@ -846,8 +849,20 @@ private:
     std::unique_ptr<SpotShadowPipeline> spot_shadow_;
     void prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent,
                           SpotShadowSelector spot_selector);
-    void record_voxel_geometry(VkCommandBuffer command, FrameContext &frame);
-    void record_voxel_light(VkCommandBuffer command, FrameContext &frame);
+    void record_voxel_geometry(VkCommandBuffer command, FrameContext &frame, bool on_bg_compute = false);
+    void record_voxel_light(VkCommandBuffer command, FrameContext &frame, bool on_bg_compute = false);
+    [[nodiscard]] bool bg_gi_supported() const noexcept {
+        return gi_provisioned_ && context_ && context_->compute_queue() != VK_NULL_HANDLE &&
+               bg_gi_.cmd != VK_NULL_HANDLE;
+    }
+    [[nodiscard]] bool bg_gi_enabled() const noexcept {
+        return bg_gi_supported() && lighting_settings_.background_gi;
+    }
+    void sync_bg_gi_mode();
+    void poll_bg_gi(bool wait);
+    void wait_bg_gi_idle();
+    void sync_frame_gi_probe_descriptor(FrameContext& frame);
+    void dispatch_bg_gi_if_ready(const FrameContext& frame);
     void start_voxel_job(unsigned cascade);
     void prepare_voxel_batch(FrameContext &frame);
     void prepare_voxel_cascades(FrameContext &frame, glm::vec3 camera, double dt);
@@ -1067,6 +1082,10 @@ private:
     GraphicsPipeline* cloud_resolve_pipeline_{};
     GraphicsPipeline* rain_pipeline_{};
     GraphicsPipeline* snow_pipeline_{};
+    GraphicsPipeline* indirect_snow_pipeline_{};
+    DeviceObject<VkPipeline> snow_cull_{};
+    void record_snow_cull(VkCommandBuffer command, const AntiAliasingFrameResources& resources,
+                          std::uint32_t candidates) const;
     bool rain_sheltered_ = false;
     float shelter_refresh_ = 0;
     glm::vec3 shelter_origin_{};
@@ -1167,12 +1186,42 @@ private:
     bool subsurface_provision_pending_ = false;
     GpuBuffer voxel_geometry_{}, voxel_triangles_{};
     GpuTexture voxel_radiance_{}, voxel_probes_{};
+    struct BgGiState {
+        DeviceObject<VkCommandPool> pool{};
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        DeviceObject<VkFence> fence{};
+        GpuBuffer lighting_ubo{}, local_lights{}, voxel_jobs{}, voxel_dirty{};
+        VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+        std::array<GpuTexture, 2> probe_reads{};
+        std::array<VkImageLayout, 2> probe_read_layouts{
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
+        std::array<std::uint8_t, 2> probe_dirty_cascades{0U, 0U};
+        std::uint32_t published_slot = 0U;
+        std::array<glm::vec4, gi_cascade_count> published_grids{};
+        std::uint32_t published_ready_cascades = 0U;
+        bool in_flight = false;
+        bool has_pending_publish = false;
+        std::uint32_t pending_write_slot = 0U;
+        std::uint32_t pending_light_cascade = 0U;
+        std::array<glm::vec4, gi_cascade_count> pending_grids{};
+        bool pending_geom_done = false;
+        bool pending_light_done = false;
+        bool work_probe_initialized = false;
+        std::uint64_t local_lights_revision = 0U;
+        bool local_lights_night = false;
+        std::uint64_t cloud_shadow_wait_frame = 0U;
+        std::uint64_t probe_init_wait_frame = 0U;
+        std::uint64_t packets_submitted = 0U;
+        bool mode_bound = false;
+        std::vector<GpuPunctualLight> local_lights_scratch{};
+    } bg_gi_{};
+    std::uint64_t completed_graphics_serial_ = 0U;
     struct VoxelCascade {
         glm::vec4 grid{}; // Published probe origin and cell size. Never points at the staging volume.
         std::uint32_t offset = 0;
         double geometry_elapsed = 0, light_elapsed = 0;
         std::chrono::steady_clock::time_point dirty_since{};
-        bool initialized = false, urgent = false, relight = false;
+        bool initialized = false, urgent = false, relight = false, urgent_relight = false;
     };
     std::array<VoxelCascade, gi_cascade_count> voxel_cascades_{};
     unsigned voxel_job_cascade_ = 0, voxel_light_cascade_ = 0;

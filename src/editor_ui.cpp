@@ -14075,6 +14075,20 @@ void EditorUi::build_performance(
         lighting_changed = true;
     }
     ImGui::BeginDisabled(!lighting.voxel_gi);
+    const bool bg_gi_supported = renderer.background_gi_supported();
+    bool bg_gi = bg_gi_supported && lighting.background_gi;
+    ImGui::BeginDisabled(!bg_gi_supported);
+    if (ImGui::Checkbox("Background compute GI", &bg_gi)) {
+        lighting.background_gi = bg_gi;
+        lighting_changed = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            bg_gi_supported
+                ? "Run Voxel GI voxelization and probe relighting asynchronously on a dedicated low-priority compute queue."
+                : "Dedicated compute queue family is unavailable on this GPU (or disabled via NANE_BG_GI=0). Voxel GI runs on the graphics queue.");
+    }
     if (ImGui::SliderFloat("Indirect intensity", &lighting.gi_strength, 0, 4, "%.2f", ImGuiSliderFlags_AlwaysClamp))
         static_cast<void>(renderer.set_lighting_settings(lighting));
     // Preview through the lighting uniform throughout the drag. Publish one
@@ -14111,8 +14125,9 @@ void EditorUi::build_performance(
         }
         ImGui::SetItemTooltip("Use baked diffuse lighting inside this volume when voxel GI is off.");
     }
-    ImGui::Text("GI geometry %.3f ms, lighting %.3f ms", performance.average.gpu_voxel_geometry_ms,
-                performance.average.gpu_voxel_light_ms);
+    ImGui::Text("GI geometry %.3f ms, lighting %.3f ms (%s)", performance.average.gpu_voxel_geometry_ms,
+                performance.average.gpu_voxel_light_ms,
+                renderer.background_gi_enabled() ? "async compute" : "graphics");
     ImGui::Text("GI pending regions: %u", renderer.lighting_statistics().pending_bricks);
     auto visibility = renderer.visibility_settings();
     bool visibility_changed = ImGui::Checkbox("Frustum culling", &visibility.frustum);

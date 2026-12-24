@@ -337,6 +337,7 @@ struct McpCommand {
     bool enabled = false;
     bool include_model_draws = false;
     LightingSettings lighting{};
+    bool background_gi_supplied = false;
     bool gi_strength_supplied = false;
     bool gi_distance_supplied = false;
     ExposureSettings exposure{};

@@ -41,6 +41,9 @@ public:
     [[nodiscard]] VkSurfaceKHR surface() const noexcept { return surface_; }
     [[nodiscard]] VkQueue graphics_queue() const noexcept { return graphics_queue_; }
     [[nodiscard]] VkQueue present_queue() const noexcept { return present_queue_; }
+    [[nodiscard]] std::uint32_t compute_family() const noexcept { return compute_family_; }
+    [[nodiscard]] VkQueue compute_queue() const noexcept { return compute_queue_; }
+    [[nodiscard]] bool compute_low_priority() const noexcept { return compute_low_priority_; }
     [[nodiscard]] VmaAllocator allocator() const noexcept { return allocator_; }
     [[nodiscard]] const QueueFamilySelection& queue_families() const noexcept {
         return queue_families_;
@@ -128,6 +131,9 @@ private:
   VkDevice device_ = VK_NULL_HANDLE;
   VkQueue graphics_queue_ = VK_NULL_HANDLE;
   VkQueue present_queue_ = VK_NULL_HANDLE;
+  std::uint32_t compute_family_ = VK_QUEUE_FAMILY_IGNORED;
+  VkQueue compute_queue_ = VK_NULL_HANDLE;
+  bool compute_low_priority_ = false;
   VmaAllocator allocator_ = VK_NULL_HANDLE;
   QueueFamilySelection queue_families_{};
   VkPhysicalDeviceProperties properties_{};

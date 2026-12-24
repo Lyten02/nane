@@ -191,6 +191,7 @@ template <typename T>
     }
     for (const auto &[key, target] : std::array{
              std::pair{"dynamic", &s.dynamic}, std::pair{"voxel_gi", &s.voxel_gi},
+             std::pair{"background_gi", &s.background_gi},
              std::pair{"cycle", &s.cycle}, std::pair{"cascade_cache", &s.cascade_cache}}) {
         if (source.contains(key)) {
             if (!source[key].is_boolean()) return false;
@@ -216,7 +217,8 @@ template <typename T>
 }
 
 [[nodiscard]] Json lighting_json(const LightingSettings &s) {
-    return Json{{"dynamic", s.dynamic}, {"voxel_gi", s.voxel_gi}, {"cycle", s.cycle},
+    return Json{{"dynamic", s.dynamic}, {"voxel_gi", s.voxel_gi},
+                {"background_gi", s.background_gi}, {"cycle", s.cycle},
                 {"hour", s.hour}, {"day_seconds", s.day_seconds}, {"gi_extent", s.gi_extent},
                 {"gi_distance", s.gi_distance}, {"gi_strength", s.gi_strength}, {"sky_intensity", s.sky_intensity},
                 {"sun_tint", s.sun_tint}, {"sky_tint", s.sky_tint},

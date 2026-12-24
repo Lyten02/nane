@@ -38,6 +38,9 @@ inline constexpr float gi_max_distance = 1536.0F;
 struct LightingSettings {
     bool dynamic = true;
     bool voxel_gi = true;
+    // Prefer a dedicated low-priority compute queue for Voxel GI when available;
+    // GPUs without one (or started with NANE_BG_GI=0) fall back to the graphics queue.
+    bool background_gi = true;
     bool cycle = true;
     // Optional independent cascade refresh; full-atlas baseline remains available.
     bool cascade_cache = false;

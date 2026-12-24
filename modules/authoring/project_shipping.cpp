@@ -1201,7 +1201,7 @@ bool ship_project(
                 std::vector<std::uint32_t> words(static_cast<std::size_t>(bytes / 4));
                 std::ifstream shader(file, std::ios::binary);
                 if (!shader.read(reinterpret_cast<char*>(words.data()), static_cast<std::streamsize>(bytes)) ||
-                    !has_shader_main(words, variant.ends_with(".vert.spv"),variant==snow_work_shader)) {
+                    !has_shader_main(words, variant.ends_with(".vert.spv"),variant.ends_with(".comp.spv"))) {
                     error = "Invalid project shader: " + utf8(rel);
                     return false;
                 }

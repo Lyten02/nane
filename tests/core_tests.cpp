@@ -799,6 +799,25 @@ int main(int argc, char** argv) {
         expect(!nane::parse_cli_options(3, invalid), "unknown shadow cache policy rejected");
     }
     {
+        expect(nane::LightingSettings{}.background_gi,
+               "background compute GI defaults on");
+        const char* off_args[]{"nane", "--bg-gi", "off"};
+        const auto parsed_off = nane::parse_cli_options(3, off_args);
+        expect(parsed_off && !parsed_off.options.lighting.background_gi,
+               "--bg-gi off parses");
+        auto authored = nane::LightingSettings{};
+        authored.background_gi = true;
+        expect(!nane::resolve_scene_lighting(parsed_off.options, authored).background_gi,
+               "explicit --bg-gi off overrides authored setting");
+        const char* on_args[]{"nane", "--bg-gi", "on"};
+        const auto parsed_on = nane::parse_cli_options(3, on_args);
+        authored.background_gi = false;
+        expect(parsed_on && nane::resolve_scene_lighting(parsed_on.options, authored).background_gi,
+               "explicit --bg-gi on overrides authored setting");
+        const char* bad_args[]{"nane", "--bg-gi", "auto"};
+        expect(!nane::parse_cli_options(3, bad_args), "unknown --bg-gi value rejected");
+    }
+    {
         const char* mapper_args[]{"nane", "--tone-mapper", "gt7"};
         const auto parsed = nane::parse_cli_options(3, mapper_args);
         expect(parsed && parsed.options.tone_mapper == nane::ToneMapper::gt7,
@@ -2637,7 +2656,7 @@ int main(int argc, char** argv) {
         expect(nane::scene_startup_camera(source_scene, 12.0).position() == glm::vec3(0, 4, 12),
                "explicit default CLI Z still overrides authored pose");
         source_scene.lighting = nane::LightingSettings{
-            .cycle = false, .cascade_cache = true, .hour = 17.2,
+            .background_gi = false, .cycle = false, .cascade_cache = true, .hour = 17.2,
             .shadow_depth = nane::ShadowDepthFormat::d16, .sky_intensity = 3.0F, .gi_distance = 135.5F};
         nane::BakedProbeVolume probes;
         probes.enabled = false;
@@ -2660,6 +2679,7 @@ int main(int argc, char** argv) {
         probes.samples.pop_back();
         expect(!probes.valid(), "incomplete probe grid rejected");
         expect(loaded_scene.lighting && !loaded_scene.lighting->cycle &&
+                   !loaded_scene.lighting->background_gi &&
                    loaded_scene.lighting->gi_distance == 135.5F &&
                    close_to(loaded_scene.lighting->sky_intensity, 3.0, .0001) &&
                    loaded_scene.lighting->cascade_cache &&
@@ -2807,6 +2827,7 @@ int main(int argc, char** argv) {
         write_startup();
         expect(nane::load_scene_file(startup_file, loaded_scene, error) &&
                    loaded_scene.lighting->dynamic && loaded_scene.lighting->voxel_gi &&
+                   loaded_scene.lighting->background_gi &&
                    loaded_scene.lighting->shadow_resolution == 2048 &&
                    loaded_scene.lighting->shadow_depth == nane::ShadowDepthFormat::automatic &&
                    !loaded_scene.lighting->cascade_cache,

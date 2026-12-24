@@ -149,6 +149,9 @@ void VulkanContext::shutdown() noexcept {
     }
     sampler_anisotropy_enabled_ = false;
     max_sampler_anisotropy_ = 1.0F;
+    compute_queue_ = VK_NULL_HANDLE;
+    compute_family_ = VK_QUEUE_FAMILY_IGNORED;
+    compute_low_priority_ = false;
 }
 
 void VulkanContext::create_instance(SDL_Window* window, const bool validation_requested) {
@@ -606,6 +609,65 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
         features12.bufferDeviceAddress = VK_TRUE;
         features11.shaderDrawParameters = VK_TRUE;
     }
+    compute_family_ = VK_QUEUE_FAMILY_IGNORED;
+    compute_queue_ = VK_NULL_HANDLE;
+    compute_low_priority_ = false;
+    const float compute_priority = 0.0F;
+#ifdef VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+    VkDeviceQueueGlobalPriorityCreateInfoKHR compute_global_priority{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+        .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+    };
+#endif
+    const auto bg_gi_env = SDL_getenv("NANE_BG_GI");
+    const bool want_bg_gi = !(bg_gi_env && std::string_view(bg_gi_env) == "0");
+    if (want_bg_gi) {
+        for (std::uint32_t i = 0; i < queue_family_count; ++i) {
+            const auto& q = queue_family_properties[i];
+            if (!q.queueCount ||
+                (q.queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) != VK_QUEUE_COMPUTE_BIT) {
+                continue;
+            }
+            if (unique_families.contains(i)) {
+                continue;
+            }
+            compute_family_ = i;
+            VkDeviceQueueCreateInfo compute_info{
+                .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                .queueFamilyIndex = i,
+                .queueCount = 1,
+                .pQueuePriorities = &compute_priority,
+            };
+#ifdef VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+            if (has_extension(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)) {
+                std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> prio_props(
+                    queue_family_count,
+                    VkQueueFamilyGlobalPriorityPropertiesKHR{
+                        .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR,
+                    });
+                std::vector<VkQueueFamilyProperties2> props2(
+                    queue_family_count,
+                    VkQueueFamilyProperties2{.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
+                for (std::uint32_t f = 0; f < queue_family_count; ++f) {
+                    props2[f].pNext = &prio_props[f];
+                }
+                vkGetPhysicalDeviceQueueFamilyProperties2(
+                    physical_device_, &queue_family_count, props2.data());
+                const auto& supported_prios = prio_props[i];
+                for (std::uint32_t p = 0; p < supported_prios.priorityCount; ++p) {
+                    if (supported_prios.priorities[p] == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR) {
+                        enabled_extensions.push_back(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+                        compute_info.pNext = &compute_global_priority;
+                        compute_low_priority_ = true;
+                        break;
+                    }
+                }
+            }
+#endif
+            queue_infos.push_back(compute_info);
+            break;
+        }
+    }
     const VkDeviceCreateInfo create_info{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &features2,
@@ -618,6 +680,13 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     VK_CHECK(vkCreateDevice(physical_device_, &create_info, nullptr, &device_));
     vkGetDeviceQueue(device_, queue_families_.graphics, 0, &graphics_queue_);
     vkGetDeviceQueue(device_, queue_families_.present, 0, &present_queue_);
+    if (compute_family_ != VK_QUEUE_FAMILY_IGNORED) {
+        vkGetDeviceQueue(device_, compute_family_, 0, &compute_queue_);
+        std::cout << "  Background GI compute family " << compute_family_
+                  << " (priority: " << (compute_low_priority_ ? "low" : "default") << ")\n";
+    } else if (want_bg_gi) {
+        std::cout << "  Background GI compute family unavailable, using graphics queue.\n";
+    }
     std::cout << "  FidelityFX FSR 3 device path: "
               << (fsr3_device_compatible_
                       ? (fsr3_fp16_enabled_ ? "FP16" : "FP32")

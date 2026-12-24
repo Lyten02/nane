@@ -52,6 +52,7 @@ inline constexpr bool default_validation_enabled = true;
 struct LightingOverrides {
     bool dynamic = false;
     bool voxel_gi = false;
+    bool background_gi = false;
     bool cycle = false;
     bool hour = false;
     bool day_seconds = false;

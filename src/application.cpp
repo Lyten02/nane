@@ -1807,6 +1807,9 @@ void Application::execute_mcp_command(const McpCommand& command) {
                            {"sky_intensity", renderer_.lighting_settings().sky_intensity},
                            {"cycle", renderer_.lighting_settings().cycle},
                            {"voxel_gi", renderer_.lighting_settings().voxel_gi},
+                           {"background_gi_requested", renderer_.lighting_settings().background_gi},
+                           {"background_gi_supported", renderer_.background_gi_supported()},
+                           {"background_gi_actual", renderer_.background_gi_enabled()},
                            {"gi_strength", renderer_.lighting_settings().gi_strength},
                            {"gi_distance", renderer_.lighting_settings().gi_distance},
                            {"gi_effective_distance", gi_effective_distance(renderer_.lighting_settings())},
@@ -2320,6 +2323,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
         settings.hour = command.lighting.hour;
         settings.cycle = command.lighting.cycle;
         settings.voxel_gi = command.lighting.voxel_gi;
+        if (command.background_gi_supplied) settings.background_gi = command.lighting.background_gi;
         if (command.gi_distance_supplied) settings.gi_distance = command.lighting.gi_distance;
         if (command.gi_strength_supplied) settings.gi_strength = command.lighting.gi_strength;
         settings.dynamic = true;
@@ -2327,7 +2331,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
             fail("GI was not provisioned; restart without --gi off");
             return;
         }
-        succeed("Lighting updated", Json::object());
+        succeed("Lighting updated", Json{{"background_gi_actual", renderer_.background_gi_enabled()}});
         return;
     }
     case McpCommandType::test_set_roof:

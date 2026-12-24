@@ -726,6 +726,7 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             continue;
         }
         if (argument.name == "--lighting" || argument.name == "--gi" ||
+            argument.name == "--bg-gi" ||
             argument.name == "--day-cycle" || argument.name == "--time-of-day" ||
             argument.name == "--day-length" || argument.name == "--gi-extent" ||
             argument.name == "--gi-distance" || argument.name == "--gi-strength" || argument.name == "--gi-update-hz" ||
@@ -749,6 +750,10 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
                 valid = value == "voxel" || value == "off";
                 overrides.voxel_gi = true;
                 s.voxel_gi = value == "voxel";
+            } else if (argument.name == "--bg-gi") {
+                valid = value == "on" || value == "off";
+                overrides.background_gi = true;
+                s.background_gi = value == "on";
             } else if (argument.name == "--shadow-resolution") {
                 overrides.shadow_resolution = true;
                 valid = parse_u32(value, s.shadow_resolution) &&
@@ -1183,6 +1188,7 @@ LightingSettings resolve_scene_lighting(
     auto result = authored.value_or(options.lighting);
     if (options.lighting_overrides.dynamic) result.dynamic = options.lighting.dynamic;
     if (options.lighting_overrides.voxel_gi) result.voxel_gi = options.lighting.voxel_gi;
+    if (options.lighting_overrides.background_gi) result.background_gi = options.lighting.background_gi;
     if (options.lighting_overrides.cycle) result.cycle = options.lighting.cycle;
     if (options.lighting_overrides.hour) result.hour = options.lighting.hour;
     if (options.lighting_overrides.day_seconds) result.day_seconds = options.lighting.day_seconds;
@@ -1364,6 +1370,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --shadow-resolution N      Atlas edge: 1024|2048|4096|8192 (2048)\n"
                   "  --shadow-depth auto|d32|d16 Startup shadow depth profile (auto)\n"
                   "  --shadow-cache full|cascade Cascade refresh policy (full)\n"
+                  "  --bg-gi on|off             Async compute Voxel GI queue when available (on)\n"
                   "  --time-of-day 0..24         Initial hour (14)\n"
                   "  --day-cycle on|off          Advance time (on)\n"
                   "  --day-length SECONDS        Full day duration (600)\n"

@@ -620,6 +620,7 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     boolean("scene_walls", result.scene_walls);
     boolean("dynamic_lighting", result.lighting.dynamic);
     boolean("voxel_gi", result.lighting.voxel_gi);
+    boolean("background_gi", result.lighting.background_gi);
     boolean("day_cycle", result.lighting.cycle);
     integer("shadow_resolution", result.lighting.shadow_resolution);
     append_key(output, "shadow_depth_requested");

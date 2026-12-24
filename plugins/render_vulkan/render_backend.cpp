@@ -136,6 +136,14 @@ bool Renderer::gi_provisioned() const noexcept {
     return state_->renderer.gi_provisioned();
 }
 
+bool Renderer::background_gi_supported() const noexcept {
+    return state_->renderer.background_gi_supported();
+}
+
+bool Renderer::background_gi_enabled() const noexcept {
+    return state_->renderer.background_gi_enabled();
+}
+
 std::uint32_t Renderer::gpu_grass_instances() const noexcept {
     return state_->renderer.gpu_grass_instances();
 }
