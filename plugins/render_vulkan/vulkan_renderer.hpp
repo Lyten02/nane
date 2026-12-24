@@ -1610,6 +1610,7 @@ private:
     std::vector<EditorModelDraw> visible_model_draws_{};
     std::vector<std::uint32_t> visible_indices_{}, visibility_scratch_{};
     std::vector<std::uint32_t> coarse_depth_keys_{};
+    std::vector<std::uint32_t> coarse_sort_scratch_{};
     std::vector<std::uint8_t> instance_lods_{};
     std::vector<LodFadeState> instance_lod_fades_{};
     bool lod_fades_active_ = false, reset_lod_fades_ = true;

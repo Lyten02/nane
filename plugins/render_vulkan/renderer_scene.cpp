@@ -601,19 +601,58 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
         }
         bounds_hierarchy_active_ = world_hierarchy_.query(frustum, instance_visibility_);
     }
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const auto &metadata = scene_metadata_[i];
-        const auto &b = world_bounds_[i];
-        const bool visible = bounds_hierarchy_active_ ? instance_visibility_[i] != 0 :
-            (!visibility_settings_.frustum || frustum.intersects(b));
-        instance_visibility_[i] = visible ? 1U : 0U;
-        if (use_occlusion && visible && metadata.occluder) {
-            const float distance = glm::length(b.center - camera);
-            const float score = glm::length(b.extent) / std::max(distance, 0.01F);
-            if (score > 0.05F) {
-                auto worst = std::min_element(occluders.begin(), occluders.end());
-                if (score > worst->first) {
-                    *worst = {score, i};
+    if (bounds_hierarchy_active_) {
+        // BoundsHierarchy::query already wrote 0/1 visibility for every instance.
+        // Only touch world_bounds_ and cold scene_metadata_ for visible instances
+        // when occlusion is enabled.
+        if (use_occlusion) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (!instance_visibility_[i]) {
+                    continue;
+                }
+                if (scene_metadata_[i].occluder) {
+                    const auto &b = world_bounds_[i];
+                    const float distance = glm::length(b.center - camera);
+                    const float score = glm::length(b.extent) / std::max(distance, 0.01F);
+                    if (score > 0.05F) {
+                        auto worst = std::min_element(occluders.begin(), occluders.end());
+                        if (score > worst->first) {
+                            *worst = {score, i};
+                        }
+                    }
+                }
+            }
+        }
+    } else if (!visibility_settings_.frustum) {
+        std::fill_n(instance_visibility_.begin(), count, std::uint8_t{1U});
+        if (use_occlusion) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (scene_metadata_[i].occluder) {
+                    const auto &b = world_bounds_[i];
+                    const float distance = glm::length(b.center - camera);
+                    const float score = glm::length(b.extent) / std::max(distance, 0.01F);
+                    if (score > 0.05F) {
+                        auto worst = std::min_element(occluders.begin(), occluders.end());
+                        if (score > worst->first) {
+                            *worst = {score, i};
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto &b = world_bounds_[i];
+            const bool visible = frustum.intersects(b);
+            instance_visibility_[i] = visible ? 1U : 0U;
+            if (use_occlusion && visible && scene_metadata_[i].occluder) {
+                const float distance = glm::length(b.center - camera);
+                const float score = glm::length(b.extent) / std::max(distance, 0.01F);
+                if (score > 0.05F) {
+                    auto worst = std::min_element(occluders.begin(), occluders.end());
+                    if (score > worst->first) {
+                        *worst = {score, i};
+                    }
                 }
             }
         }
@@ -648,28 +687,54 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
         }
     }
     visibility_scratch_.clear();
-    if (visibility_settings_.coarse_front_to_back) {
-        coarse_depth_keys_.resize(count);
-    }
     const auto sort_range = [this, &vp](std::size_t first) {
-        if (!visibility_settings_.coarse_front_to_back || visibility_scratch_.size() - first < 2) {
+        const std::size_t range_size = visibility_scratch_.size() - first;
+        if (!visibility_settings_.coarse_front_to_back || range_size < 2) {
             return;
         }
         // Preserve batching boundaries and source indices. Only the appended
         // visible packet changes order; the shadow/source packet stays intact.
-        // Calculate the finite/overflow-safe key once per visible instance,
-        // instead of repeating its double arithmetic for every comparison.
-        for (auto position = first; position < visibility_scratch_.size(); ++position) {
-            const auto index = lod_visibility_source(visibility_scratch_[position]);
-            coarse_depth_keys_[index] = coarse_depth_key(world_bounds_[index], vp);
+        // Tokens in [first, end) are emitted in strictly ascending source-index
+        // order, so a stable counting sort over the near 256 buckets (0..2048 m)
+        // plus an overflow tail yields the exact same order as sorting by
+        // (coarse_depth_key, source_index) in O(N) sequential passes.
+        constexpr std::size_t bucket_count = 256U;
+        std::array<std::uint32_t, bucket_count + 1U> counts{};
+        coarse_depth_keys_.resize(range_size);
+        coarse_sort_scratch_.resize(range_size);
+        const std::uint32_t* const src = visibility_scratch_.data() + first;
+        for (std::size_t k = 0; k < range_size; ++k) {
+            const auto source_index = lod_visibility_source(src[k]);
+            const auto key = coarse_depth_key(world_bounds_[source_index], vp);
+            coarse_depth_keys_[k] = key;
+            ++counts[key < bucket_count ? key : bucket_count];
         }
-        std::sort(visibility_scratch_.begin() + static_cast<std::ptrdiff_t>(first),
-                  visibility_scratch_.end(), [this](std::uint32_t left, std::uint32_t right) {
-                      left = lod_visibility_source(left);
-                      right = lod_visibility_source(right);
-                      return std::pair{coarse_depth_keys_[left], left} <
-                             std::pair{coarse_depth_keys_[right], right};
-                  });
+        std::array<std::uint32_t, bucket_count + 1U> offsets{};
+        std::uint32_t running = 0U;
+        for (std::size_t b = 0; b <= bucket_count; ++b) {
+            offsets[b] = running;
+            running += counts[b];
+        }
+        const std::uint32_t overflow_begin = offsets[bucket_count];
+        const std::uint32_t overflow_count = counts[bucket_count];
+        for (std::size_t k = 0; k < range_size; ++k) {
+            const auto key = coarse_depth_keys_[k];
+            const std::size_t bucket = key < bucket_count ? key : bucket_count;
+            coarse_sort_scratch_[offsets[bucket]++] = src[k];
+        }
+        if (overflow_count >= 2U) {
+            std::sort(
+                coarse_sort_scratch_.begin() + static_cast<std::ptrdiff_t>(overflow_begin),
+                coarse_sort_scratch_.begin() + static_cast<std::ptrdiff_t>(overflow_begin + overflow_count),
+                [this, &vp](std::uint32_t left, std::uint32_t right) {
+                    left = lod_visibility_source(left);
+                    right = lod_visibility_source(right);
+                    return std::pair{coarse_depth_key(world_bounds_[left], vp), left} <
+                           std::pair{coarse_depth_key(world_bounds_[right], vp), right};
+                });
+        }
+        std::memcpy(visibility_scratch_.data() + first, coarse_sort_scratch_.data(),
+                    range_size * sizeof(std::uint32_t));
     };
     const auto add_range = [this, &sort_range](std::uint32_t begin, std::uint32_t end) {
         const auto first = visibility_scratch_.size();
